@@ -291,6 +291,21 @@ handle_output_destroy(struct wl_listener *listener, void *data)
 	if (seat->overlay.active.output == output) {
 		overlay_finish(seat);
 	}
+
+	/*
+	 * Destroy the scene output before changing the scene graph below.
+	 * Otherwise those changes can send a surface-enter for this output while
+	 * its destroy signal is already being emitted. The new listener then
+	 * misses that signal and makes wlr_output_finish() abort because
+	 * output->events.bind is not empty.
+	 *
+	 * See https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/4096
+	 */
+	if (output->scene_output) {
+		wlr_scene_output_destroy(output->scene_output);
+		output->scene_output = NULL;
+	}
+
 	wl_list_remove(&output->link);
 	wl_list_remove(&output->frame.link);
 	wl_list_remove(&output->destroy.link);
@@ -301,6 +316,9 @@ handle_output_destroy(struct wl_listener *listener, void *data)
 		wlr_scene_node_destroy(&output->layer_tree[i]->node);
 	}
 	wlr_scene_node_destroy(&output->layer_popup_tree->node);
+	if (output->region_drop_indicator_tree) {
+		wlr_scene_node_destroy(&output->region_drop_indicator_tree->node);
+	}
 	wlr_scene_node_destroy(&output->cycle_osd_tree->node);
 	wlr_scene_node_destroy(&output->session_lock_tree->node);
 	if (output->workspace_osd) {
@@ -338,10 +356,6 @@ handle_output_destroy(struct wl_listener *listener, void *data)
 		wl_display_terminate(server.wl_display);
 	}
 
-	/*
-	 * output->scene_output (if still around at this point) is
-	 * destroyed automatically when the wlr_output is destroyed
-	 */
 	free(output);
 }
 
@@ -709,6 +723,10 @@ handle_new_output(struct wl_listener *listener, void *data)
 			lab_wlr_scene_tree_create(&server.scene->tree);
 	}
 	output->layer_popup_tree = lab_wlr_scene_tree_create(&server.scene->tree);
+	if (rc.regions_drop_indicator) {
+		output->region_drop_indicator_tree =
+			lab_wlr_scene_tree_create(&server.scene->tree);
+	}
 	output->cycle_osd_tree = lab_wlr_scene_tree_create(&server.scene->tree);
 	output->session_lock_tree = lab_wlr_scene_tree_create(&server.scene->tree);
 
@@ -732,7 +750,9 @@ handle_new_output(struct wl_listener *listener, void *data)
 	wlr_scene_node_place_below(&output->layer_tree[2]->node, menu_node);
 	wlr_scene_node_place_below(&output->layer_tree[3]->node, menu_node);
 	wlr_scene_node_place_below(&output->layer_popup_tree->node, menu_node);
-
+	if (rc.regions_drop_indicator) {
+		wlr_scene_node_raise_to_top(&output->region_drop_indicator_tree->node);
+	}
 	wlr_scene_node_raise_to_top(&output->cycle_osd_tree->node);
 	wlr_scene_node_raise_to_top(&output->session_lock_tree->node);
 
@@ -1045,6 +1065,9 @@ wlr_output_configuration_v1 *create_output_config(void)
 			head->state.x = output->scene_output->x;
 			head->state.y = output->scene_output->y;
 		}
+		if (!head->state.mode) {
+			head->state.enabled = false;
+		}
 	}
 	return config;
 }
@@ -1107,13 +1130,7 @@ output_manager_finish(void)
 struct output *
 output_from_wlr_output(struct wlr_output *wlr_output)
 {
-	struct output *output;
-	wl_list_for_each(output, &server.outputs, link) {
-		if (output->wlr_output == wlr_output) {
-			return output;
-		}
-	}
-	return NULL;
+	return wlr_output ? wlr_output->data : NULL;
 }
 
 struct output *
@@ -1310,6 +1327,13 @@ handle_output_power_manager_set_mode(struct wl_listener *listener, void *data)
 		 * isn't invisible on the newly enabled output.
 		 */
 		cursor_update_image(&server.seat);
+
+		/*
+		 * Handle case where a fullscreen window has unmapped whilst the
+		 * output was disabled. In this scenario, layer-shell clients,
+		 * like panels, in the top layer need to be made visible again.
+		 */
+		desktop_update_top_layer_visibility();
 		break;
 	}
 }

@@ -55,11 +55,43 @@ refocus_output(struct session_lock_output *output)
 	focus_surface(output->manager, NULL);
 }
 
+static bool
+is_still_valid(struct session_lock_output *session_lock_output)
+{
+	struct session_lock_output *iter;
+	wl_list_for_each(iter, &server.session_lock_manager->lock_outputs, link) {
+		if (iter == session_lock_output) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 update_focus(void *data)
 {
 	struct session_lock_output *output = data;
+
+	/*
+	 * The map-handler sets a wl_event_loop_add_idle() to call this
+	 * function. So, if session_lock_output is freed before this idle runs,
+	 * we shouldn't process any further at this point.
+	 */
+	if (!is_still_valid(output)) {
+		return;
+	}
+
 	cursor_update_focus();
+
+	/*
+	 * Gracefully handle situation where session is locked (e.g. with
+	 * swaylock) and an output is disabled immediately afterwards.
+	 * See: https://github.com/labwc/labwc/issues/3824
+	 */
+	if (!output->surface || !output->surface->surface) {
+		return;
+	}
+
 	if (!output->manager->focused) {
 		focus_surface(output->manager, output->surface->surface);
 	}
@@ -77,8 +109,7 @@ handle_surface_map(struct wl_listener *listener, void *data)
 	 * wlroots at this moment and get_cursor_context() returns NULL as a
 	 * buffer has not been actually attached to the surface.
 	 */
-	wl_event_loop_add_idle(
-		server.wl_event_loop, update_focus, output);
+	wl_event_loop_add_idle(server.wl_event_loop, update_focus, output);
 }
 
 static void
@@ -165,7 +196,7 @@ session_lock_output_destroy(struct session_lock_output *output)
 	wl_list_remove(&output->destroy.link);
 	wl_list_remove(&output->link);
 	wl_event_source_remove(output->blank_timer);
-	free(output);
+	zfree(output);
 }
 
 static void
@@ -258,6 +289,7 @@ session_lock_destroy(struct session_lock_manager *manager)
 {
 	struct session_lock_output *lock_output, *next;
 	wl_list_for_each_safe(lock_output, next, &manager->lock_outputs, link) {
+		/* Node destruction destroys the whole lock output */
 		wlr_scene_node_destroy(&lock_output->tree->node);
 	}
 	if (manager->lock) {

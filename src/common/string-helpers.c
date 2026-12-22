@@ -28,7 +28,7 @@ rtrim(char *s)
 		return;
 	}
 	char *end = s + len - 1;
-	while (end >= s && isspace(*end)) {
+	while (end >= s && isspace((unsigned char)*end)) {
 		end--;
 	}
 	*(end + 1) = '\0';
@@ -37,7 +37,7 @@ rtrim(char *s)
 char *
 string_strip(char *s)
 {
-	while (isspace(*s)) {
+	while (isspace((unsigned char)*s)) {
 		s++;
 	}
 	rtrim(s);
@@ -57,6 +57,8 @@ string_truncate_at_pattern(char *buf, const char *pattern)
 char *
 strdup_printf(const char *fmt, ...)
 {
+	assert(fmt);
+
 	size_t size = 0;
 	char *p = NULL;
 	va_list ap;
@@ -200,7 +202,7 @@ bool
 str_space_only(const char *s)
 {
 	for (; *s; s++) {
-		if (!isspace(*s)) {
+		if (!isspace((unsigned char)*s)) {
 			return false;
 		}
 	}

@@ -17,6 +17,7 @@
 #include "common/list.h"
 #include "common/macros.h"
 #include "common/mem.h"
+#include "common/nag.h"
 #include "common/nodename.h"
 #include "common/parse-bool.h"
 #include "common/parse-double.h"
@@ -49,6 +50,7 @@ enum font_place {
 	FONT_PLACE_MENUHEADER,
 	FONT_PLACE_MENUITEM,
 	FONT_PLACE_OSD,
+	FONT_PLACE_REGION_DROP,
 	/* TODO: Add all places based on Openbox's rc.xml */
 };
 
@@ -441,6 +443,8 @@ fill_regions(xmlNode *node)
 	LAB_XML_FOR_EACH(node, child, key, content) {
 		if (!strcasecmp(key, "region")) {
 			fill_region(child);
+		} else if (!strcasecmp(key, "dropIndicator")) {
+			set_bool(content, &rc.regions_drop_indicator);
 		}
 	}
 }
@@ -471,6 +475,8 @@ fill_action_query(struct action *action, xmlNode *node, struct view_query *query
 			query->focused = parse_tristate(content);
 		} else if (!strcasecmp(key, "omnipresent")) {
 			query->omnipresent = parse_tristate(content);
+		} else if (!strcasecmp(key, "fullscreen")) {
+			query->fullscreen = parse_tristate(content);
 		} else if (!strcasecmp(key, "tiled")) {
 			query->tiled = lab_edge_parse(content,
 				/*tiled*/ true, /*any*/ true);
@@ -635,6 +641,7 @@ fill_mousebind(xmlNode *node, const char *context)
 		/* <mousebind button="" action="EVENT"> */
 		mousebind->mouse_event = mousebind_event_from_str(buf);
 	}
+	lab_xml_get_bool(node, "overrideInhibition", &mousebind->override_inhibition);
 
 	append_parsed_actions(node, &mousebind->actions);
 }
@@ -711,6 +718,9 @@ get_accel_profile(const char *s)
 	if (!strcasecmp(s, "flat")) {
 		return LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT;
 	}
+	if (!strcasecmp(s, "custom")) {
+		return LIBINPUT_CONFIG_ACCEL_PROFILE_CUSTOM;
+	}
 	if (!strcasecmp(s, "adaptive")) {
 		return LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE;
 	}
@@ -753,6 +763,21 @@ fill_libinput_category(xmlNode *node)
 	xmlNode *child;
 	char *key, *content;
 	LAB_XML_FOR_EACH(node, child, key, content) {
+		int curve_type = -1;
+		if (!strcasecmp(key, "motionCurve")) {
+			curve_type = LIBINPUT_ACCEL_TYPE_MOTION;
+		} else if (!strcasecmp(key, "scrollCurve")) {
+			curve_type = LIBINPUT_ACCEL_TYPE_SCROLL;
+		} else if (!strcasecmp(key, "fallbackCurve")) {
+			curve_type = LIBINPUT_ACCEL_TYPE_FALLBACK;
+		}
+		if (curve_type >= 0) {
+			if (!libinput_curve_parse(child,
+					&category->accel_curves[curve_type])) {
+				category->accel_curve_invalid = true;
+			}
+			continue;
+		}
 		if (string_null_or_empty(content)) {
 			wlr_log(WLR_ERROR, "Empty string is not allowed for "
 				"<libinput><device><%s>. Ignoring.", key);
@@ -881,6 +906,16 @@ fill_libinput_category(xmlNode *node)
 			} else {
 				wlr_log(WLR_ERROR, "invalid clickMethod");
 			}
+		} else if (!strcasecmp(key, "clickfingerButtonMap")) {
+			if (!strcasecmp(content, "lrm")) {
+				category->clickfinger_button_map =
+					LIBINPUT_CONFIG_CLICKFINGER_MAP_LRM;
+			} else if (!strcasecmp(content, "lmr")) {
+				category->clickfinger_button_map =
+					LIBINPUT_CONFIG_CLICKFINGER_MAP_LMR;
+			} else {
+				wlr_log(WLR_ERROR, "invalid clickfingerButtonMap");
+			}
 		} else if (!strcasecmp(key, "scrollMethod")) {
 			if (!strcasecmp(content, "none")) {
 				category->scroll_method =
@@ -932,6 +967,15 @@ fill_libinput_category(xmlNode *node)
 				category->have_calibration_matrix = false;
 			}
 			g_strfreev(elements);
+		} else if (!strcasecmp(key, "rotationAngle")) {
+			char *end_str = NULL;
+			long angle = strtol(content, &end_str, 10);
+			if (*end_str != '\0' || angle < 0 || angle > 359) {
+				wlr_log(WLR_ERROR, "invalid rotationAngle %s, "
+					"expect 0-359", content);
+			} else {
+				category->rotation_angle = angle;
+			}
 		} else if (!strcasecmp(key, "scrollFactor")) {
 			set_double(content, &category->scroll_factor);
 		}
@@ -999,6 +1043,8 @@ enum_font_place(const char *place)
 	} else if (!strcasecmp(place, "OnScreenDisplay")
 			|| !strcasecmp(place, "OSD")) {
 		return FONT_PLACE_OSD;
+	} else if (!strcasecmp(place, "RegionDrop")) {
+		return FONT_PLACE_REGION_DROP;
 	}
 	return FONT_PLACE_UNKNOWN;
 }
@@ -1042,7 +1088,9 @@ fill_font(xmlNode *node)
 		case FONT_PLACE_OSD:
 			set_font_attr(&rc.font_osd, key, content);
 			break;
-
+		case FONT_PLACE_REGION_DROP:
+			set_font_attr(&rc.font_regiondrop, key, content);
+			break;
 			/* TODO: implement for all font places */
 
 		default:
@@ -1133,6 +1181,10 @@ entry(xmlNode *node, char *nodename, char *content)
 	} else if (!strcasecmp(nodename, "thumbnailLabelFormat.osd.windowSwitcher")) {
 		xstrdup_replace(rc.window_switcher.osd.thumbnail_label_format, content);
 
+	} else if (!strcasecmp(nodename, "privilegedInterfaces")) {
+		rc.allowed_interfaces = 0;
+		return true;
+
 	} else if (!lab_xml_node_is_leaf(node)) {
 		/* parse children of nested nodes other than above */
 		return true;
@@ -1167,6 +1219,8 @@ entry(xmlNode *node, char *nodename, char *content)
 
 	} else if (!strcasecmp(nodename, "promptCommand.core")) {
 		xstrdup_replace(rc.prompt_command, content);
+	} else if (!strcasecmp(nodename, "errorCommand.core")) {
+		xstrdup_replace(rc.error_command, content);
 
 	} else if (!strcmp(nodename, "policy.placement")) {
 		enum lab_placement_policy policy = view_placement_parse(content);
@@ -1221,6 +1275,10 @@ entry(xmlNode *node, char *nodename, char *content)
 		/* This is deprecated. Show an error message in post_processing() */
 		set_double(content, &mouse_scroll_factor);
 
+	} else if (!strcasecmp(nodename, "hideCursor.mouse")) {
+		set_bool(content, &rc.hide_cursor);
+	} else if (!strcasecmp(nodename, "hideCursorDelay.mouse")) {
+		rc.hide_cursor_delay = atoi(content);
 	} else if (!strcasecmp(nodename, "repeatRate.keyboard")) {
 		rc.repeat_rate = atoi(content);
 	} else if (!strcasecmp(nodename, "repeatDelay.keyboard")) {
@@ -1257,6 +1315,15 @@ entry(xmlNode *node, char *nodename, char *content)
 		rc.snap_edge_corner_range = atoi(content);
 	} else if (!strcasecmp(nodename, "enabled.overlay.snapping")) {
 		set_bool(content, &rc.snap_overlay_enabled);
+	} else if (!strcasecmp(nodename, "placement.overlay.snapping")) {
+		if (!strcasecmp(content, "above")) {
+			rc.snap_overlay_on_top = true;
+		} else if (!strcasecmp(content, "below")) {
+			rc.snap_overlay_on_top = false;
+		} else {
+			wlr_log(WLR_ERROR,
+				"ignoring invalid value for overlay placement");
+		}
 	} else if (!strcasecmp(nodename, "inner.delay.overlay.snapping")) {
 		rc.snap_overlay_delay_inner = atoi(content);
 	} else if (!strcasecmp(nodename, "outer.delay.overlay.snapping")) {
@@ -1440,8 +1507,6 @@ entry(xmlNode *node, char *nodename, char *content)
 		rc.mag_increment = MAX(0, rc.mag_increment);
 	} else if (!strcasecmp(nodename, "useFilter.magnifier")) {
 		set_bool(content, &rc.mag_filter);
-	} else if (!strcasecmp(nodename, "privilegedInterfaces")) {
-		rc.allowed_interfaces = 0;
 	} else if (!strcasecmp(nodename, "allow.privilegedInterfaces")) {
 		uint32_t iface_id = parse_privileged_interface(content);
 		if (iface_id) {
@@ -1476,7 +1541,7 @@ rcxml_parse_xml(struct buf *b)
 	int options = 0;
 	xmlDoc *d = xmlReadMemory(b->data, b->len, NULL, NULL, options);
 	if (!d) {
-		wlr_log(WLR_ERROR, "error parsing config file");
+		nag_log(WLR_ERROR, "error parsing config file");
 		return;
 	}
 	xmlNode *root = xmlDocGetRootElement(d);
@@ -1542,6 +1607,7 @@ rcxml_init(void)
 	init_font_defaults(&rc.font_menuheader);
 	init_font_defaults(&rc.font_menuitem);
 	init_font_defaults(&rc.font_osd);
+	init_font_defaults(&rc.font_regiondrop);
 
 	rc.focus_follow_mouse = false;
 	rc.focus_follow_mouse_requires_movement = true;
@@ -1549,6 +1615,8 @@ rcxml_init(void)
 	rc.raise_on_focus_delay_ms = 0;
 
 	rc.doubleclick_time = 500;
+	rc.hide_cursor = false;
+	rc.hide_cursor_delay = 5000;
 
 	rc.tablet.force_mouse_emulation = false;
 	rc.tablet.output_name = NULL;
@@ -1573,6 +1641,7 @@ rcxml_init(void)
 	rc.snap_edge_range_outer = 10;
 	rc.snap_edge_corner_range = 50;
 	rc.snap_overlay_enabled = true;
+	rc.snap_overlay_on_top = false;
 	rc.snap_overlay_delay_inner = 500;
 	rc.snap_overlay_delay_outer = 500;
 	rc.snap_top_maximize = true;
@@ -1592,6 +1661,8 @@ rcxml_init(void)
 	rc.resize_draw_contents = true;
 	rc.resize_corner_range = -1;
 	rc.resize_minimum_area = 8;
+
+	rc.regions_drop_indicator = false;
 
 	rc.workspace_config.popuptime = INT_MIN;
 	rc.workspace_config.min_nr_workspaces = 1;
@@ -1802,6 +1873,15 @@ post_processing(void)
 				"--layer overlay "
 				"--timeout 0");
 	}
+	if (!rc.error_command) {
+		rc.error_command =
+			xstrdup("labnag "
+				"--message 'Config errors detected' "
+				"--button-dismiss 'Close' "
+				"--layer overlay "
+				"--timeout 0 "
+				"--detailed-message");
+	}
 	if (!rc.fallback_app_icon_name) {
 		rc.fallback_app_icon_name = xstrdup("labwc");
 	}
@@ -1847,6 +1927,9 @@ post_processing(void)
 	}
 	if (!rc.font_osd.name) {
 		rc.font_osd.name = xstrdup("sans");
+	}
+	if (!rc.font_regiondrop.name) {
+		rc.font_regiondrop.name = xstrdup("sans");
 	}
 	if (!libinput_category_get_default()) {
 		/* So we set default values of <tap> and <scrollFactor> */
@@ -2030,7 +2113,7 @@ rcxml_read(const char *filename)
 			continue;
 		}
 
-		wlr_log(WLR_INFO, "read config file %s", path->string);
+		nag_log(WLR_INFO, "read config file %s", path->string);
 
 		rcxml_parse_xml(&b);
 		buf_reset(&b);
@@ -2051,7 +2134,9 @@ rcxml_finish(void)
 	zfree(rc.font_menuheader.name);
 	zfree(rc.font_menuitem.name);
 	zfree(rc.font_osd.name);
+	zfree(rc.font_regiondrop.name);
 	zfree(rc.prompt_command);
+	zfree(rc.error_command);
 	zfree(rc.theme_name);
 	zfree(rc.icon_theme_name);
 	zfree(rc.fallback_app_icon_name);

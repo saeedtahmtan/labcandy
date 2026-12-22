@@ -171,6 +171,7 @@ struct server {
 	struct wl_event_source *sigint_source;
 	struct wl_event_source *sigterm_source;
 	struct wl_event_source *sigchld_source;
+	struct wl_event_source *hide_cursor_timer;
 
 	struct wlr_xdg_shell *xdg_shell;
 	struct wlr_layer_shell_v1 *layer_shell;
@@ -324,6 +325,7 @@ struct server {
 	pid_t primary_client_pid;
 
 	char *title_fmt;
+	const char *socket_name;
 };
 
 /* defined in main.c */
@@ -332,6 +334,14 @@ extern struct server server;
 void xdg_popup_create(struct view *view, struct wlr_xdg_popup *wlr_popup);
 void xdg_shell_init(void);
 void xdg_shell_finish(void);
+
+/*
+ * Create an xdg-activation token for a process that the compositor is
+ * about to launch. The caller is responsible for freeing the returned
+ * string. The token itself lives on until it is redeemed or wlroots
+ * times it out.
+ */
+char *create_xdg_activation_token(void);
 
 /*
  * desktop.c routines deal with a collection of views

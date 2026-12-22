@@ -186,6 +186,10 @@ view_matches_query(struct view *view, struct view_query *query)
 		return false;
 	}
 
+	if (!query_tristate_match(query->fullscreen, view->fullscreen)) {
+		return false;
+	}
+
 	if (query->tiled == LAB_EDGE_ANY) {
 		if (!view->tiled) {
 			return false;
@@ -481,6 +485,15 @@ view_set_activated(struct view *view, bool activated)
 		}
 	}
 	output_set_has_fullscreen_view(view->output, view->fullscreen);
+}
+
+void
+view_set_suspended(struct view *view, bool suspended)
+{
+	assert(view);
+	if (view->impl->set_suspended) {
+		view->impl->set_suspended(view, suspended);
+	}
 }
 
 void
@@ -1226,6 +1239,11 @@ view_apply_region_geometry(struct view *view)
 			view_apply_natural_geometry(view);
 			return;
 		}
+	} else if (view->tiled_region->output != output) {
+		struct region *region = regions_from_name(view->tiled_region->name, output);
+		if (region) {
+			view->tiled_region = region;
+		}
 	}
 
 	struct wlr_box geo = view_get_region_snap_box(view, view->tiled_region);
@@ -1592,6 +1610,13 @@ view_move_to_workspace(struct view *view, struct workspace *workspace)
 		view->workspace = workspace;
 		wlr_scene_node_reparent(&view->scene_tree->node,
 			workspace->view_trees[view->layer]);
+		if (workspace != server.workspaces.current) {
+			if (!view->visible_on_all_workspaces) {
+				view_set_suspended(view, true);
+			}
+		} else {
+			view_set_suspended(view, false);
+		}
 	}
 }
 
@@ -2344,7 +2369,8 @@ view_toggle_keybinds(struct view *view)
 bool
 view_inhibits_actions(struct view *view, struct wl_list *actions)
 {
-	return view && view->inhibits_keybinds && !actions_contain_toggle_keybinds(actions);
+	return view && server.active_view == view && view->inhibits_keybinds &&
+		!actions_contain_toggle_keybinds(actions);
 }
 
 void

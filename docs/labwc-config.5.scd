@@ -180,6 +180,7 @@ this is for compatibility with Openbox.
   <xwaylandPersistence>no</xwaylandPersistence>
   <primarySelection>yes</primarySelection>
   <promptCommand>[see details below]</promptCommand>
+  <errorCommand>[see details below]</errorCommand>
 </core>
 ```
 
@@ -314,6 +315,29 @@ this is for compatibility with Openbox.
 		--text="%m" \\
 		--ok-label="%y" \\
 		--cancel-label="%n"
+	```
+
+*<core><errorCommand>*
+	Set command to be invoked for displaying errors in the config files,
+	it is executed when errors are detected on startup and reconfigure.
+	The errors are sent to STDIN of the program, and a SIGTERM is sent to
+	it if the process is still running when a reconfigure is triggered.
+
+	The default error command is:
+	```
+	labnag \\
+		--message 'Config errors detected' \\
+		--button-dismiss 'Close' \\
+		--layer overlay \\
+		--timeout 0 \\
+		--detailed-message
+	```
+
+	Example using `zenity`:
+	```
+	<core>
+	  <errorCommand>zenity --title='Config Error' --text-info</errorCommand>
+	</core>
 	```
 
 ## PLACEMENT
@@ -529,6 +553,10 @@ extending outward from the snapped edge.
 	Show an overlay when snapping a window to an output edge.
 	Default is yes.
 
+*<snapping><overlay><placement>* [above|below]
+	Place the snap-overlay above the currently dragged window
+	instead of below it. Default is below.
+
 *<snapping><overlay><delay><inner>*++
 *<snapping><overlay><delay><outer>*
 	Sets the delay to show an overlay when snapping a window to each type of
@@ -565,6 +593,10 @@ extending outward from the snapped edge.
 	The default is "always".
 
 ## REGIONS
+*<regions dropIndicator="">*
+	*dropIndicator* [yes|no] Show "drop zones" when moving a window without
+	any pressed modifier, in the center of each defined <region>. The window
+	is snapped to the region when dropped in it. Default is no.
 
 *<regions><region name="snap-1" x="10%" y="10%" width="80%" height="80%">*
 	Define snap regions. The regions are calculated based on the usable area
@@ -663,6 +695,8 @@ extending outward from the snapped edge.
 	- MenuHeader - menu title
 	- MenuItem - menu item (currently only root menu)
 	- OnScreenDisplay - items in the on screen display
+	- RegionDrop - Label for region drop indicators when
+	  <regions dropIndicator=""> is enabled.
 	If no place attribute is provided, the setting will be applied to all
 	places.
 
@@ -887,7 +921,14 @@ input-devices by the Wayland protocol.
 *<mouse><doubleClickTime>*
 	Set double click time in milliseconds. Default is 500.
 
-*<mouse><context name=""><mousebind button="" direction="" action=""><action>*
+*<mouse><hideCursor>*
+	Hide cursor while idle. Default is false.
+
+*<mouse><hideCursorDelay>*
+	Set hide cursor delay in milliseconds. Default is 5000.
+
+*<mouse><context name=""><mousebind button="" direction="" action=""
+overrideInhibition=""><action>*
 	Multiple *<mousebind>* can exist within one *<context>*; and multiple
 	*<action>* can exist within one *<mousebind>*.
 
@@ -984,6 +1025,13 @@ input-devices by the Wayland protocol.
   </context>
 </mouse>
 ```
+
+	*overrideInhibition* [yes|no]
+		Make this mousebind work even if the view inhibits
+		keybinds/mousebinds with `ToggleKeybinds` action.
+		This can be used to prevent mousebinds from being delivered
+		to Virtual Machines, VNC clients or nested compositors.
+		Default is no.
 
 *<mouse><default />*
 	Load default mousebinds. This is an addition to the openbox
@@ -1148,6 +1196,9 @@ Note: To rotate touch events with output rotation, use the libinput
     <leftHanded></leftHanded>
     <pointerSpeed></pointerSpeed>
     <accelProfile></accelProfile>
+    <motionCurve step="" points="" />
+    <scrollCurve step="" points="" />
+    <fallbackCurve step="" points="" />
     <tap>yes</tap>
     <tapButtonMap></tapButtonMap>
     <tapAndDrag></tapAndDrag>
@@ -1156,10 +1207,12 @@ Note: To rotate touch events with output rotation, use the libinput
     <middleEmulation></middleEmulation>
     <disableWhileTyping></disableWhileTyping>
     <clickMethod></clickMethod>
+    <clickfingerButtonMap></clickfingerButtonMap>
     <scrollMethod></scrollMethod>
     <scrollButton></scrollButton>
     <sendEventsMode></sendEventsMode>
     <calibrationMatrix></calibrationMatrix>
+    <rotationAngle></rotationAngle>
     <scrollFactor>1.0</scrollFactor>
   </device>
 </libinput>
@@ -1198,11 +1251,74 @@ Note: To rotate touch events with output rotation, use the libinput
 	\-1.0 and 1.0, with 0.0 being the default in most cases, and 1.0 being
 	the fastest.
 
-*<libinput><device><accelProfile>* [flat|adaptive]
+*<libinput><device><accelProfile>* [flat|adaptive|custom]
 	Set the pointer's acceleration profile for this category. Flat applies
 	no acceleration (the pointers velocity is constant), while adaptive
 	changes the pointers speed based the actual speed of your mouse or
 	finger on your touchpad.
+
+	The *custom* profile explicitly opts this category into libinput's native
+	custom acceleration. Without this selection, custom curves are ignored
+	and existing acceleration behavior is unchanged. Custom applies to the
+	whole device, replacing adaptive or flat acceleration. *pointerSpeed*
+	has no effect while custom is active. Removing the custom selection and
+	reloading restores the configured profile (or the device default).
+
+*<libinput><device><motionCurve>* step="FLOAT" points="FLOAT FLOAT ..."
+
+*<libinput><device><scrollCurve>* step="FLOAT" points="FLOAT FLOAT ..."
+
+*<libinput><device><fallbackCurve>* step="FLOAT" points="FLOAT FLOAT ..."
+	Configure libinput's custom Motion, Scroll and Fallback functions.
+	These require *accelProfile* to be *custom*. Motion controls pointer
+	movement; Scroll controls scrolling supported by libinput for the device.
+	Fallback covers unspecified functions and other movement types, including
+	pinch gesture movement; it is not a dedicated pinch-scale control.
+
+	*step* must be finite and greater than zero. *points* must contain 2 to
+	32 finite, non-negative output speeds, separated by whitespace. Input
+	speeds are 0, step, 2 times step, and so on, in device units per
+	millisecond. With nr_points values, the explicitly defined input-speed
+	samples run from 0.0 through step times (nr_points - 1). Libinput
+	linearly interpolates between these samples and linearly extrapolates
+	above the final sample using the final two points; it does not clamp
+	the input speed to the explicitly defined sample range.
+	These values are output speeds, not multipliers. At a non-zero input
+	speed, the effective acceleration factor is output_speed / input_speed.
+	For example, input 0.20 and output 0.040 give a factor of 0.20.
+	The identity curve step="1" points="0 1" gives a factor of one.
+	The same fields may be written as child elements:
+
+```
+<motionCurve>
+  <step>1</step>
+  <points>0 1</points>
+</motionCurve>
+```
+
+	Unspecified Motion and Scroll functions use Fallback. Unspecified Fallback
+	uses libinput's unaccelerated default. A scroll-only configuration thus
+	does not preserve adaptive pointer motion. *scrollFactor* still scales
+	the resulting scroll events. Curves depend on the device and require
+	tuning; they are not equivalent to an adaptive profile.
+
+	Example tuned on a Dell XPS 15 9520 for precise low-speed two-finger
+	scrolling while retaining responsive faster scrolling. These values are
+	device- and user-specific, not universal defaults. Only Scroll is tuned;
+	Motion and Fallback are custom 1:1 functions, not adaptive acceleration.
+
+```
+<accelProfile>custom</accelProfile>
+<motionCurve step="1" points="0 1" />
+<fallbackCurve step="1" points="0 1" />
+<scrollCurve step="0.10" points="0 0.015 0.040 0.075 0.120 0.210 0.348 0.546 0.800 0.990 1.100" />
+```
+
+	A malformed curve or a configuration rejected by libinput is logged
+	and the custom configuration is not applied. On reload, a fresh custom
+	configuration is created so omitted curves return to their defaults.
+	If the device does not support custom acceleration, its default profile
+	is retained.
 
 *<libinput><device><tap>* [yes|no]
 	Enable or disable tap-to-click for this category. This is enabled by
@@ -1262,6 +1378,17 @@ Note: To rotate touch events with output rotation, use the libinput
 
 	The default method depends on the touchpad hardware.
 
+*<libinput><device><clickfingerButtonMap>* [lrm|lmr]
+	When the *clickfinger* click method is in use, set the buttons mapped
+	to one-, two-, and three-finger clicks to the left button, right
+	button, and middle button, respectively (lrm), or to left button,
+	middle button, and right button (lmr).
+
+	The default mapping depends on the touchpad hardware.
+
+	This has no effect on devices which do not support the *clickfinger*
+	click method.
+
 *<libinput><device><scrollMethod>* [none|twofinger|edge|onbutton]
 	Configure the method by which physical movements are mapped to scroll
 	events.
@@ -1315,6 +1442,16 @@ The most common matrices are:
 
 	visit https://wayland.freedesktop.org/libinput/doc/latest/absolute-axes.html#calibration-of-absolute-devices
 	for more information.
+
+*<libinput><device><rotationAngle>* [0-359]
+	Rotate the device by the given angle in degrees clockwise. Motion events
+	are adjusted accordingly, which also rotates the direction of scrolling
+	and gestures. This is meant for devices which are physically mounted at
+	an angle, such as a trackball turned on its side.
+
+	This has no effect on devices for which libinput reports no rotation
+	support. It adjusts relative motion only; use *calibrationMatrix* to
+	rotate an absolute device such as a touchscreen.
 
 *<libinput><scrollFactor>*
 	Set scroll factor. Default is 1.0.

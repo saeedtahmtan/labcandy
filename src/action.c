@@ -14,6 +14,7 @@
 #include "common/macros.h"
 #include "common/list.h"
 #include "common/mem.h"
+#include "common/nag.h"
 #include "common/parse-bool.h"
 #include "common/spawn.h"
 #include "common/string-helpers.h"
@@ -92,6 +93,8 @@ struct action_arg_list {
 	X(MAXIMIZE, "Maximize") \
 	X(UNMAXIMIZE, "UnMaximize") \
 	X(TOGGLE_FULLSCREEN, "ToggleFullscreen") \
+	X(SET_FULLSCREEN, "SetFullscreen") \
+	X(UNSET_FULLSCREEN, "UnsetFullscreen") \
 	X(SET_DECORATIONS, "SetDecorations") \
 	X(TOGGLE_DECORATIONS, "ToggleDecorations") \
 	X(TOGGLE_ALWAYS_ON_TOP, "ToggleAlwaysOnTop") \
@@ -347,7 +350,7 @@ action_arg_from_xml_node(struct action *action, const char *nodename, const char
 			} else if (!strcasecmp(content, "current")) {
 				action_arg_add_int(action, argument, CYCLE_WORKSPACE_CURRENT);
 			} else {
-				wlr_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
+				nag_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
 					action_names[action->type], argument, content);
 			}
 			goto cleanup;
@@ -360,7 +363,7 @@ action_arg_from_xml_node(struct action *action, const char *nodename, const char
 			} else if (!strcasecmp(content, "focused")) {
 				action_arg_add_int(action, argument, CYCLE_OUTPUT_FOCUSED);
 			} else {
-				wlr_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
+				nag_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
 					action_names[action->type], argument, content);
 			}
 			goto cleanup;
@@ -371,7 +374,7 @@ action_arg_from_xml_node(struct action *action, const char *nodename, const char
 			} else if (!strcasecmp(content, "current")) {
 				action_arg_add_int(action, argument, CYCLE_APP_ID_CURRENT);
 			} else {
-				wlr_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
+				nag_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
 					action_names[action->type], argument, content);
 			}
 			goto cleanup;
@@ -401,7 +404,7 @@ action_arg_from_xml_node(struct action *action, const char *nodename, const char
 		if (!strcmp(argument, "direction")) {
 			enum view_axis axis = view_axis_parse(content);
 			if (axis == VIEW_AXIS_NONE || axis == VIEW_AXIS_INVALID) {
-				wlr_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
+				nag_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
 					action_names[action->type], argument, content);
 			} else {
 				action_arg_add_int(action, argument, axis);
@@ -415,7 +418,7 @@ action_arg_from_xml_node(struct action *action, const char *nodename, const char
 			if (mode != LAB_SSD_MODE_INVALID) {
 				action_arg_add_int(action, argument, mode);
 			} else {
-				wlr_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
+				nag_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
 					action_names[action->type], argument, content);
 			}
 			goto cleanup;
@@ -430,7 +433,7 @@ action_arg_from_xml_node(struct action *action, const char *nodename, const char
 			enum lab_edge edge = lab_edge_parse(content,
 				/*tiled*/ true, /*any*/ false);
 			if (edge == LAB_EDGE_NONE || edge == LAB_EDGE_CENTER) {
-				wlr_log(WLR_ERROR,
+				nag_log(WLR_ERROR,
 					"Invalid argument for action %s: '%s' (%s)",
 					action_names[action->type], argument, content);
 			} else {
@@ -497,7 +500,7 @@ action_arg_from_xml_node(struct action *action, const char *nodename, const char
 			enum lab_edge edge = lab_edge_parse(content,
 				/*tiled*/ false, /*any*/ false);
 			if (edge == LAB_EDGE_NONE) {
-				wlr_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
+				nag_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
 					action_names[action->type], argument, content);
 			} else {
 				action_arg_add_int(action, argument, edge);
@@ -521,7 +524,7 @@ action_arg_from_xml_node(struct action *action, const char *nodename, const char
 			enum lab_placement_policy policy =
 				view_placement_parse(content);
 			if (policy == LAB_PLACE_INVALID) {
-				wlr_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
+				nag_log(WLR_ERROR, "Invalid argument for action %s: '%s' (%s)",
 						action_names[action->type], argument, content);
 			} else {
 				action_arg_add_int(action, argument, policy);
@@ -542,7 +545,7 @@ action_arg_from_xml_node(struct action *action, const char *nodename, const char
 		goto cleanup;
 	}
 
-	wlr_log(WLR_ERROR, "Invalid argument for action %s: '%s'",
+	nag_log(WLR_ERROR, "Invalid argument for action %s: '%s'",
 		action_names[action->type], argument);
 
 cleanup:
@@ -557,7 +560,7 @@ action_type_from_str(const char *action_name)
 			return i;
 		}
 	}
-	wlr_log(WLR_ERROR, "Invalid action: %s", action_name);
+	nag_log(WLR_ERROR, "Invalid action: %s", action_name);
 	return ACTION_TYPE_INVALID;
 }
 
@@ -565,7 +568,7 @@ struct action *
 action_create(const char *action_name)
 {
 	if (!action_name) {
-		wlr_log(WLR_ERROR, "action name not specified");
+		nag_log(WLR_ERROR, "action name not specified");
 		return NULL;
 	}
 
@@ -817,6 +820,15 @@ view_for_action(struct view *activator, struct action *action, struct cursor_con
 		return ctx->view;
 	}
 	default:
+		/*
+		 * While the window switcher is up, the active view is not the
+		 * one the user is looking at, so act on the view highlighted
+		 * in the OSD instead.
+		 */
+		if (server.input_mode == LAB_INPUT_STATE_CYCLE
+				&& server.cycle.selected_view) {
+			return server.cycle.selected_view;
+		}
 		return server.active_view;
 	}
 }
@@ -1199,6 +1211,16 @@ run_action(struct view *view, struct action *action,
 	case ACTION_TYPE_TOGGLE_FULLSCREEN:
 		if (view) {
 			view_toggle_fullscreen(view);
+		}
+		break;
+	case ACTION_TYPE_SET_FULLSCREEN:
+		if (view) {
+			view_set_fullscreen(view, true);
+		}
+		break;
+	case ACTION_TYPE_UNSET_FULLSCREEN:
+		if (view) {
+			view_set_fullscreen(view, false);
 		}
 		break;
 	case ACTION_TYPE_SET_DECORATIONS:
@@ -1614,6 +1636,29 @@ run_action(struct view *view, struct action *action,
 	}
 }
 
+/*
+ * Actions allowed to run while the window switcher is up. Anything which
+ * changes focus, opens a menu or starts an interactive move/resize would
+ * fight with the switcher's focus override, so keep this list short.
+ *
+ * Iconify is deliberately absent: view_minimize() refuses to run while
+ * input_mode is LAB_INPUT_STATE_CYCLE, so allowing it here would only
+ * produce a log message.
+ */
+static bool
+action_is_allowed_while_cycling(enum action_type type)
+{
+	switch (type) {
+	case ACTION_TYPE_NEXT_WINDOW:
+	case ACTION_TYPE_PREVIOUS_WINDOW:
+	case ACTION_TYPE_CLOSE:
+	case ACTION_TYPE_KILL:
+		return true;
+	default:
+		return false;
+	}
+}
+
 void
 actions_run(struct view *activator, struct wl_list *actions, struct cursor_context *cursor_ctx)
 {
@@ -1633,10 +1678,9 @@ actions_run(struct view *activator, struct wl_list *actions, struct cursor_conte
 	struct action *action;
 	wl_list_for_each(action, actions, link) {
 		if (server.input_mode == LAB_INPUT_STATE_CYCLE
-				&& action->type != ACTION_TYPE_NEXT_WINDOW
-				&& action->type != ACTION_TYPE_PREVIOUS_WINDOW) {
-			wlr_log(WLR_INFO, "Only NextWindow or PreviousWindow "
-				"actions are accepted while window switching.");
+				&& !action_is_allowed_while_cycling(action->type)) {
+			wlr_log(WLR_INFO, "Action %s is not accepted while "
+				"window switching.", action_names[action->type]);
 			continue;
 		}
 

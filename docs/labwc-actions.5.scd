@@ -94,7 +94,7 @@ Actions are used in menus and keyboard/mouse bindings.
 	This action is deprecated from v0.7.3. To ensure your config works in
 	future labwc releases, please use:
 
-	*<action name="AutoPlace" policy="cursor">*
+	*<action name="AutoPlace" policy="cursor" />*
 
 *<action name="MoveRelative" x="" y="" />*
 	Move window relative to its current position. Positive value of x moves
@@ -138,6 +138,10 @@ Actions are used in menus and keyboard/mouse bindings.
 	Default keybinds for NextWindow and PreviousWindow are Alt-Tab and
 	Shift-Alt-Tab. While cycling through windows, the arrow keys move the
 	selected window forwards/backwards and the escape key halts the cycling.
+
+	Other actions are ignored while the Window Switcher is up, except for
+	Close and Kill, which act on the window selected in the OSD rather than
+	the still-focused one.
 
 	NextWindowImmediate and PreviousWindowImmediate skip the Window Switcher
 	and OSD, useful for binding to keys without modifiers.
@@ -230,6 +234,15 @@ Actions are used in menus and keyboard/mouse bindings.
 
 *<action name="ToggleFullscreen" />*
 	Toggle fullscreen state of focused window.
+
+*<action name="SetFullscreen" />*
+	Set the fullscreen state of focused window. This makes the focused window
+	fullscreen. It has no effect if the focused window is already fullscreen.
+
+*<action name="UnsetFullscreen" />*
+	Unset the fullscreen state of the focused window. This returns the focused
+	window to its original dimensions. It has no effect if the focused window is
+	not fullscreen.
 
 *<action name="ToggleMaximize" direction="value" />*
 	Toggle maximize state of focused window. Supported directions are
@@ -513,6 +526,9 @@ Actions that execute other actions. Used in keyboard/mouse bindings.
 
 		*omnipresent* [yes|no]
 			Whether or not the client is visible on all desktops.
+
+		*fullscreen* [yes|no]
+			Whether or not the client is fullscreen.
 
 		*desktop*
 			The desktop the client is currently on. This can be the

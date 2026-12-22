@@ -83,6 +83,13 @@ keyboard_get_all_modifiers(struct seat *seat)
 		}
 		struct keyboard *kb = wl_container_of(input, kb, base);
 		if (kb->is_virtual) {
+			/*
+			 * Exclude IME virtual keyboards so stuck modifiers
+			 * don't keep OSDs (like window switchers) open.
+			 */
+			if (keyboard_is_emulated_by_input_method(kb)) {
+				continue;
+			}
 			modifiers |= wlr_keyboard_get_modifiers(kb->wlr_keyboard);
 		}
 	}
@@ -449,6 +456,7 @@ handle_menu_keys(struct keysyms *syms)
 			};
 			break;
 		case XKB_KEY_Escape:
+		case XKB_KEY_Super_L:
 			menu_close_root();
 			cursor_update_focus();
 			break;
@@ -457,9 +465,7 @@ handle_menu_keys(struct keysyms *syms)
 			if (accelerator == 0) {
 				continue;
 			}
-			if (menu_item_select_by_accelerator(accelerator)) {
-				menu_call_selected_actions();
-			}
+			menu_process_accelerator(accelerator);
 			break;
 		}}
 		break;
@@ -767,17 +773,12 @@ set_layout(struct wlr_keyboard *kb)
 	static bool fallback_mode;
 
 	struct xkb_rule_names rules = { 0 };
-	enum xkb_context_flags ctx_flags = XKB_CONTEXT_NO_FLAGS;
-#ifdef __ANDROID__
 	/*
-	 * Android's bionic libc implements secure_getenv() as a function
-	 * that always returns NULL (the app process has no AT_SECURE).
-	 * This prevents xkbcommon from reading XKB_DEFAULT_LAYOUT and
-	 * friends via secure_getenv(). Use the flag to fall back to
-	 * regular getenv() which works fine on Android.
+	 * Allow libxkbcommon to read XKB_* env vars even if running with elevated
+	 * privleges (mostly a non-empty permitted capability set or when on Android).
+	 * Internally this causes it to use getenv() rather than secure_getenv().
 	 */
-	ctx_flags |= XKB_CONTEXT_NO_SECURE_GETENV;
-#endif
+	enum xkb_context_flags ctx_flags = XKB_CONTEXT_NO_SECURE_GETENV;
 	struct xkb_context *context = xkb_context_new(ctx_flags);
 	struct xkb_keymap *keymap = xkb_map_new_from_names(context, &rules,
 		XKB_KEYMAP_COMPILE_NO_FLAGS);

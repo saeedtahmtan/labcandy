@@ -87,6 +87,7 @@ struct rcxml {
 	bool xwayland_persistence;
 	bool primary_selection;
 	char *prompt_command;
+	char *error_command;
 
 	/* placement */
 	enum lab_placement_policy placement_policy;
@@ -120,6 +121,7 @@ struct rcxml {
 	struct font font_menuheader;
 	struct font font_menuitem;
 	struct font font_osd;
+	struct font font_regiondrop;
 
 	/* Pointer to current theme */
 	struct theme *theme;
@@ -137,6 +139,8 @@ struct rcxml {
 	/* mouse */
 	long doubleclick_time;     /* in ms */
 	struct wl_list mousebinds; /* struct mousebind.link */
+	bool hide_cursor;
+	int hide_cursor_delay;
 
 	/* touch tablet */
 	struct wl_list touch_configs;
@@ -171,6 +175,7 @@ struct rcxml {
 	int snap_edge_range_outer;
 	int snap_edge_corner_range;
 	bool snap_overlay_enabled;
+	bool snap_overlay_on_top;
 	int snap_overlay_delay_inner;
 	int snap_overlay_delay_outer;
 	bool snap_top_maximize;
@@ -191,6 +196,7 @@ struct rcxml {
 
 	/* Regions */
 	struct wl_list regions;  /* struct region.link */
+	bool regions_drop_indicator;
 
 	/* Window Switcher */
 	struct {

@@ -6,6 +6,7 @@ href="https://github.com/labwc/labwc-scope#readme">Scope</a>] [<a
 href="https://web.libera.chat/gamja/?channels=#labwc">IRC&nbsp;Channel</a>] [<a
 href="NEWS.md">Release&nbsp;Notes</a>]</h3>
 
+- [0. Direction](#0-direction)
 - [1. Project Description](#1-project-description)
   - [1.1 What Is This?](#11-what-is-this)
   - [1.2 Why](#12-why)
@@ -20,6 +21,35 @@ href="NEWS.md">Release&nbsp;Notes</a>]</h3>
   - [5.1 Gaming](#51-gaming)
 - [6. Integration](#6-integration)
 - [7. Translations](#7-translations)
+
+## 0. Direction
+
+Labwc has been conservative with new features since the beginning of 2026, and
+the project lead (@johanmalm) consider labwc to be in a good spot in terms of
+features. To set expectations, feature additions are expected to be rare and
+always in line with philosophy(7).
+
+This should not be interpreted as labwc being a dormant or "finished" project.
+Quite the opposite - we consider this a sign that labwc has reached a degree of
+maturity where development can focus less on adding features and more on making
+what already exists work well.
+
+There is still substantial work to do. Wayland and the libraries on which labwc
+depends continue to evolve, hardware and desktop environments continue to
+change, bugs will always need fixing, and existing functionality can always be
+improved. These things provide an ongoing stream of meaningful development
+without requiring labwc's feature set to continually expand.
+
+New features are therefore not prohibited. They simply need to justify their
+place in a project whose shape is now reasonably well established. We would
+rather see labwc remain a small, focused and dependable compositor than
+gradually accumulate features that do not clearly belong.
+
+References:
+
+- [Philosophy](https://labwc.github.io/labwc-philosophy.7.html)
+- [Use of AI generated content](https://github.com/labwc/labwc/blob/master/CONTRIBUTING.md#use-of-ai-generated-content)
+- [Project Scope](https://github.com/labwc/labwc-scope)
 
 ## 1. Project Description
 
@@ -153,8 +183,6 @@ Build dependencies include:
 - meson, ninja, gcc/clang
 - wayland-protocols
 
-Disable xwayland with `meson setup -Dxwayland=disabled build/`
-
 For OS/distribution specific details see [wiki].
 
 If the right version of `wlroots` is not found on the system, the build setup
@@ -171,6 +199,33 @@ If installing after using the wlroots.wrap file, use the following to
 prevent installing the wlroots headers:
 
     meson install --skip-subprojects -C build/
+
+### 2.1 Compilation variants
+
+#### 2.1.1 Enforce wlroots backends
+
+Automatically fetching and building wlroots as subproject will use the `auto`
+flag for its backends. If any dependency for the drm backend is missing it will
+not be enabled, causing labwc being unable to run as system compositor. You can
+enforce the drm backend by adding `-Dwlroots:backends=drm,libinput,x11` to the
+original ´meson setup` call or configure it afterwards with `meson configure
+build -Dwlroots:backends=drm,libinput,x11`. This causes the wlroots compilation
+to fail when missing any dependency for the relevant backends rather than
+silently disabling it.
+
+#### 2.1.2 Minimal
+
+If you don't intend to run any X11 applications and want the most minimal labwc
+you can disable xwayland with
+`meson setup -Dxwayland=disabled -Dwlroots:xwayland=disabled build/`.
+
+To additionally disable the X11 backend of wlroots (allowing labwc to run as
+usual X11 client) you can add `-Dwlroots:backends=drm,libinput`.
+
+Application icons can be disabled with `-Dicon=disabled` and SVG button icons
+can be disabled with `-Dsvg=disabled`.
+
+See `meson configure build` for a full list of compile options.
 
 ## 3. Configuration
 

@@ -89,6 +89,14 @@ static_assert(
 	ARRAY_SIZE(cursors_x11) == LAB_CURSOR_COUNT,
 	"X11 cursor names are out of sync");
 
+static int
+hide_cursor(void *data)
+{
+	struct seat *seat = data;
+	cursor_set_visible(seat, false);
+	return 0;
+}
+
 enum lab_cursors
 cursor_get_from_edge(enum lab_edge resize_edges)
 {
@@ -652,6 +660,7 @@ cursor_process_motion(uint32_t time, double *sx, double *sy)
 	struct mousebind *mousebind;
 	wl_list_for_each(mousebind, &rc.mousebinds, link) {
 		if (ctx.type == LAB_NODE_CLIENT
+				&& !mousebind->override_inhibition
 				&& view_inhibits_actions(ctx.view, &mousebind->actions)) {
 			continue;
 		}
@@ -739,7 +748,10 @@ static void
 warp_cursor_to_constraint_hint(struct seat *seat,
 		struct wlr_pointer_constraint_v1 *constraint)
 {
-	if (!server.active_view) {
+	struct view *view = server.active_view;
+	struct wlr_layer_surface_v1 *layer = server.seat.focused_layer;
+	struct wlr_surface *surface = constraint ? constraint->surface : NULL;
+	if (!surface || (!view && !layer)) {
 		return;
 	}
 
@@ -747,9 +759,19 @@ warp_cursor_to_constraint_hint(struct seat *seat,
 			& WLR_POINTER_CONSTRAINT_V1_STATE_CURSOR_HINT) {
 		double sx = constraint->current.cursor_hint.x;
 		double sy = constraint->current.cursor_hint.y;
-		wlr_cursor_warp(seat->cursor, NULL,
-			server.active_view->current.x + sx,
-			server.active_view->current.y + sy);
+		int x = 0;
+		int y = 0;
+		if (view && view->surface == surface) {
+			x = view->current.x;
+			y = view->current.y;
+		} else if (layer && layer->surface == surface) {
+			struct wlr_scene_tree *scene_tree = surface->data;
+			x = scene_tree->node.x;
+			y = scene_tree->node.y;
+		} else {
+			return;
+		}
+		wlr_cursor_warp(seat->cursor, NULL, x + sx, y + sy);
 
 		/* Make sure we are not sending unnecessary surface movements */
 		wlr_seat_pointer_warp(seat->wlr_seat, sx, sy);
@@ -800,7 +822,9 @@ create_constraint(struct wl_listener *listener, void *data)
 	wl_signal_add(&wlr_constraint->events.destroy, &constraint->destroy);
 
 	struct view *view = server.active_view;
-	if (view && view->surface == wlr_constraint->surface) {
+	struct wlr_layer_surface_v1 *layer = server.seat.focused_layer;
+	if ((view && view->surface == wlr_constraint->surface)
+			|| (layer && layer->surface == wlr_constraint->surface)) {
 		constrain_cursor(wlr_constraint);
 	}
 }
@@ -839,7 +863,13 @@ constrain_cursor(struct wlr_pointer_constraint_v1
 static void
 apply_constraint(struct seat *seat, struct wlr_pointer *pointer, double *x, double *y)
 {
-	if (!server.active_view) {
+	struct view *view = server.active_view;
+	struct wlr_layer_surface_v1 *layer = server.seat.focused_layer;
+	struct wlr_surface *surface = seat->current_constraint
+		? seat->current_constraint->surface
+		: NULL;
+
+	if (!surface || (!view && !layer)) {
 		return;
 	}
 	if (!seat->current_constraint
@@ -852,8 +882,16 @@ apply_constraint(struct seat *seat, struct wlr_pointer *pointer, double *x, doub
 	double sx = seat->cursor->x;
 	double sy = seat->cursor->y;
 
-	sx -= server.active_view->current.x;
-	sy -= server.active_view->current.y;
+	if (view && view->surface == surface) {
+		sx -= view->current.x;
+		sy -= view->current.y;
+	} else if (layer && layer->surface == surface) {
+		struct wlr_scene_tree *scene_tree = surface->data;
+		sx -= scene_tree->node.x;
+		sy -= scene_tree->node.y;
+	} else {
+		return;
+	}
 
 	double sx_confined, sy_confined;
 	if (!wlr_region_confine(&seat->current_constraint->region, sx, sy,
@@ -924,6 +962,11 @@ handle_motion(struct wl_listener *listener, void *data)
 	struct seat *seat = wl_container_of(listener, seat, on_cursor.motion);
 	struct wlr_pointer_motion_event *event = data;
 	idle_manager_notify_activity(seat->wlr_seat);
+
+	if (rc.hide_cursor) {
+		wl_event_source_timer_update(server.hide_cursor_timer, rc.hide_cursor_delay);
+	}
+
 	cursor_set_visible(seat, /* visible */ true);
 
 	if (seat->cursor_scroll_wheel_emulation) {
@@ -978,6 +1021,11 @@ handle_motion_absolute(struct wl_listener *listener, void *data)
 	struct seat *seat = wl_container_of(listener, seat, on_cursor.motion_absolute);
 	struct wlr_pointer_motion_absolute_event *event = data;
 	idle_manager_notify_activity(seat->wlr_seat);
+
+	if (rc.hide_cursor) {
+		wl_event_source_timer_update(server.hide_cursor_timer, rc.hide_cursor_delay);
+	}
+
 	cursor_set_visible(seat, /* visible */ true);
 
 	double lx, ly;
@@ -1003,6 +1051,7 @@ process_release_mousebinding(struct cursor_context *ctx, uint32_t button)
 
 	wl_list_for_each(mousebind, &rc.mousebinds, link) {
 		if (ctx->type == LAB_NODE_CLIENT
+				&& !mousebind->override_inhibition
 				&& view_inhibits_actions(ctx->view, &mousebind->actions)) {
 			continue;
 		}
@@ -1074,6 +1123,7 @@ process_press_mousebinding(struct cursor_context *ctx,
 
 	wl_list_for_each(mousebind, &rc.mousebinds, link) {
 		if (ctx->type == LAB_NODE_CLIENT
+				&& !mousebind->override_inhibition
 				&& view_inhibits_actions(ctx->view, &mousebind->actions)) {
 			continue;
 		}
@@ -1293,6 +1343,11 @@ handle_button(struct wl_listener *listener, void *data)
 	struct seat *seat = wl_container_of(listener, seat, on_cursor.button);
 	struct wlr_pointer_button_event *event = data;
 	idle_manager_notify_activity(seat->wlr_seat);
+
+	if (rc.hide_cursor) {
+		wl_event_source_timer_update(server.hide_cursor_timer, rc.hide_cursor_delay);
+	}
+
 	cursor_set_visible(seat, /* visible */ true);
 
 	bool notify;
@@ -1398,6 +1453,7 @@ process_cursor_axis(enum wl_pointer_axis orientation,
 		struct mousebind *mousebind;
 		wl_list_for_each(mousebind, &rc.mousebinds, link) {
 			if (ctx.type == LAB_NODE_CLIENT
+					&& !mousebind->override_inhibition
 					&& view_inhibits_actions(ctx.view, &mousebind->actions)) {
 				continue;
 			}
@@ -1439,6 +1495,11 @@ handle_axis(struct wl_listener *listener, void *data)
 	struct seat *seat = wl_container_of(listener, seat, on_cursor.axis);
 	struct wlr_pointer_axis_event *event = data;
 	idle_manager_notify_activity(seat->wlr_seat);
+
+	if (rc.hide_cursor) {
+		wl_event_source_timer_update(server.hide_cursor_timer, rc.hide_cursor_delay);
+	}
+
 	cursor_set_visible(seat, /* visible */ true);
 
 	/* input->scroll_factor is set for pointer/touch devices */
@@ -1645,6 +1706,13 @@ cursor_init(struct seat *seat)
 	CONNECT_SIGNAL(cursor_shape_manager, seat, request_set_shape);
 	CONNECT_SIGNAL(seat->wlr_seat, seat, request_set_selection);
 	CONNECT_SIGNAL(seat->wlr_seat, seat, request_set_primary_selection);
+
+	if (rc.hide_cursor) {
+		server.hide_cursor_timer = wl_event_loop_add_timer(
+			server.wl_event_loop, hide_cursor, seat);
+		wl_event_source_timer_update(server.hide_cursor_timer,
+			rc.hide_cursor_delay);
+	}
 }
 
 void cursor_finish(struct seat *seat)
