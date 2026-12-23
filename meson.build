@@ -54,6 +54,16 @@ if fs.is_dir('.git')
 endif
 add_project_arguments('-DLABWC_VERSION=@0@'.format(version), language: 'c')
 
+have_scenefx = false
+scenefx_dep = declare_dependency()
+if not get_option('scene-fx').disabled()
+  scenefx_proj = subproject('scenefx', required: get_option('scene-fx'))
+  if scenefx_proj.found()
+    have_scenefx = true
+    scenefx_dep = scenefx_proj.get_variable('scenefx')
+  endif
+endif
+
 wlroots = dependency(
   'wlroots-0.20',
   default_options: ['default_library=static', 'examples=false'],
@@ -119,6 +129,7 @@ else
 	have_xwayland = false
 endif
 conf_data = configuration_data()
+conf_data.set10('HAVE_SCENEFX', have_scenefx)
 conf_data.set10('HAVE_XWAYLAND', have_xwayland)
 
 if get_option('svg').disabled()
@@ -192,6 +203,10 @@ if have_libsfdo
   ]
 endif
 
+if have_scenefx
+  labwc_deps += [scenefx_dep]
+endif
+
 subdir('include')
 subdir('src')
 subdir('docs')
@@ -210,6 +225,10 @@ executable(
   install: true,
   link_args: link_args,
 )
+
+foreach lucide_icon : ['x', 'minus', 'square', 'copy', 'chevron-down', 'chevron-up', 'layers', 'menu', 'wifi', 'bluetooth', 'ethernet-port', 'battery']
+  install_data('data/lucide/' + lucide_icon + '.svg', install_dir: get_option('datadir') / 'labwc/icons/lucide')
+endforeach
 
 install_data('data/labwc.desktop', install_dir: get_option('datadir') / 'wayland-sessions')
 

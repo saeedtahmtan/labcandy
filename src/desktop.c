@@ -4,7 +4,7 @@
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_output_layout.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xdg_shell.h>
@@ -439,6 +439,14 @@ get_cursor_context(void)
 
 				return ret;
 			case LAB_NODE_REGION_DROP_INDICATOR:
+				ret.type = desc->type;
+				return ret;
+			case LAB_NODE_ROOT:
+				ret.type = desc->type;
+				return ret;
+			case LAB_NODE_DOCK_ITEM:
+				/* Always return the descriptor node for dock items */
+				ret.node = node;
 				ret.type = desc->type;
 				return ret;
 			default:

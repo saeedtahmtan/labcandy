@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #define _POSIX_C_SOURCE 200809L
+#include "dock.h"
+#include "topbar.h"
 #include <getopt.h>
 #include <pango/pangocairo.h>
 #include <signal.h>
@@ -290,6 +292,8 @@ main(int argc, char *argv[])
 	struct theme theme = { 0 };
 	theme_init(&theme, rc.theme_name);
 	rc.theme = &theme;
+	dock_reconfigure();
+	topbar_reconfigure();
 
 	menu_init();
 

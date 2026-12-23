@@ -4,10 +4,11 @@
 #include <wlr/render/swapchain.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output_layout.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include "config/rcxml.h"
 #include "common/box.h"
 #include "common/buf.h"
+#include "common/graphic-helpers.h"
 #include "common/lab-scene-rect.h"
 #include "common/list.h"
 #include "common/mem.h"
@@ -17,6 +18,7 @@
 #include "node.h"
 #include "output.h"
 #include "scaled-buffer/scaled-font-buffer.h"
+#include "scaled-buffer/scaled-rounded-rect-buffer.h"
 #include "scaled-buffer/scaled-icon-buffer.h"
 #include "theme.h"
 #include "view.h"
@@ -25,7 +27,7 @@ struct cycle_osd_thumbnail_item {
 	struct cycle_osd_item base;
 	struct scaled_font_buffer *normal_label;
 	struct scaled_font_buffer *active_label;
-	struct lab_scene_rect *active_bg;
+	struct wlr_scene_buffer *active_bg;
 };
 
 static void
@@ -151,15 +153,11 @@ create_item_scene(struct wlr_scene_tree *parent, struct view *view,
 	item->base.view = view;
 
 	/* background for selected item */
-	struct lab_scene_rect_options opts = {
-		.border_colors = (float *[1]) { switcher_theme->item_active_border_color },
-		.nr_borders = 1,
-		.border_width = switcher_theme->item_active_border_width,
-		.bg_color = switcher_theme->item_active_bg_color,
-		.width = switcher_theme->item_width,
-		.height = switcher_theme->item_height,
-	};
-	item->active_bg = lab_scene_rect_create(tree, &opts);
+	item->active_bg = surface_bg_create(tree, 0, 0,
+		switcher_theme->item_width, switcher_theme->item_height,
+		rc.osd_corner_radius, switcher_theme->item_active_bg_color,
+		switcher_theme->item_active_border_color,
+		switcher_theme->item_active_border_width);
 
 	/* hitbox for mouse clicks */
 	lab_wlr_scene_rect_create(tree, switcher_theme->item_width,
@@ -283,24 +281,22 @@ cycle_osd_thumbnail_init(struct cycle_osd_output *osd_output)
 		switcher_theme->item_active_bg_color);
 
 	/* background */
-	struct lab_scene_rect_options bg_opts = {
-		.border_colors = (float *[1]) { theme->osd_border_color },
-		.nr_borders = 1,
-		.border_width = theme->osd_border_width,
-		.bg_color = theme->osd_bg_color,
-		.width = items_width + 2 * padding,
-		.height = items_height + 2 * padding,
-	};
-	struct lab_scene_rect *bg =
-		lab_scene_rect_create(osd_output->tree, &bg_opts);
-	wlr_scene_node_lower_to_bottom(&bg->tree->node);
+	struct wlr_scene_buffer *bg = surface_bg_create(osd_output->tree,
+		0, 0, items_width + 2 * padding, items_height + 2 * padding,
+		rc.osd_corner_radius, theme->osd_bg_color,
+		theme->osd_border_color, theme->osd_border_width);
+	if (bg) {
+		wlr_scene_node_lower_to_bottom(&bg->node);
+	}
 
 	/* center */
 	struct wlr_box output_box;
 	wlr_output_layout_get_box(server.output_layout, output->wlr_output,
 		&output_box);
-	int lx = output_box.x + (output_box.width - bg_opts.width) / 2;
-	int ly = output_box.y + (output_box.height - bg_opts.height) / 2;
+	int lx = output_box.x + (output_box.width
+		- (items_width + 2 * padding)) / 2;
+	int ly = output_box.y + (output_box.height
+		- (items_height + 2 * padding)) / 2;
 	wlr_scene_node_set_position(&osd_output->tree->node, lx, ly);
 }
 
@@ -312,7 +308,7 @@ cycle_osd_thumbnail_update(struct cycle_osd_output *osd_output)
 	struct cycle_osd_thumbnail_item *item;
 	wl_list_for_each(item, &osd_output->items, base.link) {
 		bool active = (item->base.view == server.cycle.selected_view);
-		wlr_scene_node_set_enabled(&item->active_bg->tree->node, active);
+		wlr_scene_node_set_enabled(&item->active_bg->node, active);
 		wlr_scene_node_set_enabled(
 			&item->active_label->scene_buffer->node, active);
 		wlr_scene_node_set_enabled(

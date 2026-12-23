@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "img/img-svg.h"
 #include <cairo.h>
+#include <glib.h>
 #include <librsvg/rsvg.h>
 #include <stdio.h>
 #include <wlr/util/log.h>
@@ -12,14 +13,41 @@
 #include "common/string-helpers.h"
 
 RsvgHandle *
-img_svg_load(const char *filename)
+img_svg_load(const char *filename, const char *color_hex)
 {
 	if (string_null_or_empty(filename)) {
 		return NULL;
 	}
 
 	GError *err = NULL;
-	RsvgHandle *svg = rsvg_handle_new_from_file(filename, &err);
+	RsvgHandle *svg = NULL;
+	if (color_hex) {
+		/* Resolve CSS currentColor to the requested color */
+		char *data = NULL;
+		gsize len = 0;
+		if (g_file_get_contents(filename, &data, &len, &err)) {
+			GString *out = g_string_new(NULL);
+			const char *from = "currentColor";
+			size_t from_len = strlen(from);
+			const char *cur = data;
+			const char *hit;
+			while ((hit = strstr(cur, from)) != NULL) {
+				g_string_append_len(out, cur, hit - cur);
+				g_string_append(out, color_hex);
+				cur = hit + from_len;
+			}
+			g_string_append(out, cur);
+			char *replaced = g_string_free(out, FALSE);
+			svg = rsvg_handle_new_from_data(
+				(guint8 *)replaced, strlen(replaced), &err);
+			g_free(replaced);
+			g_free(data);
+		}
+	}
+	if (!svg) {
+		g_clear_error(&err);
+		svg = rsvg_handle_new_from_file(filename, &err);
+	}
 	if (err) {
 		wlr_log(WLR_DEBUG, "error reading svg %s-%s", filename, err->message);
 		g_error_free(err);

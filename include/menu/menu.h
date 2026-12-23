@@ -10,6 +10,7 @@ struct server;
 struct wl_list;
 struct wlr_scene_tree;
 struct wlr_scene_node;
+struct lab_data_buffer;
 struct scaled_font_buffer;
 
 enum menuitem_type {
@@ -17,6 +18,8 @@ enum menuitem_type {
 	LAB_MENU_SEPARATOR_LINE,
 	LAB_MENU_TITLE,
 };
+
+struct lab_button;
 
 struct menuitem {
 	struct wl_list actions;
@@ -33,6 +36,7 @@ struct menuitem {
 	struct wlr_scene_tree *tree;
 	struct wlr_scene_tree *normal_tree;
 	struct wlr_scene_tree *selected_tree;
+	struct lab_button *button;
 	struct view *client_list_view;  /* used by internal client-list */
 	struct wl_list link; /* menu.menuitems */
 };

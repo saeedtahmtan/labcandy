@@ -44,6 +44,7 @@ view_impl_map(struct view *view)
 void
 view_impl_unmap(struct view *view)
 {
+	view_close_anim_begin(view);
 	view_update_visibility(view);
 
 	/*

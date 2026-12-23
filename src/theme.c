@@ -7,6 +7,8 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "theme.h"
+#include "background.h"
+#include "common/material.h"
 #include <assert.h>
 #include <cairo.h>
 #include <drm_fourcc.h>
@@ -42,23 +44,7 @@ struct button {
 	uint8_t state_set;
 };
 
-enum rounded_corner {
-	ROUNDED_CORNER_TOP_LEFT,
-	ROUNDED_CORNER_TOP_RIGHT
-};
-
-struct rounded_corner_ctx {
-	struct wlr_box *box;
-	double radius;
-	double line_width;
-	cairo_pattern_t *fill_pattern;
-	float *border_color;
-	enum rounded_corner corner;
-};
-
 #define zero_array(arr) memset(arr, 0, sizeof(arr))
-
-static struct lab_data_buffer *rounded_rect(struct rounded_corner_ctx *ctx);
 
 /* 1 degree in radians (=2π/360) */
 static const double deg = 0.017453292519943295;
@@ -198,6 +184,41 @@ load_button(struct theme *theme, struct button *b, enum ssd_active_state active)
 		get_button_filename(filename, sizeof(filename),
 			b->alt_name, ".xbm");
 		*img = lab_img_load(LAB_IMG_XBM, filename, rgba);
+	}
+
+	/* Lucide icons (bundled SVGs) when the theme provides none */
+	if (!*img) {
+		const char *lucide = NULL;
+		bool toggled = (b->state_set & LAB_BS_TOGGLED) != 0;
+		switch (b->type) {
+		case LAB_NODE_BUTTON_CLOSE:
+			lucide = "x";
+			break;
+		case LAB_NODE_BUTTON_ICONIFY:
+			lucide = "minus";
+			break;
+		case LAB_NODE_BUTTON_MAXIMIZE:
+			lucide = toggled ? "copy" : "square";
+			break;
+		case LAB_NODE_BUTTON_SHADE:
+			lucide = toggled ? "chevron-up" : "chevron-down";
+			break;
+		case LAB_NODE_BUTTON_OMNIPRESENT:
+			lucide = "layers";
+			break;
+		case LAB_NODE_BUTTON_WINDOW_MENU:
+			lucide = "menu";
+			break;
+		default:
+			break;
+		}
+		if (lucide) {
+			char *path = lucide_icon_find(lucide);
+			if (path) {
+				*img = lab_img_load(LAB_IMG_SVG, path, rgba);
+				zfree(path);
+			}
+		}
 	}
 
 	/*
@@ -532,8 +553,8 @@ static void
 theme_builtin(struct theme *theme)
 {
 	theme->border_width = 1;
-	theme->window_titlebar_padding_height = 0;
-	theme->window_titlebar_padding_width = 0;
+	theme->window_titlebar_padding_height = 4;
+	theme->window_titlebar_padding_width = 8;
 
 	parse_hexstr("#aaaaaa", theme->window[SSD_ACTIVE].border_color);
 	parse_hexstr("#aaaaaa", theme->window[SSD_INACTIVE].border_color);
@@ -580,6 +601,8 @@ theme_builtin(struct theme *theme)
 	theme->menu_min_width = 20;
 	theme->menu_max_width = 200;
 	theme->menu_border_width = INT_MIN;
+	theme->menu_padding_width = 6;
+	theme->menu_padding_height = 6;
 	theme->menu_border_color[0] = FLT_MIN;
 
 	theme->menu_items_padding_x = 7;
@@ -631,6 +654,9 @@ theme_builtin(struct theme *theme)
 	/* inherit settings in post_processing() if not set elsewhere */
 	theme->osd_bg_color[0] = FLT_MIN;
 	theme->osd_border_width = INT_MIN;
+	theme->dock_border_width = INT_MIN;
+	theme->dock_border_color[0] = FLT_MIN;
+	theme->dock_bg_color[0] = FLT_MIN;
 	theme->osd_border_color[0] = FLT_MIN;
 	theme->osd_label_text_color[0] = FLT_MIN;
 
@@ -911,6 +937,14 @@ entry(struct theme *theme, const char *key, const char *value)
 		theme->menu_max_width = get_int_if_positive(
 			value, "menu.width.max");
 	}
+	if (match_glob(key, "menu.padding.width")) {
+		theme->menu_padding_width = get_int_if_positive(
+			value, "menu.padding.width");
+	}
+	if (match_glob(key, "menu.padding.height")) {
+		theme->menu_padding_height = get_int_if_positive(
+			value, "menu.padding.height");
+	}
 	if (match_glob(key, "menu.border.width")) {
 		theme->menu_border_width = get_int_if_positive(
 			value, "menu.border.width");
@@ -975,6 +1009,16 @@ entry(struct theme *theme, const char *key, const char *value)
 	}
 	if (match_glob(key, "osd.border.color")) {
 		parse_color(value, theme->osd_border_color);
+	}
+	if (match_glob(key, "dock.border.width")) {
+		theme->dock_border_width = get_int_if_positive(
+			value, "dock.border.width");
+	}
+	if (match_glob(key, "dock.border.color")) {
+		parse_color(value, theme->dock_border_color);
+	}
+	if (match_glob(key, "dock.bg.color")) {
+		parse_color(value, theme->dock_bg_color);
 	}
 	/* classic window switcher */
 	if (match_glob(key, "osd.window-switcher.style-classic.width")
@@ -1209,173 +1253,6 @@ theme_read(struct theme *theme, struct wl_list *paths)
 	}
 }
 
-static struct lab_data_buffer *
-rounded_rect(struct rounded_corner_ctx *ctx)
-{
-	double w = ctx->box->width;
-	double h = ctx->box->height;
-	double r = ctx->radius;
-
-	struct lab_data_buffer *buffer;
-	/* TODO: scale */
-	buffer = buffer_create_cairo(w, h, 1);
-
-	cairo_surface_t *surf = buffer->surface;
-	cairo_t *cairo = cairo_create(surf);
-
-	/* set transparent background */
-	cairo_set_operator(cairo, CAIRO_OPERATOR_CLEAR);
-	cairo_paint(cairo);
-
-	/*
-	 * Create outline path and fill. Illustration of top-left corner buffer:
-	 *
-	 *          _,,ooO"""""""""+
-	 *        ,oO"'   ^        |
-	 *      ,o"       |        |
-	 *     o"         |r       |
-	 *    o'          |        |
-	 *    O     r     v        |
-	 *    O<--------->+        |
-	 *    O                    |
-	 *    O                    |
-	 *    O                    |
-	 *    +--------------------+
-	 */
-	cairo_set_line_width(cairo, 0.0);
-	cairo_new_sub_path(cairo);
-	switch (ctx->corner) {
-	case ROUNDED_CORNER_TOP_LEFT:
-		cairo_arc(cairo, r, r, r, 180 * deg, 270 * deg);
-		cairo_line_to(cairo, w, 0);
-		cairo_line_to(cairo, w, h);
-		cairo_line_to(cairo, 0, h);
-		break;
-	case ROUNDED_CORNER_TOP_RIGHT:
-		cairo_arc(cairo, w - r, r, r, -90 * deg, 0 * deg);
-		cairo_line_to(cairo, w, h);
-		cairo_line_to(cairo, 0, h);
-		cairo_line_to(cairo, 0, 0);
-		break;
-	}
-	cairo_close_path(cairo);
-	cairo_set_operator(cairo, CAIRO_OPERATOR_SOURCE);
-	/*
-	 * We need to offset the fill pattern vertically by the border
-	 * width to line up with the rest of the titlebar. This is done
-	 * by applying a transformation matrix to the pattern temporarily.
-	 * It would be better to copy the pattern, but cairo does not
-	 * provide a simple way to this.
-	 */
-	cairo_matrix_t matrix;
-	cairo_matrix_init_translate(&matrix, 0, -ctx->line_width);
-	cairo_pattern_set_matrix(ctx->fill_pattern, &matrix);
-	cairo_set_source(cairo, ctx->fill_pattern);
-	cairo_fill_preserve(cairo);
-	cairo_stroke(cairo);
-
-	/* Reset the fill pattern transformation matrix afterward */
-	cairo_matrix_init_identity(&matrix);
-	cairo_pattern_set_matrix(ctx->fill_pattern, &matrix);
-
-	/*
-	 * Stroke horizontal and vertical borders, shown by Xs and Ys
-	 * respectively in the figure below:
-	 *
-	 *          _,,ooO"XXXXXXXXX
-	 *        ,oO"'            |
-	 *      ,o"                |
-	 *     o"                  |
-	 *    o'                   |
-	 *    O                    |
-	 *    Y                    |
-	 *    Y                    |
-	 *    Y                    |
-	 *    Y                    |
-	 *    Y--------------------+
-	 */
-	cairo_set_line_cap(cairo, CAIRO_LINE_CAP_BUTT);
-	set_cairo_color(cairo, ctx->border_color);
-	cairo_set_line_width(cairo, ctx->line_width);
-	double half_line_width = ctx->line_width / 2.0;
-	switch (ctx->corner) {
-	case ROUNDED_CORNER_TOP_LEFT:
-		cairo_move_to(cairo, half_line_width, h);
-		cairo_line_to(cairo, half_line_width, r);
-		cairo_move_to(cairo, r, half_line_width);
-		cairo_line_to(cairo, w, half_line_width);
-		break;
-	case ROUNDED_CORNER_TOP_RIGHT:
-		cairo_move_to(cairo, 0, half_line_width);
-		cairo_line_to(cairo, w - r, half_line_width);
-		cairo_move_to(cairo, w - half_line_width, r);
-		cairo_line_to(cairo, w - half_line_width, h);
-		break;
-	}
-	cairo_stroke(cairo);
-
-	/*
-	 * If radius==0 the borders stroked above go right up to (and including)
-	 * the corners, so there is not need to do any more.
-	 */
-	if (!r) {
-		goto out;
-	}
-
-	/*
-	 * Stroke the arc section of the border of the corner piece.
-	 *
-	 * Note: This figure is drawn at a more zoomed in scale compared with
-	 * those above.
-	 *
-	 *                 ,,ooooO""  ^
-	 *            ,ooo""'      |  |
-	 *         ,oOO"           |  | line-thickness
-	 *       ,OO"              |  |
-	 *     ,OO"         _,,ooO""  v
-	 *    ,O"         ,oO"'
-	 *   ,O'        ,o"
-	 *  ,O'        o"
-	 *  o'        o'
-	 *  O         O
-	 *  O---------O            +
-	 *       <----------------->
-	 *          radius
-	 *
-	 * We handle the edge-case where line-thickness > radius by merely
-	 * setting line-thickness = radius and in effect drawing a quadrant of a
-	 * circle. In this case the X and Y borders butt up against the arc and
-	 * overlap each other (as their line-thicknesses are greater than the
-	 * line-thickness of the arc). As a result, there is no inner rounded
-	 * corners.
-	 *
-	 * So, in order to have inner rounded corners cornerRadius should be
-	 * greater than border.width.
-	 *
-	 * Also, see diagrams in https://github.com/labwc/labwc/pull/990
-	 */
-	double line_width = MIN(ctx->line_width, r);
-	cairo_set_line_width(cairo, line_width);
-	half_line_width = line_width / 2.0;
-	switch (ctx->corner) {
-	case ROUNDED_CORNER_TOP_LEFT:
-		cairo_move_to(cairo, half_line_width, r);
-		cairo_arc(cairo, r, r, r - half_line_width, 180 * deg, 270 * deg);
-		break;
-	case ROUNDED_CORNER_TOP_RIGHT:
-		cairo_move_to(cairo, w - r, half_line_width);
-		cairo_arc(cairo, w - r, r, r - half_line_width, -90 * deg, 0 * deg);
-		break;
-	}
-	cairo_stroke(cairo);
-
-out:
-	cairo_surface_flush(surf);
-	cairo_destroy(cairo);
-
-	return buffer;
-}
-
 static void
 add_color_stop_rgba_premult(cairo_pattern_t *pattern, float offset,
 		const float c[4])
@@ -1445,34 +1322,6 @@ create_backgrounds(struct theme *theme)
 		theme->window[active].titlebar_fill = create_titlebar_fill(
 			theme->window[active].titlebar_pattern,
 			theme->titlebar_height);
-	}
-}
-
-static void
-create_corners(struct theme *theme)
-{
-	int corner_width = ssd_get_corner_width();
-
-	struct wlr_box box = {
-		.x = 0,
-		.y = 0,
-		.width = corner_width + theme->border_width,
-		.height = theme->titlebar_height + theme->border_width,
-	};
-
-	enum ssd_active_state active;
-	FOR_EACH_ACTIVE_STATE(active) {
-		struct rounded_corner_ctx ctx = {
-			.box = &box,
-			.radius = rc.corner_radius,
-			.line_width = theme->border_width,
-			.fill_pattern = theme->window[active].titlebar_pattern,
-			.border_color = theme->window[active].border_color,
-			.corner = ROUNDED_CORNER_TOP_LEFT,
-		};
-		theme->window[active].corner_top_left_normal = rounded_rect(&ctx);
-		ctx.corner = ROUNDED_CORNER_TOP_RIGHT;
-		theme->window[active].corner_top_right_normal = rounded_rect(&ctx);
 	}
 }
 
@@ -1623,7 +1472,7 @@ create_shadow(struct theme *theme, enum ssd_active_state active)
 		visible_size, total_size, rc.corner_radius,
 		theme->window[active].shadow_color);
 	shadow_corner_gradient(theme->window[active].shadow_corner_bottom,
-		visible_size, total_size, 0,
+		visible_size, total_size, rc.shadow_corner_radius,
 		theme->window[active].shadow_color);
 }
 
@@ -1707,6 +1556,42 @@ blend_color_with_bg(float *dst, float *fg, float fg_a, float *bg)
 }
 
 static void
+theme_apply_material_scheme(struct theme *theme,
+	const struct material_scheme *sch)
+{
+	/* Set rgb from scheme, preserving each role's existing alpha
+	 * (colors are premultiplied float[4] in labwc theme) */
+	#define SET_RGB(dst, src) do { \
+		float _a = (dst)[3]; \
+		(dst)[0] = (src)[0] * _a; \
+		(dst)[1] = (src)[1] * _a; \
+		(dst)[2] = (src)[2] * _a; \
+	} while (0)
+	SET_RGB(theme->menu_items_bg_color, sch->surface_container);
+	SET_RGB(theme->menu_items_text_color, sch->on_surface);
+	SET_RGB(theme->menu_items_active_bg_color, sch->primary_container);
+	SET_RGB(theme->menu_items_active_text_color, sch->on_primary_container);
+	SET_RGB(theme->menu_border_color, sch->outline);
+	SET_RGB(theme->menu_title_bg_color, sch->surface_variant);
+	SET_RGB(theme->menu_title_text_color, sch->on_surface_variant);
+	SET_RGB(theme->osd_bg_color, sch->surface_container);
+	SET_RGB(theme->osd_label_text_color, sch->on_surface);
+	SET_RGB(theme->osd_border_color, sch->outline);
+	SET_RGB(theme->osd_window_switcher_classic.item_active_bg_color,
+		sch->primary_container);
+	SET_RGB(theme->osd_window_switcher_classic.item_active_border_color,
+		sch->primary);
+	SET_RGB(theme->osd_window_switcher_thumbnail.item_active_bg_color,
+		sch->primary_container);
+	SET_RGB(theme->osd_window_switcher_thumbnail.item_active_border_color,
+		sch->primary);
+	SET_RGB(theme->dock_bg_color, sch->surface_container);
+	SET_RGB(theme->dock_border_color, sch->outline);
+	SET_RGB(theme->menu_separator_color, sch->separator);
+	#undef SET_RGB
+}
+
+static void
 post_processing(struct theme *theme)
 {
 	struct window_switcher_classic_theme *switcher_classic_theme =
@@ -1736,6 +1621,16 @@ post_processing(struct theme *theme)
 		+ 2 * switcher_classic_theme->item_padding_y
 		+ 2 * switcher_classic_theme->item_active_border_width;
 
+	if (rc.menu_corner_radius < 0) {
+		/* menus are half the reference radius */
+		rc.menu_corner_radius = rc.corner_radius / 2;
+	}
+	if (rc.osd_corner_radius < 0) {
+		rc.osd_corner_radius = rc.corner_radius;
+	}
+	if (rc.shadow_corner_radius < 0) {
+		rc.shadow_corner_radius = rc.corner_radius;
+	}
 	if (rc.corner_radius >= theme->titlebar_height) {
 		rc.corner_radius = theme->titlebar_height - 1;
 	}
@@ -1764,6 +1659,19 @@ post_processing(struct theme *theme)
 		memcpy(theme->menu_border_color,
 			theme->window[SSD_ACTIVE].border_color,
 			sizeof(theme->menu_border_color));
+	}
+
+	/* Dock colors: dock.* -> menu.* -> defaults */
+	if (theme->dock_border_width == INT_MIN) {
+		theme->dock_border_width = theme->menu_border_width;
+	}
+	if (theme->dock_border_color[0] == FLT_MIN) {
+		memcpy(theme->dock_border_color, theme->menu_border_color,
+			sizeof(theme->dock_border_color));
+	}
+	if (theme->dock_bg_color[0] == FLT_MIN) {
+		memcpy(theme->dock_bg_color, theme->menu_items_bg_color,
+			sizeof(theme->dock_bg_color));
 	}
 
 	/* Inherit OSD settings if not set */
@@ -1845,6 +1753,30 @@ post_processing(struct theme *theme)
 		fill_colors_with_osd_theme(theme,
 			theme->snapping_overlay_edge.border_color);
 	}
+
+	/* Material theming: harmonious scheme from wallpaper seed
+	 * (light/dark auto from seed luminance unless overridden) */
+	if (rc.material_theming) {
+		float seed[3] = { 0.25f, 0.45f, 0.85f }; /* fallback blue */
+		char *wp = background_image_path();
+		bool have_seed = wp && material_seed_from_image(wp, seed);
+		zfree(wp);
+		if (!have_seed) {
+			float *c = theme->window[SSD_ACTIVE].title_bg.color;
+			if (c[3] > 0) {
+				seed[0] = c[0] / c[3];
+				seed[1] = c[1] / c[3];
+				seed[2] = c[2] / c[3];
+			}
+		}
+		float lum = 0.2126f * seed[0] + 0.7152f * seed[1]
+			+ 0.0722f * seed[2];
+		bool dark = rc.material_dark >= 0 ? rc.material_dark == 1
+			: lum < 0.5f;
+		struct material_scheme sch;
+		material_scheme_from_seed(seed, dark, &sch);
+		theme_apply_material_scheme(theme, &sch);
+	}
 }
 
 void
@@ -1876,7 +1808,6 @@ theme_init(struct theme *theme, const char *theme_name)
 
 	post_processing(theme);
 	create_backgrounds(theme);
-	create_corners(theme);
 	load_buttons(theme);
 	create_shadows(theme);
 }
@@ -1905,8 +1836,6 @@ theme_finish(struct theme *theme)
 	FOR_EACH_ACTIVE_STATE(active) {
 		zfree_pattern(theme->window[active].titlebar_pattern);
 		zdrop(&theme->window[active].titlebar_fill);
-		zdrop(&theme->window[active].corner_top_left_normal);
-		zdrop(&theme->window[active].corner_top_right_normal);
 		zdrop(&theme->window[active].shadow_corner_top);
 		zdrop(&theme->window[active].shadow_corner_bottom);
 		zdrop(&theme->window[active].shadow_edge);

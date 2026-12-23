@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #define _POSIX_C_SOURCE 200809L
 #include "config/rcxml.h"
+#include "dock.h"
 #include <assert.h>
 #include <glib.h>
 #include <libxml/parser.h>
@@ -1181,6 +1182,27 @@ entry(xmlNode *node, char *nodename, char *content)
 	} else if (!strcasecmp(nodename, "thumbnailLabelFormat.osd.windowSwitcher")) {
 		xstrdup_replace(rc.window_switcher.osd.thumbnail_label_format, content);
 
+	} else if (!strcasecmp(nodename, "app.dock")) {
+		/* Attributes arrive as child elements (see xml.c) */
+		char cmd[256];
+		if (lab_xml_get_string(node, "command", cmd, sizeof(cmd))) {
+			char buf[256];
+			struct dock_app *app = znew(*app);
+			app->command = xstrdup(cmd);
+			if (lab_xml_get_string(node, "id", buf, sizeof(buf))) {
+				app->id = xstrdup(buf);
+			} else {
+				/* default: basename of first command token */
+				char *copy = xstrdup(cmd);
+				char *tok = strtok(copy, " \t");
+				const char *base = tok ? strrchr(tok, '/') : NULL;
+				app->id = xstrdup(base ? base + 1 : (tok ? tok : copy));
+				zfree(copy);
+			}
+			app->icon = lab_xml_get_string(node, "icon", buf,
+				sizeof(buf)) ? xstrdup(buf) : xstrdup(app->id);
+			wl_list_append(&rc.dock_apps, &app->link);
+		}
 	} else if (!strcasecmp(nodename, "privilegedInterfaces")) {
 		rc.allowed_interfaces = 0;
 		return true;
@@ -1243,6 +1265,79 @@ entry(xmlNode *node, char *nodename, char *content)
 		rc.show_title = parse_bool(content, true);
 	} else if (!strcmp(nodename, "cornerradius.theme")) {
 		rc.corner_radius = atoi(content);
+	} else if (!strcasecmp(nodename, "useDominantColors.theme")) {
+		rc.use_dominant_colors = parse_bool(content, true);
+	} else if (!strcasecmp(nodename, "materialTheming.theme")) {
+		rc.material_theming = parse_bool(content, true);
+	} else if (!strcasecmp(nodename, "materialDark.theme")) {
+		rc.material_dark = !strcasecmp(content, "auto") ? -1
+			: (parse_bool(content, false) ? 1 : 0);
+	} else if (!strcasecmp(nodename, "image.background")) {
+		xstrdup_replace(rc.background_image, content);
+	} else if (!strcasecmp(nodename, "enabled.dock")) {
+		rc.dock_enabled = parse_bool(content, false);
+	} else if (!strcasecmp(nodename, "enabled.topbar")) {
+		rc.topbar_enabled = parse_bool(content, false);
+	} else if (!strcasecmp(nodename, "background.topbar")) {
+		rc.topbar_background = !strcasecmp(content, "auto") ? 2
+			: (parse_bool(content, true) ? 1 : 0);
+	} else if (!strcasecmp(nodename, "followMouse.dock")) {
+		rc.dock_follow_mouse = parse_bool(content, false);
+	} else if (!strcasecmp(nodename, "animationEasing.dock")) {
+		if (!strcasecmp(content, "linear")) {
+			rc.dock_easing = LAB_DOCK_EASE_LINEAR;
+		} else if (!strcasecmp(content, "quad")) {
+			rc.dock_easing = LAB_DOCK_EASE_QUAD;
+		} else if (!strcasecmp(content, "cubic")) {
+			rc.dock_easing = LAB_DOCK_EASE_CUBIC;
+		} else if (!strcasecmp(content, "back")) {
+			rc.dock_easing = LAB_DOCK_EASE_BACK;
+		} else if (!strcasecmp(content, "apple")) {
+			rc.dock_easing = LAB_DOCK_EASE_APPLE;
+		} else if (!strcasecmp(content, "standard")) {
+			rc.dock_easing = LAB_DOCK_EASE_STANDARD;
+		} else if (!strcasecmp(content, "expo")) {
+			rc.dock_easing = LAB_DOCK_EASE_EXPO;
+		} else {
+			/* emphasized (M3 default) */
+			rc.dock_easing = LAB_DOCK_EASE_EMPHASIZED;
+		}
+	} else if (!strcasecmp(nodename, "animationDuration.dock")) {
+		/* M3 duration tokens or raw ms */
+		static const struct { const char *name; int ms; } tokens[] = {
+			{ "short1", 50 }, { "short2", 100 },
+			{ "short3", 150 }, { "short4", 200 },
+			{ "medium1", 250 }, { "medium2", 300 },
+			{ "medium3", 400 }, { "medium4", 500 },
+			{ "long1", 600 }, { "long2", 700 },
+			{ "long3", 800 }, { "long4", 1000 },
+			{ "extra-long1", 1200 }, { "extra-long2", 1800 },
+			{ "extra-long3", 2400 }, { "extra-long4", 3000 },
+		};
+		rc.anim_ms = MAX(atoi(content), 0);
+		for (size_t i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
+			if (!strcasecmp(content, tokens[i].name)) {
+				rc.anim_ms = tokens[i].ms;
+			}
+		}
+	} else if (!strcasecmp(nodename, "glassRefraction.dock")) {
+		if (!strcasecmp(content, "polar")) {
+			rc.glass_refraction = LAB_GLASS_POLAR;
+		} else if (!strcasecmp(content, "crystal")) {
+			rc.glass_refraction = LAB_GLASS_CRYSTAL;
+		} else {
+			rc.glass_refraction = LAB_GLASS_STANDARD;
+		}
+	} else if (!strcasecmp(nodename, "glassChromaticAberration.dock")) {
+		rc.glass_chromatic = MAX(0, atoi(content));
+	} else if (!strcasecmp(nodename, "glassDisplacement.dock")) {
+		rc.glass_displacement = MAX(0, atoi(content));
+	} else if (!strcasecmp(nodename, "glassBlur.dock")) {
+		rc.glass_blur = atof(content);
+	} else if (!strcasecmp(nodename, "glassSaturation.dock")) {
+		rc.glass_saturation = MAX(atoi(content), 1);
+	} else if (!strcasecmp(nodename, "glassTintOpacity.dock")) {
+		rc.glass_tint = MAX(atoi(content), 0);
 	} else if (!strcasecmp(nodename, "keepBorder.theme")) {
 		set_bool(content, &rc.ssd_keep_border);
 	} else if (!strcasecmp(nodename, "maximizedDecoration.theme")) {
@@ -1570,6 +1665,7 @@ rcxml_init(void)
 		wl_list_init(&rc.usable_area_overrides);
 		wl_list_init(&rc.keybinds);
 		wl_list_init(&rc.mousebinds);
+	wl_list_init(&rc.dock_apps);
 		wl_list_init(&rc.libinput_categories);
 		wl_list_init(&rc.workspace_config.workspaces);
 		wl_list_init(&rc.regions);
@@ -1588,7 +1684,25 @@ rcxml_init(void)
 	rc.show_title = true;
 	rc.title_layout_loaded = false;
 	rc.ssd_keep_border = true;
-	rc.corner_radius = 8;
+	rc.use_dominant_colors = true;
+	rc.dock_enabled = false;
+	rc.topbar_enabled = false;
+	rc.topbar_background = 1;
+	rc.material_theming = true;
+	rc.material_dark = -1;
+	rc.dock_follow_mouse = false;
+	rc.dock_easing = LAB_DOCK_EASE_EMPHASIZED;
+	rc.anim_ms = 400; /* max, scaled down for small surfaces */
+	rc.glass_refraction = LAB_GLASS_STANDARD;
+	rc.glass_chromatic = 4;
+	rc.glass_displacement = 100;
+	rc.glass_blur = 0.05;
+	rc.glass_saturation = 140;
+	rc.glass_tint = 5;
+	rc.corner_radius = 24; /* reference radius: windows+dock use it, menus half */
+	rc.menu_corner_radius = -1;
+	rc.osd_corner_radius = -1;
+	rc.shadow_corner_radius = -1;
 	rc.shadows_enabled = false;
 	rc.shadows_on_tiled = false;
 
@@ -2138,6 +2252,7 @@ rcxml_finish(void)
 	zfree(rc.prompt_command);
 	zfree(rc.error_command);
 	zfree(rc.theme_name);
+	zfree(rc.background_image);
 	zfree(rc.icon_theme_name);
 	zfree(rc.fallback_app_icon_name);
 	zfree(rc.workspace_config.prefix);
@@ -2166,6 +2281,15 @@ rcxml_finish(void)
 		wl_list_remove(&m->link);
 		action_list_free(&m->actions);
 		zfree(m);
+	}
+
+	struct dock_app *dock_app, *dock_app_tmp;
+	wl_list_for_each_safe(dock_app, dock_app_tmp, &rc.dock_apps, link) {
+		wl_list_remove(&dock_app->link);
+		zfree(dock_app->id);
+		zfree(dock_app->command);
+		zfree(dock_app->icon);
+		zfree(dock_app);
 	}
 
 	struct touch_config_entry *touch_config, *touch_config_tmp;

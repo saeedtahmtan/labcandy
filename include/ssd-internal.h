@@ -2,6 +2,8 @@
 #ifndef LABWC_SSD_INTERNAL_H
 #define LABWC_SSD_INTERNAL_H
 
+#include <cairo.h>
+
 #include <wlr/util/box.h>
 #include "common/border.h"
 #include "theme.h"
@@ -103,6 +105,9 @@ struct ssd {
 			struct wlr_scene_buffer *corner_left;
 			struct wlr_scene_buffer *corner_right;
 			struct wlr_scene_buffer *bar;
+			/* Owned per-view dominant-color fill (NULL = theme fill) */
+			struct lab_data_buffer *bar_fill;
+			cairo_pattern_t *bar_pattern;
 			struct scaled_font_buffer *title;
 			struct wl_list buttons_left; /* ssd_button.link */
 			struct wl_list buttons_right; /* ssd_button.link */

@@ -124,9 +124,6 @@ struct theme {
 		cairo_pattern_t *titlebar_pattern;
 		struct lab_data_buffer *titlebar_fill;
 
-		struct lab_data_buffer *corner_top_left_normal;
-		struct lab_data_buffer *corner_top_right_normal;
-
 		struct lab_data_buffer *shadow_corner_top;
 		struct lab_data_buffer *shadow_corner_bottom;
 		struct lab_data_buffer *shadow_edge;
@@ -141,6 +138,8 @@ struct theme {
 	int menu_min_width;
 	int menu_max_width;
 	int menu_border_width;
+	int menu_padding_width;
+	int menu_padding_height;
 	float menu_border_color[4];
 
 	int menu_items_padding_x;
@@ -160,6 +159,9 @@ struct theme {
 	float menu_title_text_color[4];
 
 	int osd_border_width;
+	int dock_border_width;
+	float dock_border_color[4];
+	float dock_bg_color[4];
 
 	float osd_bg_color[4];
 	float osd_border_color[4];

@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output_layout.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/xwayland.h>
@@ -20,6 +20,7 @@
 #include "labwc.h"
 #include "node.h"
 #include "output.h"
+#include "dock.h"
 #include "view.h"
 #include "view-impl-common.h"
 #include "window-rules.h"
@@ -304,6 +305,8 @@ handle_commit(struct wl_listener *listener, void *data)
 		view_impl_apply_geometry(view, state->width, state->height);
 		view_moved(view);
 	}
+	dock_autohide_update();
+	view_maybe_resample_dominant(view);
 }
 
 static void

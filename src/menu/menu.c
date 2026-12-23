@@ -10,13 +10,13 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 #include "action.h"
-#include "buffer.h"
 #include "common/buf.h"
 #include "common/graphic-helpers.h"
+#include "common/lab-button.h"
 #include "common/dir.h"
 #include "common/font.h"
 #include "common/lab-scene-rect.h"
@@ -31,6 +31,7 @@
 #include "node.h"
 #include "output.h"
 #include "scaled-buffer/scaled-font-buffer.h"
+#include "scaled-buffer/scaled-rounded-rect-buffer.h"
 #include "scaled-buffer/scaled-icon-buffer.h"
 #include "theme.h"
 #include "translate.h"
@@ -253,84 +254,9 @@ item_create(struct menu *menu, const char *text, const char *icon_name, bool sho
 	return menuitem;
 }
 
-static struct wlr_scene_tree *
-item_create_scene_for_state(struct menuitem *item, float *text_color,
-	float *bg_color)
-{
-	struct menu *menu = item->parent;
-	struct theme *theme = rc.theme;
-
-	/* Tree to hold background and label buffers */
-	struct wlr_scene_tree *tree = lab_wlr_scene_tree_create(item->tree);
-
-	int icon_width = 0;
-	int icon_size = ICON_SIZE;
-	if (item->parent->has_icons) {
-		icon_width = theme->menu_items_padding_x + icon_size;
-	}
-
-	int bg_width = menu->size.width - 2 * theme->menu_border_width;
-	int arrow_width = item->arrow ?
-		font_width(&rc.font_menuitem, item->arrow) + theme->menu_items_padding_x : 0;
-	int label_max_width = bg_width - 2 * theme->menu_items_padding_x
-		- arrow_width - icon_width;
-
-	if (label_max_width <= 0) {
-		wlr_log(WLR_ERROR, "not enough space for menu contents");
-		return tree;
-	}
-
-	/* Create background with rounded corners */
-	create_rounded_rect_bg(tree, bg_width,
-		theme->menu_item_height, bg_color, rc.corner_radius - 1, false);
-
-	/* Create icon */
-	bool show_app_icon = !strcmp(item->parent->id, "client-list-combined-menu")
-				&& item->client_list_view;
-	if (item->icon_name || show_app_icon) {
-		struct scaled_icon_buffer *icon_buffer = scaled_icon_buffer_create(
-			tree, icon_size, icon_size);
-		if (item->icon_name) {
-			/* icon set via <menu icon="..."> */
-			scaled_icon_buffer_set_icon_name(icon_buffer, item->icon_name);
-		} else if (show_app_icon) {
-			/* app icon in client-list-combined-menu */
-			scaled_icon_buffer_set_view(icon_buffer,
-				item->client_list_view);
-		}
-		wlr_scene_node_set_position(&icon_buffer->scene_buffer->node,
-			theme->menu_items_padding_x, theme->menu_items_padding_y);
-	}
-
-	/* Create label */
-	struct scaled_font_buffer *label_buffer = scaled_font_buffer_create(tree);
-	assert(label_buffer);
-	scaled_font_buffer_update_markup(label_buffer, item->text, label_max_width,
-		&rc.font_menuitem, text_color, bg_color, item->use_markup);
-	/* Vertically center and left-align label */
-	int x = theme->menu_items_padding_x + icon_width;
-	int y = (theme->menu_item_height - label_buffer->height) / 2;
-	wlr_scene_node_set_position(&label_buffer->scene_buffer->node, x, y);
-
-	if (!item->arrow) {
-		return tree;
-	}
-
-	/* Create arrow for submenu items */
-	struct scaled_font_buffer *arrow_buffer = scaled_font_buffer_create(tree);
-	assert(arrow_buffer);
-	scaled_font_buffer_update(arrow_buffer, item->arrow, -1,
-		&rc.font_menuitem, text_color, bg_color);
-	/* Vertically center and right-align arrow */
-	x += label_max_width + theme->menu_items_padding_x;
-	y = (theme->menu_item_height - label_buffer->height) / 2;
-	wlr_scene_node_set_position(&arrow_buffer->scene_buffer->node, x, y);
-
-	return tree;
-}
 
 static void
-item_create_scene(struct menuitem *menuitem, int *item_y)
+item_create_scene(struct menuitem *menuitem, int *item_y, uint8_t corner_mask)
 {
 	assert(menuitem);
 	assert(menuitem->type == LAB_MENU_ITEM);
@@ -342,19 +268,45 @@ item_create_scene(struct menuitem *menuitem, int *item_y)
 	node_descriptor_create(&menuitem->tree->node, LAB_NODE_MENUITEM,
 		/*view*/ NULL, menuitem);
 
-	/* Create scenes for unselected/selected states */
-	menuitem->normal_tree = item_create_scene_for_state(menuitem,
-		theme->menu_items_text_color,
-		theme->menu_items_bg_color);
-	menuitem->selected_tree = item_create_scene_for_state(menuitem,
-		theme->menu_items_active_text_color,
-		theme->menu_items_active_bg_color);
-	/* Hide selected state */
-	wlr_scene_node_set_enabled(&menuitem->selected_tree->node, false);
+	/* Create normal/selected states via shared button component */
+	bool show_app_icon = !strcmp(menu->id, "client-list-combined-menu")
+		&& menuitem->client_list_view;
+	/* Transparent normal bg: the container (glass cutout or opaque
+	 * fallback) shows through, so items match the dock exactly.
+	 * The active/hover state still paints its own background. */
+	float item_bg[4];
+	memcpy(item_bg, theme->menu_items_bg_color, sizeof(item_bg));
+	item_bg[3] = 0;
+	struct lab_button_opts opts = {
+		.parent = menuitem->tree,
+		.width = menu->size.width
+			- 2 * (theme->menu_border_width + theme->menu_padding_width),
+		.height = theme->menu_item_height,
+		.radius = MAX(rc.menu_corner_radius - theme->menu_border_width
+			- MAX(theme->menu_padding_width,
+				theme->menu_padding_height), 0),
+		.corner_mask = corner_mask,
+		.bg = item_bg,
+		.bg_active = theme->menu_items_active_bg_color,
+		.text = theme->menu_items_text_color,
+		.text_active = theme->menu_items_active_text_color,
+		.label = menuitem->text,
+		.markup = menuitem->use_markup,
+		.font = &rc.font_menuitem,
+		.icon = menuitem->icon_name,
+		.icon_view = (!menuitem->icon_name && show_app_icon)
+			? menuitem->client_list_view : NULL,
+		.icon_size = ICON_SIZE,
+		.padding_x = theme->menu_items_padding_x,
+		.arrow = menuitem->arrow,
+	};
+	menuitem->button = lab_button_create(&opts);
+	menuitem->normal_tree = menuitem->button->normal_tree;
+	menuitem->selected_tree = menuitem->button->active_tree;
 
 	/* Position the item in relation to its menu */
 	wlr_scene_node_set_position(&menuitem->tree->node,
-		theme->menu_border_width, *item_y);
+		(theme->menu_border_width + theme->menu_padding_width), *item_y);
 	*item_y += theme->menu_item_height;
 }
 
@@ -379,7 +331,7 @@ separator_create(struct menu *menu, const char *label)
 }
 
 static void
-separator_create_scene(struct menuitem *menuitem, int *item_y)
+separator_create_scene(struct menuitem *menuitem, int *item_y, uint8_t corner_mask)
 {
 	assert(menuitem);
 	assert(menuitem->type == LAB_MENU_SEPARATOR_LINE);
@@ -396,7 +348,7 @@ separator_create_scene(struct menuitem *menuitem, int *item_y)
 
 	int bg_height = theme->menu_separator_line_thickness
 		+ 2 * theme->menu_separator_padding_height;
-	int bg_width = menu->size.width - 2 * theme->menu_border_width;
+	int bg_width = menu->size.width - 2 * (theme->menu_border_width + theme->menu_padding_width);
 	int line_width = bg_width - 2 * theme->menu_separator_padding_width;
 
 	if (line_width <= 0) {
@@ -404,9 +356,16 @@ separator_create_scene(struct menuitem *menuitem, int *item_y)
 		goto error;
 	}
 
-	/* Item background nodes */
-	lab_wlr_scene_rect_create(menuitem->normal_tree, bg_width, bg_height,
-		theme->menu_items_bg_color);
+	/* Item background nodes (transparent: container shows through) */
+	float sep_bg[4];
+	memcpy(sep_bg, theme->menu_items_bg_color, sizeof(sep_bg));
+	sep_bg[3] = 0;
+	create_rounded_rect_bg(menuitem->normal_tree, bg_width, bg_height,
+		sep_bg,
+		MAX(rc.menu_corner_radius - theme->menu_border_width
+			- MAX(theme->menu_padding_width,
+				theme->menu_padding_height), 0),
+		false, corner_mask);
 
 	/* Draw separator line */
 	struct wlr_scene_rect *line_rect = lab_wlr_scene_rect_create(
@@ -420,18 +379,18 @@ separator_create_scene(struct menuitem *menuitem, int *item_y)
 		theme->menu_separator_padding_height);
 error:
 	wlr_scene_node_set_position(&menuitem->tree->node,
-		theme->menu_border_width, *item_y);
+		(theme->menu_border_width + theme->menu_padding_width), *item_y);
 	*item_y += bg_height;
 }
 
 static void
-title_create_scene(struct menuitem *menuitem, int *item_y)
+title_create_scene(struct menuitem *menuitem, int *item_y, uint8_t corner_mask)
 {
 	assert(menuitem);
 	assert(menuitem->type == LAB_MENU_TITLE);
 	struct menu *menu = menuitem->parent;
 	struct theme *theme = rc.theme;
-	float *bg_color = theme->menu_title_bg_color;
+	const float *bg_color = theme->menu_title_bg_color;
 	float *text_color = theme->menu_title_text_color;
 
 	/* Menu item root node */
@@ -442,7 +401,7 @@ title_create_scene(struct menuitem *menuitem, int *item_y)
 	/* Tree to hold background and text buffer */
 	menuitem->normal_tree = lab_wlr_scene_tree_create(menuitem->tree);
 
-	int bg_width = menu->size.width - 2 * theme->menu_border_width;
+	int bg_width = menu->size.width - 2 * (theme->menu_border_width + theme->menu_padding_width);
 	int text_width = bg_width - 2 * theme->menu_items_padding_x;
 
 	if (text_width <= 0) {
@@ -450,9 +409,13 @@ title_create_scene(struct menuitem *menuitem, int *item_y)
 		goto error;
 	}
 
-	/* Background with rounded corners */
+	/* Background */
 	create_rounded_rect_bg(menuitem->normal_tree, bg_width,
-		theme->menu_header_height, bg_color, rc.corner_radius - 1, false);
+		theme->menu_header_height, bg_color,
+		MAX(rc.menu_corner_radius - theme->menu_border_width
+			- MAX(theme->menu_padding_width,
+				theme->menu_padding_height), 0),
+		false, corner_mask);
 
 	/* Draw separator title */
 	struct scaled_font_buffer *title_font_buffer =
@@ -480,7 +443,7 @@ title_create_scene(struct menuitem *menuitem, int *item_y)
 		title_x, title_y);
 error:
 	wlr_scene_node_set_position(&menuitem->tree->node,
-		theme->menu_border_width, *item_y);
+		(theme->menu_border_width + theme->menu_padding_width), *item_y);
 	*item_y += theme->menu_header_height;
 }
 
@@ -516,7 +479,7 @@ menu_create_scene(struct menu *menu)
 	wl_list_for_each(item, &menu->menuitems, link) {
 		int width = item->native_width
 			+ 2 * theme->menu_items_padding_x
-			+ 2 * theme->menu_border_width;
+			+ 2 * (theme->menu_border_width + theme->menu_padding_width);
 		menu->size.width = MAX(menu->size.width, width);
 	}
 
@@ -527,68 +490,44 @@ menu_create_scene(struct menu *menu)
 	menu->size.width = MIN(menu->size.width, theme->menu_max_width);
 
 	/* Update all items for the new size */
-	int item_y = theme->menu_border_width;
+	int item_y = theme->menu_border_width + theme->menu_padding_height;
+	int nr_items = wl_list_length(&menu->menuitems);
+	int idx = 0;
 	wl_list_for_each(item, &menu->menuitems, link) {
 		assert(!item->tree);
+		uint8_t corner_mask = 0;
+		if (idx == 0) {
+			corner_mask |= LAB_RR_TOP_LEFT | LAB_RR_TOP_RIGHT;
+		}
+		if (idx == nr_items - 1) {
+			corner_mask |= LAB_RR_BOTTOM_LEFT | LAB_RR_BOTTOM_RIGHT;
+		}
+		idx++;
 		switch (item->type) {
 		case LAB_MENU_ITEM:
-			item_create_scene(item, &item_y);
+			/* All corners rounded at the concentric radius, so
+			 * hover buttons have the same radius top and bottom
+			 * (outer corners stay concentric with the container) */
+			item_create_scene(item, &item_y, LAB_RR_ALL_CORNERS);
 			break;
 		case LAB_MENU_SEPARATOR_LINE:
-			separator_create_scene(item, &item_y);
+			separator_create_scene(item, &item_y, corner_mask);
 			break;
 		case LAB_MENU_TITLE:
-			title_create_scene(item, &item_y);
+			title_create_scene(item, &item_y, corner_mask);
 			break;
 		}
 	}
-	menu->size.height = item_y + theme->menu_border_width;
+	menu->size.height = item_y + theme->menu_border_width
+		+ theme->menu_padding_height;
 
-	/* Draw rounded menu background (border + fill) as single buffer */
-	static const double deg2 = 0.017453292519943295;
-	int bw = theme->menu_border_width;
-	int w = menu->size.width;
-	int h = menu->size.height;
-	double r = MIN(rc.corner_radius, MIN(w, h) / 2.0);
-	double ir = MAX(r - bw, 0);
-
-	struct lab_data_buffer *bg_buf = buffer_create_cairo(w, h, 1);
-	cairo_surface_t *surface = bg_buf->surface;
-	cairo_t *cr = cairo_create(surface);
-
-	cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-	cairo_paint(cr);
-
-	/* Outer rounded rect — border color */
-	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-	cairo_new_sub_path(cr);
-	cairo_arc(cr, r, r, r, 180 * deg2, 270 * deg2);
-	cairo_arc(cr, w - r, r, r, -90 * deg2, 0);
-	cairo_arc(cr, w - r, h - r, r, 0, 90 * deg2);
-	cairo_arc(cr, r, h - r, r, 90 * deg2, 180 * deg2);
-	cairo_close_path(cr);
-	set_cairo_color(cr, theme->menu_border_color);
-	cairo_fill(cr);
-
-	/* Inner rounded rect — background fill */
-	cairo_new_sub_path(cr);
-	cairo_arc(cr, bw + ir, bw + ir, ir, 180 * deg2,
-		270 * deg2);
-	cairo_arc(cr, w - bw - ir, bw + ir, ir, -90 * deg2, 0);
-	cairo_arc(cr, w - bw - ir, h - bw - ir, ir, 0,
-		90 * deg2);
-	cairo_arc(cr, bw + ir, h - bw - ir, ir, 90 * deg2,
-		180 * deg2);
-	cairo_close_path(cr);
-	set_cairo_color(cr, theme->menu_items_bg_color);
-	cairo_fill(cr);
-
-	cairo_surface_flush(surface);
-	cairo_destroy(cr);
-
-	struct wlr_scene_buffer *bg_node =
-		lab_wlr_scene_buffer_create(menu->scene_tree, &bg_buf->base);
-	wlr_scene_node_lower_to_bottom(&bg_node->node);
+	struct wlr_scene_buffer *bg_node = surface_bg_create(
+		menu->scene_tree, 0, 0, menu->size.width, menu->size.height,
+		rc.menu_corner_radius, theme->menu_items_bg_color,
+		theme->menu_border_color, theme->menu_border_width);
+	if (bg_node) {
+		wlr_scene_node_lower_to_bottom(&bg_node->node);
+	}
 }
 
 /*
@@ -626,6 +565,7 @@ item_destroy(struct menuitem *item)
 	if (item->tree) {
 		wlr_scene_node_destroy(&item->tree->node);
 	}
+	lab_button_destroy(item->button);
 	free(item->text);
 	free(item->icon_name);
 	free(item);
@@ -1096,6 +1036,7 @@ init_windowmenu(void)
 		menu_hide_submenu("workspaces");
 	}
 }
+
 
 void
 menu_init(void)

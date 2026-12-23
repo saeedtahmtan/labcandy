@@ -63,7 +63,17 @@ lab_img_load(enum lab_img_type type, const char *path, float *xbm_color)
 		break;
 	case LAB_IMG_SVG:
 #if HAVE_RSVG
-		img_data->svg = img_svg_load(path);
+	{
+		char hex[8] = "";
+		if (xbm_color && xbm_color[3] > 0.0f) {
+			float a = xbm_color[3];
+			snprintf(hex, sizeof(hex), "#%02x%02x%02x",
+				(int)(xbm_color[0] / a * 255.0f + 0.5f),
+				(int)(xbm_color[1] / a * 255.0f + 0.5f),
+				(int)(xbm_color[2] / a * 255.0f + 0.5f));
+		}
+		img_data->svg = img_svg_load(path, hex[0] ? hex : NULL);
+	}
 #endif
 		break;
 	}

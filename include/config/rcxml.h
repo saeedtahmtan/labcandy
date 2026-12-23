@@ -3,6 +3,7 @@
 #define LABWC_RCXML_H
 
 #include <stdbool.h>
+#include <math.h>
 #include <wayland-server-core.h>
 #include <wlr/util/box.h>
 #include <libxml/tree.h>
@@ -68,6 +69,37 @@ struct workspace_config {
 	char *name;
 };
 
+enum lab_glass_refraction {
+	LAB_GLASS_STANDARD,
+	LAB_GLASS_POLAR,
+	LAB_GLASS_CRYSTAL,
+};
+
+enum lab_dock_easing {
+	LAB_DOCK_EASE_LINEAR,
+	LAB_DOCK_EASE_QUAD,
+	LAB_DOCK_EASE_CUBIC,
+	LAB_DOCK_EASE_EXPO,
+	LAB_DOCK_EASE_BACK,
+	LAB_DOCK_EASE_APPLE,
+	LAB_DOCK_EASE_EMPHASIZED,
+	LAB_DOCK_EASE_STANDARD,
+};
+
+/*
+ * Spring stiffness for a mass so the settle time (4/(zeta*omega))
+ * equals the unified animation duration. All springs (dock,
+ * topbar pills, window open/maximize/minimize) derive from
+ * rc.anim_ms through this one formula.
+ */
+static inline double
+lab_anim_spring_k(double mass, int duration_ms)
+{
+	double d = duration_ms < 50 ? 0.05 : duration_ms / 1000.0;
+	double omega = 4.0 / (0.45 * d);
+	return mass * omega * omega;
+}
+
 struct rcxml {
 	/* from command line */
 	char *config_dir;
@@ -111,6 +143,27 @@ struct rcxml {
 	int nr_title_buttons_right;
 
 	int corner_radius;
+	/* Per-surface overrides; -1 = follow corner_radius */
+	int menu_corner_radius;
+	int osd_corner_radius;
+	int shadow_corner_radius;
+	bool use_dominant_colors;
+	bool dock_enabled;
+	bool topbar_enabled;
+	int topbar_background; /* 0=no, 1=yes, 2=auto (only when occluded) */
+	int dock_easing; /* enum lab_dock_easing */
+	int anim_ms; /* THE unified animation duration (ms) */
+	bool dock_follow_mouse;
+	int glass_refraction; /* enum lab_glass_refraction */
+	int glass_chromatic;
+	int glass_displacement;
+	double glass_blur;
+	int glass_saturation;
+	int glass_tint;
+	char *background_image;
+	bool material_theming;
+	int material_dark; /* -1 auto, 0 light, 1 dark */
+	struct wl_list dock_apps; /* dock_app.link in dock.h */
 	bool show_title;
 	bool title_layout_loaded;
 	bool ssd_keep_border;

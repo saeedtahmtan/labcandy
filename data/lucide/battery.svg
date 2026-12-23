@@ -1,0 +1,16 @@
+<!-- @license lucide-static v1.96.0 - ISC, widened 2:1 body (36x18) -->
+<svg
+  class="lucide lucide-battery"
+  xmlns="http://www.w3.org/2000/svg"
+  width="36"
+  height="18"
+  viewBox="0 0 36 18"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M28 6.5v5" />
+  <rect x="4" y="2.5" width="21" height="13" rx="2.5" />
+</svg>

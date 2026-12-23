@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <assert.h>
 #include <wlr/types/wlr_output_layout.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include <wlr/util/box.h>
 #include <wlr/util/log.h>
 #include "common/buf.h"
 #include "common/font.h"
+#include "common/graphic-helpers.h"
 #include "common/lab-scene-rect.h"
 #include "common/list.h"
 #include "common/mem.h"
@@ -17,6 +18,7 @@
 #include "node.h"
 #include "output.h"
 #include "scaled-buffer/scaled-font-buffer.h"
+#include "scaled-buffer/scaled-rounded-rect-buffer.h"
 #include "scaled-buffer/scaled-icon-buffer.h"
 #include "theme.h"
 #include "view.h"
@@ -113,15 +115,9 @@ cycle_osd_classic_init(struct cycle_osd_output *osd_output)
 	float *bg_color = theme->osd_bg_color;
 
 	/* Draw background */
-	struct lab_scene_rect_options bg_opts = {
-		.border_colors = (float *[1]) {theme->osd_border_color},
-		.nr_borders = 1,
-		.border_width = theme->osd_border_width,
-		.bg_color = bg_color,
-		.width = w,
-		.height = h,
-	};
-	lab_scene_rect_create(osd_output->tree, &bg_opts);
+	surface_bg_create(osd_output->tree, 0, 0, w, h,
+		rc.osd_corner_radius, bg_color, theme->osd_border_color,
+		theme->osd_border_width);
 
 	int y = padding;
 
@@ -195,17 +191,11 @@ cycle_osd_classic_init(struct cycle_osd_output *osd_output)
 		wlr_scene_node_set_enabled(&item->active_tree->node, false);
 
 		/* Highlight around selected window's item */
-		struct lab_scene_rect_options highlight_opts = {
-			.border_colors = (float *[1]) {active_border_color},
-			.nr_borders = 1,
-			.border_width = switcher_theme->item_active_border_width,
-			.bg_color = active_bg_color,
-			.width = w - 2 * padding,
-			.height = switcher_theme->item_height,
-		};
-		struct lab_scene_rect *highlight_rect = lab_scene_rect_create(
-			item->active_tree, &highlight_opts);
-		wlr_scene_node_set_position(&highlight_rect->tree->node, padding, y);
+		surface_bg_create(item->active_tree, padding, y,
+			w - 2 * padding, switcher_theme->item_height,
+			rc.osd_corner_radius, active_bg_color,
+			active_border_color,
+			switcher_theme->item_active_border_width);
 
 		/* hitbox for mouse clicks */
 		struct wlr_scene_rect *hitbox = lab_wlr_scene_rect_create(item->base.tree,

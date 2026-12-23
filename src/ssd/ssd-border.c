@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <assert.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include "common/macros.h"
 #include "common/scene-helpers.h"
 #include "config/rcxml.h"
@@ -32,7 +32,10 @@ ssd_border_create(struct ssd *ssd)
 		subtree->tree = lab_wlr_scene_tree_create(ssd->border.tree);
 		struct wlr_scene_tree *parent = subtree->tree;
 		wlr_scene_node_set_enabled(&parent->node, active);
-		float *color = theme->window[active].border_color;
+		float dom_bg[4] = { 0 }, dom_border[4] = { 0 }, dom_text[4] = { 0 };
+		float *color = view_dominant_titlebar_colors(view, dom_bg,
+			dom_border, dom_text) ? dom_border
+			: theme->window[active].border_color;
 
 		subtree->left = lab_wlr_scene_rect_create(parent,
 			theme->border_width, height, color);

@@ -6,7 +6,7 @@
 
 struct lab_data_buffer;
 
-RsvgHandle *img_svg_load(const char *filename);
+RsvgHandle *img_svg_load(const char *filename, const char *color_hex);
 
 struct lab_data_buffer *img_svg_render(RsvgHandle *svg, int w, int h,
 	double scale);

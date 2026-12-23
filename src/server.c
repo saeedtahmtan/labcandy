@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #define _POSIX_C_SOURCE 200809L
 #include "config.h"
+#if HAVE_SCENEFX
+#include <scenefx/render/fx_renderer/fx_renderer.h>
+#endif
 #include <assert.h>
 #include <signal.h>
 #include <string.h>
@@ -9,6 +12,7 @@
 #include <wlr/backend/multi.h>
 #include <wlr/config.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/pixman.h>
 #include <wlr/types/wlr_alpha_modifier_v1.h>
 #include <wlr/types/wlr_color_management_v1.h>
 #include <wlr/types/wlr_color_representation_v1.h>
@@ -30,7 +34,7 @@
 #include <wlr/types/wlr_presentation_time.h>
 #include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_security_context_v1.h>
 #include <wlr/types/wlr_single_pixel_buffer_v1.h>
@@ -56,7 +60,10 @@
 #include "common/mem.h"
 #include "common/nag.h"
 #include "common/scene-helpers.h"
+#include "background.h"
 #include "config/rcxml.h"
+#include "dock.h"
+#include "topbar.h"
 #include "config/session.h"
 #include "decorations.h"
 #include "desktop-entry.h"
@@ -116,6 +123,9 @@ reload_config_and_theme(void)
 
 	cycle_finish(/*switch_focus*/ false);
 	menu_reconfigure();
+	dock_reconfigure();
+	topbar_reconfigure();
+	background_reconfigure();
 	seat_reconfigure();
 	regions_reconfigure();
 	resize_indicator_reconfigure();
@@ -400,19 +410,58 @@ get_headless_backend(struct wlr_backend *backend, void *data)
 	}
 }
 
+static struct wlr_allocator *
+create_lab_allocator(struct wlr_backend *backend, struct wlr_renderer *renderer)
+{
+	struct wlr_allocator *alloc = wlr_allocator_autocreate(backend, renderer);
+#if HAVE_SCENEFX
+	if (!alloc) {
+		/* Stock GLES renderer path creates a working GBM allocator
+		 * on the backend EGL device (fx renderer has no DRM FD query) */
+		struct wlr_renderer *stock = wlr_renderer_autocreate(backend);
+		if (stock) {
+			alloc = wlr_allocator_autocreate(backend, stock);
+			wlr_renderer_destroy(stock);
+		}
+		if (!alloc) {
+		/* Wayland-EGL fallback renderer has no DRM FD for GBM:
+		 * borrow the SHM allocator via a temporary pixman renderer */
+		struct wlr_renderer *pr = wlr_pixman_renderer_create();
+		if (pr) {
+			alloc = wlr_allocator_autocreate(backend, pr);
+			if (!alloc) {
+				struct wlr_backend *hb =
+					wlr_headless_backend_create(server.wl_event_loop);
+				if (hb) {
+					alloc = wlr_allocator_autocreate(hb, pr);
+					wlr_backend_destroy(hb);
+				}
+			}
+			wlr_renderer_destroy(pr);
+		}
+		}
+	}
+#endif
+	return alloc;
+}
+
 static void
 handle_renderer_lost(struct wl_listener *listener, void *data)
 {
 	wlr_log(WLR_INFO, "Re-creating renderer after GPU reset");
 
+	#if HAVE_SCENEFX
+	struct wlr_renderer *renderer = fx_renderer_create(server.backend);
+#else
 	struct wlr_renderer *renderer = wlr_renderer_autocreate(server.backend);
+#endif
 	if (!renderer) {
 		wlr_log(WLR_ERROR, "Unable to create renderer");
 		return;
 	}
 
 	struct wlr_allocator *allocator =
-		wlr_allocator_autocreate(server.backend, renderer);
+		create_lab_allocator(server.backend, renderer);
 	if (!allocator) {
 		wlr_log(WLR_ERROR, "Unable to create allocator");
 		wlr_renderer_destroy(renderer);
@@ -559,7 +608,11 @@ server_init(void)
 	 * The renderer is responsible for defining the various pixel formats it
 	 * supports for shared memory, this configures that for clients.
 	 */
+	#if HAVE_SCENEFX
+	server.renderer = fx_renderer_create(server.backend);
+#else
 	server.renderer = wlr_renderer_autocreate(server.backend);
+#endif
 	if (!server.renderer) {
 		wlr_log(WLR_ERROR, "unable to create renderer");
 		exit(EXIT_FAILURE);
@@ -598,7 +651,7 @@ server_init(void)
 	 * the renderer and the backend. It handles the buffer creation,
 	 * allowing wlroots to render onto the screen
 	 */
-	server.allocator = wlr_allocator_autocreate(
+	server.allocator = create_lab_allocator(
 		server.backend, server.renderer);
 	if (!server.allocator) {
 		wlr_log(WLR_ERROR, "unable to create allocator");

@@ -11,7 +11,7 @@
 #include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_primary_selection.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_shell.h>
@@ -21,6 +21,9 @@
 #include "common/mem.h"
 #include "config/mousebind.h"
 #include "config/rcxml.h"
+#include "dock.h"
+#include "node.h"
+#include <linux/input-event-codes.h>
 #include "cycle.h"
 #include "dnd.h"
 #include "idle.h"
@@ -57,6 +60,7 @@ static const char * const cursors_xdg[] = {
 	NULL,
 	"default",
 	"grab",
+	"pointer",
 	"nw-resize",
 	"n-resize",
 	"ne-resize",
@@ -72,6 +76,7 @@ static const char * const cursors_x11[] = {
 	NULL,
 	"left_ptr",
 	"grabbing",
+	"hand2",
 	"top_left_corner",
 	"top_side",
 	"top_right_corner",
@@ -647,9 +652,17 @@ cursor_process_motion(uint32_t time, double *sx, double *sy)
 	struct cursor_context ctx = get_cursor_context();
 	struct seat *seat = &server.seat;
 
+	dock_cursor_update((int)seat->cursor->x, (int)seat->cursor->y);
+
 	if (ctx.type == LAB_NODE_MENUITEM) {
 		menu_process_cursor_motion(ctx.node);
 		cursor_set(&server.seat, LAB_CURSOR_DEFAULT);
+		return false;
+	}
+
+	if (ctx.type == LAB_NODE_DOCK_ITEM
+			|| dock_item_at((int)seat->cursor->x, (int)seat->cursor->y)) {
+		cursor_set(&server.seat, LAB_CURSOR_POINTER);
 		return false;
 	}
 
@@ -1241,6 +1254,16 @@ cursor_process_button_press(struct seat *seat, uint32_t button, uint32_t time_ms
 		wlr_seat_pointer_end_grab(seat->wlr_seat);
 		lab_set_add(&seat->bound_buttons, button);
 		return false;
+	}
+
+	{
+		struct dock_item *pressed = dock_item_at(
+			(int)seat->cursor->x, (int)seat->cursor->y);
+		if (pressed && button == BTN_LEFT) {
+			dock_activate(pressed);
+			lab_set_add(&seat->bound_buttons, button);
+			return false;
+		}
 	}
 
 	/* Bindings to the Frame context swallow mouse events if activated */

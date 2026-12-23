@@ -188,9 +188,33 @@ struct view {
 	bool been_mapped;
 	uint64_t creation_id;
 	enum lab_ssd_mode ssd_mode;
+	/* Sampled from client buffer; see view_sample_dominant_color() */
+	float dominant_color[4];
+	bool has_dominant_color;
+	int64_t dominant_sample_ms;
 	enum ssd_preference ssd_preference;
 	bool shaded;
 	bool minimized;
+	/* Topbar push offset (visual only, managed by topbar.c) */
+	int topbar_push_target;
+	int topbar_push_applied;
+	/* Window open animation (visual slide-up, managed in view.c) */
+	int map_anim_applied;
+	double map_anim_vel;
+	/* generalized transition (open/maximize minimize share the spring) */
+	int ge_applied_x;
+	int ge_target_dy; /* minimize slide-out distance */
+	struct lab_data_buffer *close_snapshot; /* taken at view_close() */
+	double ge_vel_x;
+	int ge_kind; /* 0=open, 1=maximize, 2=minimize */
+	int64_t ge_start_ms;
+	int ge_base_x, ge_base_y, ge_base_w, ge_base_h;
+	bool ge_pending;
+	int ge_from_x, ge_from_y;
+	int topbar_base_x, topbar_base_y;
+	int64_t map_anim_start_ms;
+	bool map_anim;
+	bool map_seen;
 	bool was_minimized_by_show_desktop_action;
 	enum view_axis maximized;
 	bool fullscreen;
@@ -336,6 +360,11 @@ struct xdg_toplevel_view {
  * wlr_surface, or NULL if the surface has no associated view.
  */
 struct view *view_from_wlr_surface(struct wlr_surface *surface);
+/* Returns false when no dominant color is available (use theme colors) */
+void view_update_corner_radius(struct view *view);
+void view_maybe_resample_dominant(struct view *view);
+bool view_dominant_titlebar_colors(struct view *view,
+	float bg[4], float border[4], float text[4]);
 
 /**
  * view_query_create() - Create a new heap allocated view query with
@@ -484,6 +513,8 @@ void view_set_suspended(struct view *view, bool suspended);
 
 void view_set_output(struct view *view, struct output *output);
 void view_close(struct view *view);
+void view_close_snapshot_take(struct view *view);
+void view_close_anim_begin(struct view *view);
 
 /**
  * view_move_resize - resize and move view

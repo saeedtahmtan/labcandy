@@ -3,11 +3,15 @@
 #include "common/graphic-helpers.h"
 #include <cairo.h>
 #include <glib.h> /* g_ascii_strcasecmp */
-#include <wlr/types/wlr_scene.h>
 #include <wlr/util/box.h>
-#include "buffer.h"
-#include "common/scene-helpers.h"
 #include "common/macros.h"
+#include "common/mem.h"
+#include "common/scene-helpers.h"
+#include "scaled-buffer/scaled-rounded-rect-buffer.h"
+#include <string.h>
+#include <unistd.h>
+#include "scene.h"
+#include "common/string-helpers.h"
 #include "xcolor-table.h"
 
 /* Draws a border with a specified line width */
@@ -67,6 +71,22 @@ color_to_pattern(const float *color)
  * The 0.999 alpha threshold was chosen to be greater than 254/255
  * (about 0.996) while leaving some margin for rounding errors.
  */
+char *
+lucide_icon_find(const char *name)
+{
+	static const char *dirs[] = { "data/lucide",
+		"/usr/local/share/labwc/icons/lucide",
+		"/usr/share/labwc/icons/lucide", NULL };
+	for (int i = 0; dirs[i]; i++) {
+		char *path = strdup_printf("%s/%s.svg", dirs[i], name);
+		if (path && access(path, R_OK) == 0) {
+			return path;
+		}
+		zfree(path);
+	}
+	return NULL;
+}
+
 bool
 is_pattern_opaque(cairo_pattern_t *pattern)
 {
@@ -117,60 +137,92 @@ lookup_named_color(const char *name, uint32_t *argb)
 	return true;
 }
 
-/* 1 degree in radians (=2π/360) */
-static const double deg = 0.017453292519943295;
+static void
+surface_bg_opts(struct scaled_rounded_rect_opts *opts, int width, int height,
+		int radius, uint8_t corners, uint8_t border_sides,
+		const float fill_color[4], const float border_color[4],
+		int border_width)
+{
+	*opts = (struct scaled_rounded_rect_opts) {
+		.width = width,
+		.height = height,
+		.radius = radius,
+		.corners = corners,
+		.border_sides = border_sides,
+		.border_width = border_width,
+		.squircle = true,
+	};
+	if (fill_color) {
+		memcpy(opts->fill_color, fill_color, sizeof(opts->fill_color));
+	}
+	if (border_color) {
+		memcpy(opts->border_color, border_color,
+			sizeof(opts->border_color));
+	}
+}
+
+struct wlr_scene_buffer *
+surface_bg_create(struct wlr_scene_tree *parent, int x, int y, int width,
+		int height, int radius, const float fill_color[4],
+		const float border_color[4], int border_width)
+{
+	struct scaled_rounded_rect_opts opts;
+	surface_bg_opts(&opts, width, height, radius, LAB_RR_ALL_CORNERS,
+		LAB_RR_ALL_CORNERS, fill_color, border_color, border_width);
+	struct scaled_rounded_rect_buffer *bg =
+		scaled_rounded_rect_buffer_create(parent, &opts);
+	if (!bg) {
+		return NULL;
+	}
+	wlr_scene_node_set_position(&bg->scene_buffer->node, x, y);
+	return bg->scene_buffer;
+}
 
 void
 create_rounded_rect_bg(struct wlr_scene_tree *parent, int width,
 	int height, const float color[4], int corner_radius,
-	bool lower_to_bottom)
+	bool lower_to_bottom, uint8_t corner_mask)
 {
 	if (width <= 0 || height <= 0) {
 		return;
 	}
-
-	double r = MIN(corner_radius, MIN(width, height) / 2.0);
-	if (r < 0) {
-		r = 0;
-	}
-
-	struct lab_data_buffer *buf = buffer_create_cairo(width, height, 1);
-	if (!buf) {
-		/* Fallback to plain rectangular scene rect */
-		lab_wlr_scene_rect_create(parent, width, height, color);
+	if (corner_radius <= 0 || !corner_mask) {
+		struct wlr_scene_rect *rect =
+			lab_wlr_scene_rect_create(parent, width, height,
+				(float *)color);
+		if (lower_to_bottom) {
+			wlr_scene_node_lower_to_bottom(&rect->node);
+		}
 		return;
 	}
-
-	cairo_surface_t *surface = buf->surface;
-	cairo_t *cairo = cairo_create(surface);
-
-	/* Clear to transparent */
-	cairo_set_operator(cairo, CAIRO_OPERATOR_CLEAR);
-	cairo_paint(cairo);
-	cairo_set_operator(cairo, CAIRO_OPERATOR_SOURCE);
-
-	if (r > 0) {
-		cairo_new_sub_path(cairo);
-		cairo_arc(cairo, r, r, r, 180 * deg, 270 * deg);
-		cairo_arc(cairo, width - r, r, r, -90 * deg, 0);
-		cairo_arc(cairo, width - r, height - r, r, 0,
-			90 * deg);
-		cairo_arc(cairo, r, height - r, r, 90 * deg,
-			180 * deg);
-		cairo_close_path(cairo);
-	} else {
-		cairo_rectangle(cairo, 0, 0, width, height);
+	if (corner_mask == LAB_RR_ALL_CORNERS) {
+		struct wlr_scene_buffer *node = surface_bg_create(parent,
+			0, 0, width, height, corner_radius, color,
+			/*border_color*/ NULL, /*border_width*/ 0);
+		if (node) {
+			if (lower_to_bottom) {
+				wlr_scene_node_lower_to_bottom(&node->node);
+			}
+			return;
+		}
+		/* fall through to the plain-rect fallback below */
 	}
-
-	set_cairo_color(cairo, color);
-	cairo_fill(cairo);
-
-	cairo_surface_flush(surface);
-	cairo_destroy(cairo);
-
-	struct wlr_scene_buffer *scene_buf =
-		lab_wlr_scene_buffer_create(parent, &buf->base);
+	struct scaled_rounded_rect_opts opts;
+	surface_bg_opts(&opts, width, height, corner_radius, corner_mask,
+		/*border_sides*/ 0, color, /*border_color*/ NULL,
+		/*border_width*/ 0);
+	struct scaled_rounded_rect_buffer *buf =
+		scaled_rounded_rect_buffer_create(parent, &opts);
+	if (!buf) {
+		struct wlr_scene_rect *rect =
+			lab_wlr_scene_rect_create(parent, width, height,
+				(float *)color);
+		if (lower_to_bottom) {
+			wlr_scene_node_lower_to_bottom(&rect->node);
+		}
+		return;
+	}
 	if (lower_to_bottom) {
-		wlr_scene_node_lower_to_bottom(&scene_buf->node);
+		wlr_scene_node_lower_to_bottom(&buf->scene_buffer->node);
 	}
 }

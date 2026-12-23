@@ -10,7 +10,7 @@
 #include <assert.h>
 #include <strings.h>
 #include <wlr/types/wlr_cursor.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include "common/mem.h"
 #include "common/scene-helpers.h"
 #include "config/rcxml.h"
@@ -207,6 +207,7 @@ ssd_update_geometry(struct ssd *ssd)
 	if (!ssd) {
 		return;
 	}
+	view_update_corner_radius(ssd->view);
 
 	struct view *view = ssd->view;
 	assert(view);
@@ -346,9 +347,12 @@ ssd_enable_keybind_inhibit_indicator(struct ssd *ssd, bool enable)
 		return;
 	}
 
+	float dom_bg[4] = { 0 }, dom_border[4] = { 0 }, dom_text[4] = { 0 };
 	float *color = enable
 		? rc.theme->window_toggled_keybinds_color
-		: rc.theme->window[SSD_ACTIVE].border_color;
+		: view_dominant_titlebar_colors(ssd->view, dom_bg,
+				dom_border, dom_text) ? dom_border
+			: rc.theme->window[SSD_ACTIVE].border_color;
 	wlr_scene_rect_set_color(ssd->border.subtrees[SSD_ACTIVE].top, color);
 }
 

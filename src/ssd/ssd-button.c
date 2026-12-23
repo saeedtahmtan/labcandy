@@ -1,16 +1,31 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <assert.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include "config/rcxml.h"
 #include "common/list.h"
 #include "common/mem.h"
 #include "common/scene-helpers.h"
 #include "node.h"
+#include "img/img.h"
+#include "scaled-buffer/scaled-buffer.h"
 #include "scaled-buffer/scaled-icon-buffer.h"
 #include "scaled-buffer/scaled-img-buffer.h"
 #include "ssd.h"
+#include "view.h"
+#include <cairo.h>
 #include "ssd-internal.h"
+
+/* Recolor icon strokes to white (for dark dominant titlebars):
+ * ATOP keeps the original alpha shape, replaces color. */
+static void
+recolor_to_white(cairo_t *cr, int w, int h)
+{
+	cairo_set_operator(cr, CAIRO_OPERATOR_ATOP);
+	cairo_set_source_rgba(cr, 1, 1, 1, 1);
+	cairo_rectangle(cr, 0, 0, w, h);
+	cairo_fill(cr);
+}
 
 /* Internal API */
 
@@ -58,6 +73,11 @@ attach_ssd_button(struct wl_list *button_parts, enum lab_node_type type,
 		wlr_scene_node_set_position(icon_node, icon_padding, 0);
 		button->window_icon = icon_buffer;
 	} else {
+		float dom_bg[4] = { 0 }, dom_bord[4] = { 0 }, dom_text[4] = { 0 };
+		bool dark_titlebar = view_dominant_titlebar_colors(view,
+				dom_bg, dom_bord, dom_text)
+			&& (0.2126f * dom_bg[0] + 0.7152f * dom_bg[1]
+				+ 0.0722f * dom_bg[2]) < 0.35f;
 		for (uint8_t state_set = LAB_BS_DEFAULT;
 				state_set <= LAB_BS_ALL; state_set++) {
 			if (!imgs[state_set]) {
@@ -67,6 +87,13 @@ attach_ssd_button(struct wl_list *button_parts, enum lab_node_type type,
 				root, imgs[state_set], rc.theme->window_button_width,
 				rc.theme->window_button_height);
 			assert(img_buffer);
+			if (dark_titlebar) {
+				lab_img_add_modifier(img_buffer->img,
+					recolor_to_white);
+				scaled_buffer_request_update(
+					img_buffer->scaled_buffer,
+					img_buffer->width, img_buffer->height);
+			}
 			struct wlr_scene_node *icon_node = &img_buffer->scene_buffer->node;
 			wlr_scene_node_set_enabled(icon_node, false);
 			button->img_buffers[state_set] = img_buffer;

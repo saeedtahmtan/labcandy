@@ -3,7 +3,7 @@
 #include <assert.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_fractional_scale_v1.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include <wlr/types/wlr_xdg_activation_v1.h>
 #include <wlr/types/wlr_xdg_dialog_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
@@ -22,6 +22,7 @@
 #include "node.h"
 #include "output.h"
 #include "snap-constraints.h"
+#include "dock.h"
 #include "view.h"
 #include "view-impl-common.h"
 #include "window-rules.h"
@@ -363,6 +364,8 @@ handle_commit(struct wl_listener *listener, void *data)
 			toplevel->scheduled.height = view->current.height;
 		}
 	}
+	dock_autohide_update();
+	view_maybe_resample_dominant(view);
 }
 
 static int

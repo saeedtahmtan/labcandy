@@ -2,12 +2,17 @@
 #include "view.h"
 #include <assert.h>
 #include <strings.h>
+#include <math.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_keyboard_group.h>
 #include <wlr/types/wlr_output_layout.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
+#include "common/anim.h"
+#include "common/scene-helpers.h"
 #include <wlr/types/wlr_security_context_v1.h>
+#include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_xdg_shell.h>
+#include <drm_fourcc.h>
 #include "action.h"
 #include "buffer.h"
 #include "common/box.h"
@@ -515,6 +520,7 @@ void
 view_close(struct view *view)
 {
 	assert(view);
+	view_close_snapshot_take(view);
 	if (view->impl->close) {
 		view->impl->close(view);
 	}
@@ -560,12 +566,342 @@ view_move(struct view *view, int x, int y)
 	});
 }
 
+/* --- window open animation: spring slide-up from below.
+ * Physics: critically-damped-ish spring (M3 spatial, damping ratio
+ * ~0.9) integrated per frame; velocity is preserved across
+ * interruptions (cancel snaps to layout, re-trigger carries vel).
+ * Offset is visual only and combined with the topbar push offset;
+ * any layout move underneath cancels it immediately. --- */
+#define MAP_ANIM_OFFSET 120
+
+static struct wl_event_source *map_anim_timer;
+
+static int map_anim_tick(void *data);
+static void view_minimize_now(struct view *view, bool minimized);
+
+static void
+map_anim_ensure_timer(void)
+{
+	if (!map_anim_timer) {
+		map_anim_timer = wl_event_loop_add_timer(server.wl_event_loop,
+			map_anim_tick, NULL);
+		wl_event_source_timer_update(map_anim_timer, 16);
+	}
+}
+
+static void
+ge_finish(struct view *view)
+{
+	view->map_anim = false;
+	view->map_anim_applied = 0;
+	view->ge_applied_x = 0;
+	view->map_anim_vel = 0;
+	view->ge_vel_x = 0;
+	wlr_scene_node_set_position(&view->scene_tree->node,
+		view->current.x + view->ge_applied_x,
+		view->current.y + view->topbar_push_applied
+			+ view->map_anim_applied);
+}
+
+/* --- close animation: snapshot the window at close/unmap time
+ * (its own buffer is about to be released), then slide the clone
+ * down and fade it out. Client-initiated closes may already have
+ * dropped the texture by unmap time; those simply skip. --- */
+struct close_anim {
+	struct wl_list link;
+	struct wlr_scene_buffer *node;
+	struct lab_data_buffer *buf;
+	double offset, vel;
+	int64_t start_ms;
+	int base_x, base_y, target_dy;
+	double area_norm;
+};
+
+static struct wl_list close_anims;
+static bool close_anims_init;
+
+static struct lab_data_buffer *
+view_snapshot_buffer(struct view *view)
+{
+	if (!view->surface) {
+		return NULL;
+	}
+	struct wlr_texture *tex = wlr_surface_get_texture(view->surface);
+	if (!tex || tex->width == 0 || tex->height == 0) {
+		return NULL;
+	}
+	int w = tex->width, h = tex->height;
+	uint8_t *data = malloc((size_t)w * h * 4);
+	if (!data) {
+		return NULL;
+	}
+	struct wlr_texture_read_pixels_options opts = {
+		.data = data, .format = DRM_FORMAT_ARGB8888,
+		.stride = w * 4, .dst_x = 0, .dst_y = 0,
+		.src_box = { .x = 0, .y = 0, .width = w, .height = h },
+	};
+	if (!wlr_texture_read_pixels(tex, &opts)) {
+		free(data);
+		return NULL;
+	}
+	return buffer_create_from_data(data, w, h, w * 4);
+}
+
+static void
+close_anim_start(struct view *view, struct lab_data_buffer *buf)
+{
+	if (!close_anims_init) {
+		wl_list_init(&close_anims);
+		close_anims_init = true;
+	}
+	struct close_anim *anim = znew(*anim);
+	anim->buf = buf;
+	anim->node = lab_wlr_scene_buffer_create(
+		view->scene_tree->node.parent, &buf->base);
+	if (!anim->node) {
+		wlr_buffer_drop(&buf->base);
+		free(anim);
+		return;
+	}
+	wlr_scene_buffer_set_dest_size(anim->node,
+		view->current.width, view->current.height);
+	anim->base_x = view->current.x;
+	anim->base_y = view->current.y;
+	wlr_scene_node_set_position(&anim->node->node,
+		anim->base_x, anim->base_y);
+	anim->target_dy = view->current.height + 60;
+	anim->area_norm = (double)view->current.width
+		* view->current.height / 307200.0;
+	anim->start_ms = lab_anim_now_ms();
+	wl_list_insert(&close_anims, &anim->link);
+	map_anim_ensure_timer();
+}
+
+static bool
+close_anim_eligible(struct view *view)
+{
+	return view_is_floating(view) && !view->fullscreen;
+}
+
+/* Called from view_close() before the client is asked to close */
+void
+view_close_snapshot_take(struct view *view)
+{
+	if (!view->mapped || !close_anim_eligible(view)
+			|| view->close_snapshot) {
+		return;
+	}
+	view->close_snapshot = view_snapshot_buffer(view);
+}
+
+/* Called from view_impl_unmap(): start the clone animation if we
+ * have (or can still take) a snapshot of the closing window. */
+void
+view_close_anim_begin(struct view *view)
+{
+	struct lab_data_buffer *buf = view->close_snapshot;
+	view->close_snapshot = NULL;
+	if (!buf) {
+		if (!close_anim_eligible(view)) {
+			return;
+		}
+		buf = view_snapshot_buffer(view);
+	}
+	if (buf) {
+		close_anim_start(view, buf);
+	}
+}
+
+static bool
+close_anims_tick(void)
+{
+	if (!close_anims_init) {
+		return false;
+	}
+	struct close_anim *anim, *next;
+	bool active = false;
+	wl_list_for_each_safe(anim, next, &close_anims, link) {
+		int64_t elapsed = lab_anim_now_ms() - anim->start_ms;
+		const double dt = 1.0 / 60.0;
+		double mass = 0.5;
+		double k_total = lab_anim_spring_k(mass,
+			lab_anim_duration(anim->area_norm));
+		double damping = 2.0 * lab_anim_zeta(anim->area_norm) * sqrt(k_total);
+		for (int sub = 0; sub < 4; sub++) {
+			double acc = (-k_total * (anim->offset - anim->target_dy)
+				- damping * anim->vel) / mass;
+			anim->vel += acc * (dt / 4);
+			anim->offset += anim->vel * (dt / 4);
+		}
+		wlr_scene_node_set_position(&anim->node->node,
+			anim->base_x, anim->base_y + (int)lround(anim->offset));
+		if (anim->offset >= anim->target_dy - 30
+				|| elapsed > MAX(lab_anim_duration(anim->area_norm) * 2, 200)) {
+			wl_list_remove(&anim->link);
+			wlr_scene_node_destroy(&anim->node->node);
+			wlr_buffer_drop(&anim->buf->base);
+			free(anim);
+		} else {
+			active = true;
+		}
+	}
+	return active;
+}
+
+static int
+map_anim_tick(void *data)
+{
+	(void)data;
+	bool active = close_anims_tick();
+	struct view *view;
+	wl_list_for_each(view, &server.views, link) {
+		if (view->ge_pending
+				&& lab_anim_now_ms() - view->ge_start_ms > 1000) {
+			view->ge_pending = false; /* geometry never arrived */
+		}
+		if (!view->map_anim) {
+			continue;
+		}
+		int64_t elapsed = lab_anim_now_ms() - view->ge_start_ms;
+		if (!view->mapped) {
+			view->map_anim = false;
+			view->map_anim_applied = 0;
+			view->ge_applied_x = 0;
+			continue;
+		}
+		bool geom_changed = view->current.x != view->ge_base_x
+			|| view->current.y != view->ge_base_y
+			|| view->current.width != view->ge_base_w
+			|| view->current.height != view->ge_base_h;
+		if (geom_changed) {
+			/* Initial configure flurry right after map: follow
+			 * silently for a grace period, then treat any
+			 * layout/user move as cancellation. */
+			if (view->ge_kind == 0 && elapsed < 150) {
+				view->ge_base_x = view->current.x;
+				view->ge_base_y = view->current.y;
+				view->ge_base_w = view->current.width;
+				view->ge_base_h = view->current.height;
+			} else {
+				int kind = view->ge_kind;
+				ge_finish(view);
+				if (kind == 2) {
+					view_minimize_now(view, true);
+				}
+				continue;
+			}
+		}
+		double target_y = view->ge_kind == 2
+			? (view->ge_target_dy > 0 ? view->ge_target_dy : 180)
+			: 0.0;
+		double area_norm = (double)view->current.width
+			* view->current.height / 307200.0;
+		double mass = area_norm;
+		if (mass < 0.15) {
+			mass = 0.15;
+		}
+		int dur = lab_anim_duration(area_norm);
+		double k_total = lab_anim_spring_k(mass, dur);
+		double damping = 2.0 * lab_anim_zeta(area_norm) * sqrt(k_total);
+		const double dt = 1.0 / 60.0;
+		for (int sub = 0; sub < 4; sub++) {
+			double acc_x = (-k_total * view->ge_applied_x
+				- damping * view->ge_vel_x) / mass;
+			double acc_y = (-k_total
+					* (view->map_anim_applied - target_y)
+				- damping * view->map_anim_vel) / mass;
+			view->ge_vel_x += acc_x * (dt / 4);
+			view->map_anim_vel += acc_y * (dt / 4);
+			view->ge_applied_x += (int)lround(view->ge_vel_x * (dt / 4));
+			view->map_anim_applied += (int)lround(view->map_anim_vel * (dt / 4));
+		}
+		bool settled = abs(view->ge_applied_x) < 1
+			&& fabs(view->ge_vel_x) < 20.0
+			&& abs(view->map_anim_applied - (int)target_y) < 2
+			&& fabs(view->map_anim_vel) < 30.0;
+		if (view->ge_kind == 2
+				&& view->map_anim_applied >= (int)target_y - 2) {
+			ge_finish(view);
+			view_minimize_now(view, true);
+			continue;
+		}
+		if (settled || elapsed > MAX(dur * 4, 400)) {
+			int kind = view->ge_kind;
+			ge_finish(view);
+			if (kind == 2) {
+				view_minimize_now(view, true);
+			}
+			continue;
+		}
+		wlr_scene_node_set_position(&view->scene_tree->node,
+			view->current.x + view->ge_applied_x,
+			view->current.y + view->topbar_push_applied
+				+ view->map_anim_applied);
+		active = true;
+	}
+	if (!active) {
+		wl_event_source_remove(map_anim_timer);
+		map_anim_timer = NULL;
+		return 0;
+	}
+	wl_event_source_timer_update(map_anim_timer, 16);
+	return 0;
+}
+
+static void
+map_anim_start(struct view *view)
+{
+	view->map_anim = true;
+	view->ge_kind = 0;
+	view->map_anim_applied = MAP_ANIM_OFFSET;
+	view->ge_applied_x = 0;
+	view->ge_base_x = view->current.x;
+	view->ge_base_y = view->current.y;
+	view->ge_base_w = view->current.width;
+	view->ge_base_h = view->current.height;
+	view->ge_start_ms = lab_anim_now_ms();
+	/* map_anim_vel/ge_vel_x intentionally preserved (velocity continuity) */
+	wlr_scene_node_set_position(&view->scene_tree->node,
+		view->current.x + view->ge_applied_x,
+		view->current.y + view->topbar_push_applied + MAP_ANIM_OFFSET);
+	map_anim_ensure_timer();
+}
+
+static void
+ge_start_maximize(struct view *view)
+{
+	view->map_anim = true;
+	view->ge_kind = 1;
+	view->ge_applied_x = view->ge_from_x - view->current.x;
+	view->map_anim_applied = view->ge_from_y - view->current.y;
+	view->ge_base_x = view->current.x;
+	view->ge_base_y = view->current.y;
+	view->ge_base_w = view->current.width;
+	view->ge_base_h = view->current.height;
+	view->ge_start_ms = lab_anim_now_ms();
+	wlr_scene_node_set_position(&view->scene_tree->node,
+		view->current.x + view->ge_applied_x,
+		view->current.y + view->topbar_push_applied
+			+ view->map_anim_applied);
+	map_anim_ensure_timer();
+}
+
 void
 view_moved(struct view *view)
 {
 	assert(view);
+	if (view->topbar_push_target > 0
+			&& (view->current.x != view->topbar_base_x
+				|| view->current.y != view->topbar_base_y)) {
+		/* user/layout moved the window: drop the topbar push */
+		view->topbar_push_target = 0;
+		view->topbar_push_applied = 0;
+	}
+	/* Single point where animation offsets meet layout position */
 	wlr_scene_node_set_position(&view->scene_tree->node,
-		view->current.x, view->current.y);
+		view->current.x + view->ge_applied_x,
+		view->current.y + view->topbar_push_applied
+			+ view->map_anim_applied);
 	/*
 	 * Only floating views change output when moved. Non-floating
 	 * views (maximized/tiled/fullscreen) are tied to a particular
@@ -579,6 +915,24 @@ view_moved(struct view *view)
 	cursor_update_focus();
 	if (rc.resize_indicator && server.grabbed_view == view) {
 		resize_indicator_update(view);
+	}
+	if (view->ge_pending) {
+		view->ge_pending = false;
+		ge_start_maximize(view);
+	}
+	if (view->mapped && !view->map_seen) {
+		view->map_seen = true;
+		if (view_is_floating(view)) {
+			map_anim_start(view);
+		}
+	} else if (!view->mapped) {
+		view->map_seen = false;
+		view->map_anim = false;
+		view->map_anim_applied = 0;
+		view->map_anim_vel = 0;
+		view->ge_applied_x = 0;
+		view->ge_vel_x = 0;
+		view->ge_pending = false;
 	}
 }
 
@@ -796,6 +1150,64 @@ minimize_sub_views(struct view *view, bool minimized, bool *need_refocus)
  */
 void
 view_minimize(struct view *view, bool minimized)
+{
+	assert(view);
+	bool cancel_min = !minimized && view->map_anim
+		&& view->ge_kind == 2;
+	if (cancel_min) {
+		/* toggling back mid-animation: keep offset/velocity,
+		 * retarget the spring to the resting position */
+		view->ge_kind = 0;
+		view->map_anim = true;
+	}
+	if (minimized && view->mapped && !view->minimized
+			&& !view->map_anim && view_is_floating(view)
+			&& server.input_mode != LAB_INPUT_STATE_CYCLE
+			&& view_get_root(view) == view) {
+		view->map_anim = true;
+		view->ge_kind = 2;
+		view->ge_applied_x = 0;
+		view->map_anim_applied = 0;
+		view->ge_base_x = view->current.x;
+		view->ge_base_y = view->current.y;
+		view->ge_base_w = view->current.width;
+		view->ge_base_h = view->current.height;
+		view->ge_target_dy = view->current.height
+			+ rc.theme->border_width + 30;
+		if (view_titlebar_visible(view)) {
+			view->ge_target_dy += rc.theme->titlebar_height;
+		}
+		view->ge_start_ms = lab_anim_now_ms();
+		map_anim_ensure_timer();
+		return;
+	}
+	bool was_minimized = view->minimized;
+	view_minimize_now(view, minimized);
+	if (!minimized && was_minimized && view_is_floating(view)) {
+		/* restore slide-up (from current offset if mid-minimize) */
+		if (!cancel_min) {
+			view->map_anim_applied = MAP_ANIM_OFFSET;
+			view->ge_applied_x = 0;
+			view->map_anim_vel = 0;
+			view->ge_vel_x = 0;
+		}
+		view->map_anim = true;
+		view->ge_kind = 0;
+		view->ge_base_x = view->current.x;
+		view->ge_base_y = view->current.y;
+		view->ge_base_w = view->current.width;
+		view->ge_base_h = view->current.height;
+		view->ge_start_ms = lab_anim_now_ms();
+		wlr_scene_node_set_position(&view->scene_tree->node,
+			view->current.x + view->ge_applied_x,
+			view->current.y + view->topbar_push_applied
+				+ view->map_anim_applied);
+		map_anim_ensure_timer();
+	}
+}
+
+static void
+view_minimize_now(struct view *view, bool minimized)
 {
 	assert(view);
 	bool need_refocus = false;
@@ -1352,6 +1764,17 @@ view_set_maximized(struct view *view, enum view_axis maximized)
 		return;
 	}
 
+	if (((view->maximized == VIEW_AXIS_NONE
+					&& maximized == VIEW_AXIS_BOTH)
+				|| (view->maximized == VIEW_AXIS_BOTH
+					&& maximized == VIEW_AXIS_NONE))
+			&& !view->fullscreen && view->tiled == LAB_EDGE_NONE) {
+		view->ge_from_x = view->current.x;
+		view->ge_from_y = view->current.y;
+		view->ge_pending = true;
+		view->ge_start_ms = lab_anim_now_ms();
+	}
+
 	if (view->impl->maximize) {
 		view->impl->maximize(view, maximized);
 	}
@@ -1620,9 +2043,247 @@ view_move_to_workspace(struct view *view, struct workspace *workspace)
 	}
 }
 
+
+
+/* Dominant-color SSD tinting: sample the client buffer at decorate
+ * time (center crop, histogram) and derive titlebar/border colors. */
+static void
+view_sample_dominant_color(struct view *view)
+{
+	if (!view->surface) {
+		return;
+	}
+	struct wlr_texture *tex = wlr_surface_get_texture(view->surface);
+	if (!tex || tex->width == 0 || tex->height == 0) {
+		return;
+	}
+	uint32_t fmt = wlr_texture_preferred_read_format(tex);
+	int bpp, ro, go, bo;
+	switch (fmt) {
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ARGB8888:
+		bpp = 4; ro = 2; go = 1; bo = 0; break;
+	case DRM_FORMAT_XBGR8888:
+	case DRM_FORMAT_ABGR8888:
+		bpp = 4; ro = 0; go = 1; bo = 2; break;
+	case DRM_FORMAT_RGB888:
+		bpp = 3; ro = 0; go = 1; bo = 2; break;
+	case DRM_FORMAT_BGR888:
+		bpp = 3; ro = 2; go = 1; bo = 0; break;
+	default:
+		return;
+	}
+	/* Preferred: most-used color of the buffer's first row
+	 * (e.g. a terminal's top row is its background color), which
+	 * makes the titlebar seamless with the app's top edge. */
+	{
+		int ao = bpp == 4 ? 3 : -1;
+		int rstride = (int)tex->width * bpp;
+		uint8_t *rdata = malloc((size_t)rstride);
+		if (rdata) {
+			struct wlr_texture_read_pixels_options ropts = {
+				.data = rdata, .format = fmt, .stride = rstride,
+				.dst_x = 0, .dst_y = 0,
+				.src_box = { .x = 0, .y = 0,
+					.width = (int)tex->width, .height = 1 },
+			};
+			if (wlr_texture_read_pixels(tex, &ropts)) {
+				uint32_t count[64] = { 0 };
+				uint32_t sum[64][3] = { 0 };
+				int opaque = 0;
+				for (uint32_t x = 0; x < tex->width; x++) {
+					const uint8_t *px = rdata + (size_t)x * bpp;
+					if (ao >= 0 && px[ao] < 128) {
+						continue;
+					}
+					opaque++;
+					int r = px[ro], g = px[go], b = px[bo];
+					int bin = ((r >> 6) << 4) | ((g >> 6) << 2) | (b >> 6);
+					count[bin]++;
+					sum[bin][0] += r; sum[bin][1] += g; sum[bin][2] += b;
+				}
+				if (opaque >= 64) {
+					int best = -1;
+					for (int i = 0; i < 64; i++) {
+						if (best < 0 || count[i] > count[best]) best = i;
+					}
+					view->dominant_color[0] = (float)sum[best][0] / count[best] / 255.0f;
+					view->dominant_color[1] = (float)sum[best][1] / count[best] / 255.0f;
+					view->dominant_color[2] = (float)sum[best][2] / count[best] / 255.0f;
+					view->dominant_color[3] = 1.0f;
+					view->has_dominant_color = true;
+					free(rdata);
+					return;
+				}
+			}
+			free(rdata);
+		}
+	}
+	int cw = MIN((int)tex->width, 256);
+	int ch = MIN((int)tex->height, 256);
+	int stride = cw * bpp;
+	uint8_t *data = malloc((size_t)stride * ch);
+	if (!data) {
+		return;
+	}
+	struct wlr_texture_read_pixels_options opts = {
+		.data = data,
+		.format = fmt,
+		.stride = stride,
+		.dst_x = 0,
+		.dst_y = 0,
+		.src_box = { .x = (int)(tex->width - cw) / 2,
+			.y = (int)(tex->height - ch) / 2, .width = cw, .height = ch },
+	};
+	if (!wlr_texture_read_pixels(tex, &opts)) {
+		free(data);
+		return;
+	}
+	int total = cw * ch;
+	int samples = MIN(total, 1024);
+	uint32_t count[64] = { 0 };
+	uint32_t sum[64][3] = { 0 };
+	uint32_t seed = tex->width * 31u + tex->height;
+	for (int i = 0; i < samples; i++) {
+		seed = seed * 1664525u + 1013904223u;
+		const uint8_t *px = data + (size_t)((seed >> 8) % total) * bpp;
+		int r = px[ro], g = px[go], b = px[bo];
+		int bin = ((r >> 6) << 4) | ((g >> 6) << 2) | (b >> 6);
+		count[bin]++;
+		sum[bin][0] += r; sum[bin][1] += g; sum[bin][2] += b;
+	}
+	free(data);
+	int best = -1;
+	for (int i = 0; i < 64; i++) {
+		if (best < 0 || count[i] > count[best]) {
+			best = i;
+		}
+	}
+	if (best < 0 || count[best] == 0) {
+		return;
+	}
+	view->dominant_color[0] = (float)sum[best][0] / count[best] / 255.0f;
+	view->dominant_color[1] = (float)sum[best][1] / count[best] / 255.0f;
+	view->dominant_color[2] = (float)sum[best][2] / count[best] / 255.0f;
+	view->dominant_color[3] = 1.0f;
+	view->has_dominant_color = true;
+}
+
+bool
+view_dominant_titlebar_colors(struct view *view, float bg[4],
+		float border[4], float text[4])
+{
+	if (!rc.use_dominant_colors || !view->has_dominant_color) {
+		return false;
+	}
+	memcpy(bg, view->dominant_color, sizeof(view->dominant_color));
+	/* Titlebar bg is the app's own first-row color unchanged
+	 * (seamless with the app). The window border varies from it
+	 * by a small step toward the opposite luminance pole, so the
+	 * frame reads as its own color without breaking the match. */
+	float lum = 0.2126f * bg[0] + 0.7152f * bg[1] + 0.0722f * bg[2];
+	if (lum < 0.5f) {
+		for (int i = 0; i < 3; i++) {
+			border[i] = bg[i] + (1.0f - bg[i]) * 0.06f;
+		}
+	} else {
+		for (int i = 0; i < 3; i++) {
+			border[i] = bg[i] * 0.94f;
+		}
+	}
+	border[3] = 1.0f;
+	if (lum > 0.55f) {
+		memcpy(text, rc.theme->window[SSD_ACTIVE].label_text_color,
+			sizeof(view->dominant_color));
+	} else {
+		text[0] = text[1] = text[2] = text[3] = 1.0f;
+	}
+	return true;
+}
+
+
+void
+view_maybe_resample_dominant(struct view *view)
+{
+	if (!rc.use_dominant_colors || !view->ssd_mode || !view->surface) {
+		return;
+	}
+	int64_t now = lab_anim_now_ms();
+	if (view->has_dominant_color
+			&& now - view->dominant_sample_ms < 2000) {
+		return;
+	}
+	struct wlr_texture *tex = wlr_surface_get_texture(view->surface);
+	if (!tex || tex->width < 128 || tex->height < 128) {
+		return; /* texture not ready yet; retry on next commit */
+	}
+	float old_color[4] = { 0, 0, 0, 0 };
+	bool had = view->has_dominant_color;
+	memcpy(old_color, view->dominant_color, sizeof(old_color));
+	view_sample_dominant_color(view);
+	view->dominant_sample_ms = now;
+	if (!view->has_dominant_color) {
+		if (had) {
+			memcpy(view->dominant_color, old_color,
+				sizeof(view->dominant_color));
+			view->has_dominant_color = true;
+		}
+		return;
+	}
+	float diff = 0;
+	for (int i = 0; i < 3; i++) {
+		diff = MAX(diff, fabsf(view->dominant_color[i] - old_color[i]));
+	}
+	if (!had || diff > 0.08f) {
+		view_reload_ssd(view);
+	}
+}
+
+#if HAVE_SCENEFX
+static void
+scene_set_radius(struct wlr_scene_node *node, int radius, int vw, int vh)
+{
+	if (node->type == WLR_SCENE_NODE_BUFFER) {
+		struct wlr_scene_buffer *buf = wlr_scene_buffer_from_node(node);
+		if (buf && buf->dst_width >= vw - 1 && buf->dst_height >= vh - 1) {
+			wlr_scene_buffer_set_corner_radius(buf, radius);
+		}
+		return;
+	}
+	if (node->type == WLR_SCENE_NODE_TREE) {
+		struct wlr_scene_tree *tree = wlr_scene_tree_from_node(node);
+		struct wlr_scene_node *child;
+		wl_list_for_each(child, &tree->children, link) {
+			scene_set_radius(child, radius, vw, vh);
+		}
+	}
+}
+#endif
+
+void
+view_update_corner_radius(struct view *view)
+{
+#if HAVE_SCENEFX
+	if (!view || !view->scene_tree) {
+		return;
+	}
+	bool squared = view->fullscreen
+		|| view->maximized == VIEW_AXIS_BOTH || view_is_tiled(view);
+	int radius = squared ? 0 : rc.corner_radius;
+	scene_set_radius(&view->scene_tree->node, radius,
+		view->current.width, view->current.height);
+#else
+	(void)view;
+#endif
+}
+
 static void
 decorate(struct view *view)
 {
+	if (rc.use_dominant_colors) {
+		view_sample_dominant_color(view);
+	}
+	view_update_corner_radius(view);
 	if (!view->ssd) {
 		view->ssd = ssd_create(view,
 			view == server.active_view);
@@ -2520,6 +3181,10 @@ view_destroy(struct view *view)
 	assert(view);
 
 	wl_signal_emit_mutable(&view->events.destroy, NULL);
+	if (view->close_snapshot) {
+		wlr_buffer_drop(&view->close_snapshot->base);
+		view->close_snapshot = NULL;
+	}
 	snap_constraints_invalidate(view);
 
 	if (view->mappable.connected) {

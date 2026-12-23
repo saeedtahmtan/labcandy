@@ -22,13 +22,16 @@
 #include <wlr/types/wlr_output_power_management_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include <wlr/util/log.h>
 #include "common/macros.h"
 #include "common/mem.h"
 #include "common/scene-helpers.h"
 #include "common/string-helpers.h"
+#include "background.h"
 #include "config/rcxml.h"
+#include "dock.h"
+#include "topbar.h"
 #include "labwc.h"
 #include "layers.h"
 #include "node.h"
@@ -302,7 +305,10 @@ handle_output_destroy(struct wl_listener *listener, void *data)
 	 * See https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/4096
 	 */
 	if (output->scene_output) {
-		wlr_scene_output_destroy(output->scene_output);
+				dock_destroy(output);
+			topbar_destroy(output);
+		background_destroy(output);
+	wlr_scene_output_destroy(output->scene_output);
 		output->scene_output = NULL;
 	}
 
@@ -728,6 +734,9 @@ handle_new_output(struct wl_listener *listener, void *data)
 			lab_wlr_scene_tree_create(&server.scene->tree);
 	}
 	output->cycle_osd_tree = lab_wlr_scene_tree_create(&server.scene->tree);
+	dock_create(output);
+	topbar_create(output);
+	background_create(output);
 	output->session_lock_tree = lab_wlr_scene_tree_create(&server.scene->tree);
 
 	/*

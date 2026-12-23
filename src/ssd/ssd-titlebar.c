@@ -4,8 +4,9 @@
 #include <assert.h>
 #include <string.h>
 #include <wlr/render/pixman.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include "buffer.h"
+#include "common/graphic-helpers.h"
 #include "common/mem.h"
 #include "common/scene-helpers.h"
 #include "config/rcxml.h"
@@ -14,6 +15,7 @@
 #include "scaled-buffer/scaled-font-buffer.h"
 #include "scaled-buffer/scaled-icon-buffer.h"
 #include "scaled-buffer/scaled-img-buffer.h"
+#include "scaled-buffer/scaled-rounded-rect-buffer.h"
 #include "ssd.h"
 #include "ssd-internal.h"
 #include "theme.h"
@@ -43,12 +45,28 @@ ssd_titlebar_create(struct ssd *ssd)
 		wlr_scene_node_set_enabled(&parent->node, active);
 		wlr_scene_node_set_position(&parent->node, 0, -theme->titlebar_height);
 
+		/* Per-view dominant color overrides theme titlebar/border */
+		float dom_bg[4] = { 0 }, dom_border[4] = { 0 }, dom_text[4] = { 0 };
+		bool dom = view_dominant_titlebar_colors(view, dom_bg,
+			dom_border, dom_text);
+		cairo_pattern_t *fill_pattern =
+			theme->window[active].titlebar_pattern;
 		struct wlr_buffer *titlebar_fill =
 			&theme->window[active].titlebar_fill->base;
-		struct wlr_buffer *corner_top_left =
-			&theme->window[active].corner_top_left_normal->base;
-		struct wlr_buffer *corner_top_right =
-			&theme->window[active].corner_top_right_normal->base;
+		if (dom) {
+			subtree->bar_pattern = color_to_pattern(dom_bg);
+			fill_pattern = subtree->bar_pattern;
+			subtree->bar_fill = buffer_create_cairo(
+				1, theme->titlebar_height, 1);
+			if (subtree->bar_fill) {
+				cairo_t *cr = cairo_create(subtree->bar_fill->surface);
+				cairo_set_source(cr, fill_pattern);
+				cairo_paint(cr);
+				cairo_surface_flush(subtree->bar_fill->surface);
+				cairo_destroy(cr);
+				titlebar_fill = &subtree->bar_fill->base;
+			}
+		}
 
 		/* Background */
 		subtree->bar = lab_wlr_scene_buffer_create(parent, titlebar_fill);
@@ -64,18 +82,37 @@ ssd_titlebar_create(struct ssd *ssd)
 		}
 		wlr_scene_node_set_position(&subtree->bar->node, corner_width, 0);
 
-		subtree->corner_left = lab_wlr_scene_buffer_create(parent, corner_top_left);
+		/* Rounded titlebar corners, re-rendered at output scale (no blur) */
+		struct scaled_rounded_rect_opts corner_opts = {
+			.width = corner_width + theme->border_width,
+			.height = theme->titlebar_height + theme->border_width,
+			.radius = rc.corner_radius,
+			.border_width = theme->border_width,
+			.fill_pattern = fill_pattern,
+			.fill_translate_y = -theme->border_width,
+			.squircle = true,
+		};
+		memcpy(corner_opts.border_color,
+			dom ? dom_border : theme->window[active].border_color,
+			sizeof(corner_opts.border_color));
+
+		corner_opts.corners = LAB_RR_TOP_LEFT;
+		corner_opts.border_sides = LAB_RR_TOP | LAB_RR_LEFT;
+		subtree->corner_left = scaled_rounded_rect_buffer_create(
+			parent, &corner_opts)->scene_buffer;
 		wlr_scene_node_set_position(&subtree->corner_left->node,
 			-rc.theme->border_width, -rc.theme->border_width);
 
-		subtree->corner_right = lab_wlr_scene_buffer_create(parent, corner_top_right);
+		corner_opts.corners = LAB_RR_TOP_RIGHT;
+		corner_opts.border_sides = LAB_RR_TOP | LAB_RR_RIGHT;
+		subtree->corner_right = scaled_rounded_rect_buffer_create(
+			parent, &corner_opts)->scene_buffer;
 		wlr_scene_node_set_position(&subtree->corner_right->node,
 			width - corner_width, -rc.theme->border_width);
 
 		/* Title */
 		subtree->title = scaled_font_buffer_create_for_titlebar(
-			subtree->tree, theme->titlebar_height,
-			theme->window[active].titlebar_pattern);
+			subtree->tree, theme->titlebar_height, fill_pattern);
 		assert(subtree->title);
 		node_descriptor_create(&subtree->title->scene_buffer->node,
 			LAB_NODE_TITLE, view, /*data*/ NULL);
@@ -345,6 +382,15 @@ ssd_titlebar_destroy(struct ssd *ssd)
 	}
 
 	zfree(ssd->state.title.text);
+	enum ssd_active_state active;
+	FOR_EACH_ACTIVE_STATE(active) {
+		struct ssd_titlebar_subtree *subtree =
+			&ssd->titlebar.subtrees[active];
+		if (subtree->bar_fill) {
+			wlr_buffer_drop(&subtree->bar_fill->base);
+		}
+		zfree_pattern(subtree->bar_pattern);
+	}
 	wlr_scene_node_destroy(&ssd->titlebar.tree->node);
 	ssd->titlebar = (struct ssd_titlebar_scene){0};
 }
@@ -456,6 +502,10 @@ ssd_update_title(struct ssd *ssd)
 		struct ssd_titlebar_subtree *subtree = &ssd->titlebar.subtrees[active];
 		struct ssd_state_title_width *dstate = &state->dstates[active];
 		const float *text_color = theme->window[active].label_text_color;
+		float dom_bg[4] = { 0 }, dom_border[4] = { 0 }, dom_text[4] = { 0 };
+		if (view_dominant_titlebar_colors(view, dom_bg, dom_border, dom_text)) {
+			text_color = dom_text;
+		}
 		struct font *font = active ?
 			&rc.font_activewindow : &rc.font_inactivewindow;
 

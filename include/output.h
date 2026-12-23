@@ -7,6 +7,8 @@
 
 #define LAB_NR_LAYERS (4)
 
+struct lab_data_buffer;
+
 struct output {
 	struct wl_list link; /* server.outputs */
 	struct wlr_output *wlr_output;
@@ -16,6 +18,10 @@ struct output {
 	struct wlr_scene_tree *layer_popup_tree;
 	struct wlr_scene_tree *region_drop_indicator_tree;
 	struct wlr_scene_tree *cycle_osd_tree;
+	struct dock *dock;
+	struct topbar *topbar;
+	struct wlr_scene_tree *background_tree;
+	struct lab_data_buffer *background_buffer; /* output-sized render */
 	struct wlr_scene_tree *session_lock_tree;
 	struct wlr_scene_buffer *workspace_osd;
 

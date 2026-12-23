@@ -14,7 +14,7 @@
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
-#include <wlr/types/wlr_scene.h>
+#include "scene.h"
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 #include "common/macros.h"
@@ -41,13 +41,32 @@ apply_override(struct output *output, struct wlr_box *usable_area)
 	}
 }
 
+/* Layer trees also host the built-in dock/topbar trees, which are
+ * not layer surfaces: skip any child without a LAB_NODE_LAYER_SURFACE
+ * descriptor instead of asserting. */
+static struct lab_layer_surface *
+layer_surface_or_null(struct wlr_scene_node *node)
+{
+	if (!node->data) {
+		return NULL;
+	}
+	struct node_descriptor *desc = node->data;
+	if (desc->type != LAB_NODE_LAYER_SURFACE) {
+		return NULL;
+	}
+	return (struct lab_layer_surface *)desc->data;
+}
+
 static void
 arrange_one_layer(const struct wlr_box *full_area, struct wlr_box *usable_area,
 		struct wlr_scene_tree *tree, bool exclusive)
 {
 	struct wlr_scene_node *node;
 	wl_list_for_each(node, &tree->children, link) {
-		struct lab_layer_surface *surface = node_layer_surface_from_node(node);
+		struct lab_layer_surface *surface = layer_surface_or_null(node);
+		if (!surface) {
+			continue;
+		}
 		struct wlr_scene_layer_surface_v1 *scene = surface->scene_layer_surface;
 		if (!scene->layer_surface->initialized) {
 			continue;
@@ -158,7 +177,10 @@ try_to_focus_next_layer_or_toplevel(void)
 		 * iterate in reverse to process last client first.
 		 */
 		wl_list_for_each_reverse(node, &tree->children, link) {
-			struct lab_layer_surface *layer = node_layer_surface_from_node(node);
+			struct lab_layer_surface *layer = layer_surface_or_null(node);
+			if (!layer) {
+				continue;
+			}
 			struct wlr_scene_layer_surface_v1 *scene = layer->scene_layer_surface;
 			struct wlr_layer_surface_v1 *layer_surface = scene->layer_surface;
 			/*
