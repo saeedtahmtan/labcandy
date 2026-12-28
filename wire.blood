@@ -134,6 +134,14 @@ pub fn put_bytes(mut out: Vec<u8>, bytes: [u8]) {
     }
 }
 
+/// Append a length-prefixed wire string: the u32 byte count
+/// (including the NUL) derived from `bytes`, then the padded body.
+/// Never hand-count lengths at call sites.
+pub fn put_len_string(mut out: Vec<u8>, bytes: [u8]) {
+    put_u32(mut out, bytes.len().to_u32() + 1)
+    put_string(mut out, bytes)
+}
+
 /// Append a NUL-terminated, padded string (without its length prefix;
 /// callers emit the length first when the protocol wants it).
 pub fn put_string(mut out: Vec<u8>, bytes: [u8]) {

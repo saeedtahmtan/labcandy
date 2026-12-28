@@ -121,8 +121,7 @@ fn handshake(mut n: Nested) -> (u32, u32, u32) needs { wlood.fdpass.FdPass, std.
 fn bind_global(mut n: Nested, registry: u32, name: u32, iface: [u8], version: u32, id: u32) {
     let at = begin_req(mut n, registry, 0)
     wlood.wire.put_u32(mut n.out, name)
-    wlood.wire.put_u32(mut n.out, iface.len().to_u32() + 1)
-    wlood.wire.put_string(mut n.out, iface)
+    wlood.wire.put_len_string(mut n.out, iface)
     wlood.wire.put_u32(mut n.out, version)
     wlood.wire.put_u32(mut n.out, id)
     finish_req(mut n, at, registry, 0)
@@ -185,12 +184,10 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         wlood.wire.put_u32(mut n.out, toplevel)
         finish_req(mut n, ay, xdg_surface, 1)
         let az = begin_req(mut n, toplevel, 2) // set_title
-        wlood.wire.put_u32(mut n.out, 6)
-        wlood.wire.put_string(mut n.out, b"wlood")
+        wlood.wire.put_len_string(mut n.out, b"wlood")
         finish_req(mut n, az, toplevel, 2)
         let aw = begin_req(mut n, toplevel, 3) // set_app_id
-        wlood.wire.put_u32(mut n.out, 6)
-        wlood.wire.put_string(mut n.out, b"wlood")
+        wlood.wire.put_len_string(mut n.out, b"wlood")
         finish_req(mut n, aw, toplevel, 3)
     }
     flush(mut n)
