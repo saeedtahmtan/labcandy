@@ -2021,7 +2021,53 @@ pub fn client_cursor_state(mut c: Client) -> (bool, u32, Vec<u32>, u32, u32, i32
             return (false, 0u32, empty, 0u32, 0u32, 0i32, 0i32)
         }
     }
+    // Sparse cursors (e.g. kitty's text I-beam: a thin line on a
+    // transparent canvas) are nearly invisible. Treat <1/8 opaque
+    // as "no cursor" so callers fall back to a solid arrow.
+    let total = b.width.to_u64() * b.height.to_u64()
+    let opaque = 0u64
+    for px in pixels.view_of() {
+        if px >> 24 >= 0x80 {
+            opaque = opaque + 1
+        }
+    }
+    if opaque * 8 < total {
+        return (false, 0u32, empty, 0u32, 0u32, 0i32, 0i32)
+    }
     (true, buffer_id, pixels, b.width.to_u32(), b.height.to_u32(), chx, chy)
+}
+
+/// True when a client cursor buffer is opaque enough to actually
+/// see (see client_cursor_state for the rationale).
+fn cursor_opaque_enough(mut c: Client, buffer_id: u32) -> bool needs { std.os.Libc } {
+    let b = match buffer_of(c, buffer_id) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    if b.width <= 0 || b.height <= 0 {
+        return false
+    }
+    let total = b.width.to_u64() * b.height.to_u64()
+    let opaque = 0u64
+    let pool_obj = take_out(mut c, b.pool)
+    match move pool_obj {
+        .Pool(map) => {
+            for row in 0..b.height.to_u64() {
+                let base = b.offset + row * b.stride
+                for col in 0..b.width.to_u64() {
+                    if map.load_u32_le(base + col * 4) >> 24 >= 0x80 {
+                        opaque = opaque + 1
+                    }
+                }
+            }
+            put_back(mut c, b.pool, Obj.Pool(map))
+        }
+        other => {
+            consume_old(move other)
+            return false
+        }
+    }
+    opaque * 8 >= total
 }
 
 fn move_surface_to(mut c: Client, surf: u32, nx: i64, ny: i64) needs { std.os.Libc } {
@@ -2381,7 +2427,7 @@ pub fn render_into(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.L
                 cursor_hot = (hx, hy)
             }
         }
-        if cursor_buf != 0 {
+        if cursor_buf != 0 && cursor_opaque_enough(mut c, cursor_buf) {
             blit_buffer_at(mut c, mut frame, cursor_buf, c.ptr_x - cursor_hot.0.to_i64(), c.ptr_y - cursor_hot.1.to_i64(), 0.0)
         } else {
             // Client gave us no cursor: draw a visible arrow so
