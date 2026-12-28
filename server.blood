@@ -127,6 +127,7 @@ pub struct Client {
     pub kb_keymap_format: u32
     pub kb_keymap: Vec<u8>
     pub kb_keymap_gen: u32
+    pub kb_sent_gen: u32
 }
 
 pub fn new_client() -> Client needs { std.os.Libc } {
@@ -148,6 +149,7 @@ pub fn new_client() -> Client needs { std.os.Libc } {
         kb_keymap_format: 0,
         kb_keymap: std.Vec.new(),
         kb_keymap_gen: 0,
+        kb_sent_gen: 0,
     }
     push_object(mut c, 1, Obj.Display)
     c
@@ -607,8 +609,7 @@ fn send_dmabuf_feedback(mut c: Client, fb: u32, full: bool) needs { std.os.FdAtS
         } catch { std.sys.IoError { .. } => -1 }
         if raw >= 0 {
             std.Vec.push(mut c.out_fds, raw)
-            let at = emit_begin(mut c, fb, 1) // format_table
-            wlood.wire.put_i32(mut c.out, raw)
+            let at = emit_begin(mut c, fb, 1) // format_table(fd, size): fd is ancillary-only, not in body
             wlood.wire.put_u32(mut c.out, table.len().to_u32())
             emit_end(mut c, at, fb, 1)
         }
@@ -680,8 +681,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                         let raw = render_node_raw()
                         if raw >= 0 {
                             std.Vec.push(mut c.out_fds, raw)
-                            let at = emit_begin(mut c, id, 0) // wl_drm.device
-                            wlood.wire.put_i32(mut c.out, raw)
+                            let at = emit_begin(mut c, id, 0) // wl_drm.device(fd): fd ancillary-only
                             emit_end(mut c, at, id, 0)
                         }
                         Obj.Drm { fd: raw }
@@ -910,36 +910,8 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 1 => { // get_keyboard: new id; send keymap + repeat_info
                     let id = wlood.wire.read_u32(mut r)?
                     push_object(mut c, id, Obj.Keyboard)
-                    if c.kb_keymap.len() > 0 {
-                        // Relay the host backend keymap (xkb_v1 text) like wlroots.
-                        let raw = try {
-                            let f = std.sys.Fs.open("/tmp/wlood-keymap", std.sys.OpenHow.ReadWriteCreateTrunc)?
-                            let _w = try { std.sys.Fs.write_at(f, 0, c.kb_keymap.view_of())? } catch { std.sys.IoError { .. } => 0u64 }
-                            let r0 = f.borrow().raw_fd()
-                            std.Vec.push(mut c.held_fds, f)
-                            r0
-                        } catch { std.sys.IoError { .. } => -1 }
-                        if raw >= 0 {
-                            std.Vec.push(mut c.out_fds, raw)
-                            let at = emit_begin(mut c, id, 0) // wl_keyboard.keymap
-                            wlood.wire.put_u32(mut c.out, c.kb_keymap_format)
-                            wlood.wire.put_i32(mut c.out, raw)
-                            wlood.wire.put_u32(mut c.out, c.kb_keymap.len().to_u32())
-                            emit_end(mut c, at, id, 0)
-                        }
-                    } else {
-                        try {
-                            let f = std.sys.Fs.open("/dev/null", std.sys.OpenHow.Read)?
-                            let raw = f.borrow().raw_fd()
-                            std.Vec.push(mut c.held_fds, f)
-                            std.Vec.push(mut c.out_fds, raw)
-                            let at = emit_begin(mut c, id, 0) // wl_keyboard.keymap (no_keymap)
-                            wlood.wire.put_u32(mut c.out, 0)
-                            wlood.wire.put_i32(mut c.out, raw)
-                            wlood.wire.put_u32(mut c.out, 0)
-                            emit_end(mut c, at, id, 0)
-                        } catch { std.sys.IoError { .. } => {} }
-                    }
+                    send_keymap_now(mut c, id)?
+                    c.kb_sent_gen = c.kb_keymap_gen
                     let atr = emit_begin(mut c, id, 5) // wl_keyboard.repeat_info
                     wlood.wire.put_i32(mut c.out, 25)
                     wlood.wire.put_i32(mut c.out, 600)
@@ -1684,6 +1656,53 @@ const OUTPUT_W: u32 = 1280
 const OUTPUT_H: u32 = 720
 
 // -- input forwarding (nested host events -> client seat) ---------------
+
+/// Send the currently-held host keymap to keyboard object `id`
+/// (or the empty no_keymap when none captured yet).
+fn send_keymap_now(mut c: Client, id: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if c.kb_keymap.len() > 0 {
+        // Relay the host backend keymap (xkb_v1 text) like wlroots.
+        let raw = try {
+            let f = std.sys.Fs.open("/tmp/wlood-keymap", std.sys.OpenHow.ReadWriteCreateTrunc)?
+            let _w = try { std.sys.Fs.write_at(f, 0, c.kb_keymap.view_of())? } catch { std.sys.IoError { .. } => 0u64 }
+            let r0 = f.borrow().raw_fd()
+            std.Vec.push(mut c.held_fds, f)
+            r0
+        } catch { std.sys.IoError { .. } => -1 }
+        if raw >= 0 {
+            std.Vec.push(mut c.out_fds, raw)
+            let at = emit_begin(mut c, id, 0) // wl_keyboard.keymap(format, fd, size): fd ancillary-only
+            wlood.wire.put_u32(mut c.out, c.kb_keymap_format)
+            wlood.wire.put_u32(mut c.out, c.kb_keymap.len().to_u32())
+            emit_end(mut c, at, id, 0)
+        }
+    } else {
+        let f = std.sys.Fs.open("/dev/null", std.sys.OpenHow.Read)?
+        let raw = f.borrow().raw_fd()
+        std.Vec.push(mut c.held_fds, f)
+        std.Vec.push(mut c.out_fds, raw)
+        let at = emit_begin(mut c, id, 0) // wl_keyboard.keymap (no_keymap)
+        wlood.wire.put_u32(mut c.out, 0)
+        wlood.wire.put_u32(mut c.out, 0)
+        emit_end(mut c, at, id, 0)
+    }
+}
+
+/// If the host keymap arrived after the client created its keyboard
+/// (the common startup race: get_keyboard beats our first host poll),
+/// resend it now — a client holding no_keymap maps no keysyms and
+/// typing produces nothing.
+pub fn maybe_resend_keymap(mut c: Client) needs { std.sys.Fs, std.os.Libc } {
+    if c.kb_keymap_gen == c.kb_sent_gen || c.kb_keymap.len() == 0 {
+        return
+    }
+    let kb = find_kb_obj(c)
+    if kb == 0 {
+        return
+    }
+    try { send_keymap_now(mut c, kb)? } catch { std.sys.IoError { .. } => return }
+    c.kb_sent_gen = c.kb_keymap_gen
+}
 
 fn find_ptr_obj(c: Client) -> u32 {
     for entry in c.entries {

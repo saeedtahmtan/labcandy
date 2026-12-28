@@ -179,7 +179,7 @@ pub fn close(move n: Nested) needs { std.os.Libc } {
 
 /// Connect to the host compositor at `socket_path` and create the
 /// output surface plus its wl_shm buffer of `width` x `height`.
-pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.fdpass.FdPass, std.sys.Unix, std.sys.Env, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.fdpass.FdPass, std.sys.Unix, std.sys.Env, std.os.Libc, std.sys.Fs, std.os.FdAtSys, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let fd = std.sys.Unix.connect(socket_path)?
     let n = Nested {
         fd,
@@ -351,6 +351,12 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         n.cursor_buffer = cbuf
     }
     n.connected = true
+    if seat_name != 0 {
+        // Capture the host keymap (and any early input) NOW, before
+        // the first guest connects: guests ask for a keyboard within
+        // milliseconds and must not be handed the empty no_keymap.
+        poll_events(mut n)
+    }
     n
 }
 
@@ -589,8 +595,8 @@ pub fn poll_events(mut n: Nested) needs { wlood.fdpass.FdPass, std.os.Libc, std.
                     // wl_keyboard events.
                     if hh.opcode == 0 {
                         // keymap(format, fd, size): capture for relay to our clients.
+                        // fd args are ancillary-only: never in the body.
                         let fmt = wlood.wire.read_u32(mut r) ?? 0
-                        let _fd_placeholder = wlood.wire.read_i32(mut r) ?? 0
                         let ksize = wlood.wire.read_u32(mut r) ?? 0
                         if fd_pos < chunk_fds.len() && ksize > 0 && ksize < 1048576 {
                             let rawfd = chunk_fds[fd_pos]

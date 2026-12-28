@@ -284,6 +284,9 @@ fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { s
         for ev in move queued {
             wlood.server.dispatch_input(mut client, ev)
         }
+        // Host keymap may have arrived after get_keyboard: resend it
+        // to an already-created keyboard object (see server).
+        wlood.server.maybe_resend_keymap(mut client)
         // Forward cursor changes to the host (it draws the pointer
         // we see, since our own blitted cursor is inside the frame).
         let (chashas, cbufid, cpix, cw, chh, chx, chy) = wlood.server.client_cursor_state(mut client)
