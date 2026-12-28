@@ -73,10 +73,10 @@ pub fn abs_pos(s: Scene, idx: u64) -> (i64, i64) {
     (x, y)
 }
 
-pub fn node_rect(s: Scene, idx: u64) -> wlood.util.damage.Rect {
+pub fn node_rect(s: Scene, idx: u64) -> wlood.util.region.Rect {
     let (ax, ay) = abs_pos(s, idx)
     let n = s.nodes[idx]
-    wlood.util.damage.Rect { x0: ax, y0: ay, x1: ax + n.w, y1: ay + n.h }
+    wlood.util.region.Rect { x0: ax, y0: ay, x1: ax + n.w, y1: ay + n.h }
 }
 
 fn damage_node_inplace(mut s: Scene, idx: u64) {
@@ -275,14 +275,14 @@ fn draw_node(s: Scene, mut f: Frame, idx: u64) {
 /// Mirrors labwc handle_output_frame -> wlr_scene_output_commit:
 /// no damage, no render. Alternates output buffer slots and
 /// commits presented damage into the ring per slot.
-pub fn render(mut s: Scene, mut f: Frame) -> wlood.util.damage.Region {
+pub fn render(mut s: Scene, mut f: Frame) -> wlood.util.region.Region {
     let slot = s.next_buffer
     let acc = wlood.util.damage.accumulate(s.ring, slot)
     let clipped = wlood.util.damage.clip(acc, f.w, f.h)
     if wlood.util.damage.is_empty(clipped) {
         return clipped
     }
-    let merged = wlood.util.damage.merged(mut clipped)
+    let merged = wlood.util.region.Region { rects: clipped.rects.clone() }
     for r in merged.rects.view_of() {
         f.clip_x0 = r.x0
         f.clip_y0 = r.y0
@@ -308,7 +308,7 @@ pub fn render(mut s: Scene, mut f: Frame) -> wlood.util.damage.Region {
     f.clip_y0 = 0
     f.clip_x1 = f.w
     f.clip_y1 = f.h
-    s.ring = wlood.util.damage.commit_buffer(move s.ring, slot, move wlood.util.damage.Region { rects: merged.rects.clone() })
+    s.ring = wlood.util.damage.commit_buffer(move s.ring, slot, move wlood.util.region.Region { rects: merged.rects.clone() })
     s.next_buffer = if slot == 0 { 1 } else { 0 }
     merged
 }

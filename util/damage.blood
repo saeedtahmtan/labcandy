@@ -1,137 +1,68 @@
-/// Damage tracking, recreated from wlroots' `wlr_damage_ring`
-/// natively in Blood (not a C API wrapper):
+/// Converted from wlroots `util/damage.c` (`wlr_damage_ring`),
+/// built on the region algebra in `wlood.util.region`:
 ///
-/// - A `Region` is a set of rectangles (pixman_region32 in wlroots).
 /// - The ring keeps `current` damage plus, per output buffer, the
-///   damage that was presented with that buffer last time. When a
-///   buffer is reused, its previous damage is unioned back in,
-///   because stale pixels from its previous use must be redrawn.
+///   damage presented with that buffer last time. When a buffer
+///   is reused, its previous damage is unioned back in, because
+///   stale pixels from its previous use must be redrawn.
 ///
 /// The renderer queries `accumulate` at present time, renders
 /// only the union (scissored), then `commit_buffer`s it into the
 /// ring for the buffer just presented. No damage = no render.
 namespace wlood.util.damage
 
-@derive(Copy)
-pub struct Rect {
-    pub x0: i64
-    pub y0: i64
-    pub x1: i64
-    pub y1: i64
+pub fn empty_region() -> wlood.util.region.Region {
+    wlood.util.region.new_region()
 }
 
-pub struct Region {
-    pub rects: Vec<Rect>
-}
-
-pub fn empty_region() -> Region {
-    Region { rects: std.Vec.new() }
-}
-
-pub fn is_empty(r: Region) -> bool {
+pub fn is_empty(r: wlood.util.region.Region) -> bool {
     r.rects.len() == 0
 }
 
-/// Add a rect (ignored when empty/inverted). Rects are kept
-/// unmerged; `merged` coalesces at query time.
-pub fn add(move r: Region, x0: i64, y0: i64, x1: i64, y1: i64) -> Region {
-    if x1 > x0 && y1 > y0 {
-        r.rects.push(Rect { x0, y0, x1, y1 })
-    }
-    r
+pub fn add(move r: wlood.util.region.Region, x0: i64, y0: i64, x1: i64, y1: i64) -> wlood.util.region.Region {
+    wlood.util.region.add_rect(r, wlood.util.region.Rect { x0, y0, x1, y1 })
 }
 
-pub fn add_rect(move r: Region, q: Rect) -> Region {
-    if q.x1 > q.x0 && q.y1 > q.y0 {
-        r.rects.push(q)
-    }
-    r
+pub fn add_rect(move r: wlood.util.region.Region, q: wlood.util.region.Rect) -> wlood.util.region.Region {
+    wlood.util.region.add_rect(r, q)
 }
 
 /// Clip every rect to (0,0,w,h); the result is the render scissor set.
-pub fn clip(r: Region, w: i64, h: i64) -> Region {
-    let out = empty_region()
-    for q in r.rects.view_of() {
-        let x0 = if q.x0 < 0 { 0 } else { q.x0 }
-        let y0 = if q.y0 < 0 { 0 } else { q.y0 }
-        let x1 = if q.x1 > w { w } else { q.x1 }
-        let y1 = if q.y1 > h { h } else { q.y1 }
-        if x1 > x0 && y1 > y0 {
-            out.rects.push(Rect { x0, y0, x1, y1 })
-        }
-    }
-    out
+pub fn clip(r: wlood.util.region.Region, w: i64, h: i64) -> wlood.util.region.Region {
+    wlood.util.region.intersect_rect(r, wlood.util.region.Rect { x0: 0, y0: 0, x1: w, y1: h })
 }
 
-/// Union of two regions (concatenation; overlap is fine for
-/// rendering, `merged` coalesces when one upload rect is wanted).
-pub fn union(move a: Region, move b: Region) -> Region {
-    for q in b.rects.view_of() {
-        a.rects.push(q)
-    }
-    a
+pub fn union(move a: wlood.util.region.Region, move b: wlood.util.region.Region) -> wlood.util.region.Region {
+    wlood.util.region.union(a, b)
 }
 
 /// Smallest rect containing the region (0,0,0,0 when empty).
-pub fn bbox(r: Region) -> Rect {
-    if r.rects.len() == 0 {
-        return Rect { x0: 0, y0: 0, x1: 0, y1: 0 }
-    }
-    let b = r.rects[0]
-    for q in r.rects.view_of() {
-        if q.x0 < b.x0 { b.x0 = q.x0 }
-        if q.y0 < b.y0 { b.y0 = q.y0 }
-        if q.x1 > b.x1 { b.x1 = q.x1 }
-        if q.y1 > b.y1 { b.y1 = q.y1 }
-    }
-    b
+pub fn bbox(r: wlood.util.region.Region) -> wlood.util.region.Rect {
+    wlood.util.region.extents(r)
 }
 
-/// Coalesce overlapping/touching rects into disjoint unions
-/// (pixman-region-style normalization, rect-list approximation).
-pub fn merged(mut r: Region) -> Region {
-    let i = 0u64
-    while i < r.rects.len() {
-        let j = i + 1
-        while j < r.rects.len() {
-            let a = r.rects[i]
-            let b = r.rects[j]
-            if a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1 {
-                if b.x0 < a.x0 { r.rects[i].x0 = b.x0 }
-                if b.y0 < a.y0 { r.rects[i].y0 = b.y0 }
-                if b.x1 > a.x1 { r.rects[i].x1 = b.x1 }
-                if b.y1 > a.y1 { r.rects[i].y1 = b.y1 }
-                r.rects[j] = Rect { x0: 0, y0: 0, x1: -1, y1: -1 }
-            }
-            j = j + 1
-        }
-        i = i + 1
-    }
-    let out = empty_region()
-    for q in r.rects.view_of() {
-        if q.x1 > q.x0 && q.y1 > q.y0 {
-            out.rects.push(q)
-        }
-    }
-    out
+/// Regions are kept normalized/disjoint by construction, so
+/// merged is the identity (kept for call-site compatibility).
+pub fn merged(move r: wlood.util.region.Region) -> wlood.util.region.Region {
+    r
 }
 
 /// wlroots `wlr_damage_ring`: current damage + per-buffer history.
 pub struct DamageRing {
-    pub current: Region,
+    pub current: wlood.util.region.Region,
     /// Damage last presented with buffer i (history[i]).
-    pub history: Vec<Region>,
+    pub history: Vec<wlood.util.region.Region>,
     pub nbuffers: u64,
 }
 
 pub fn new_ring(nbuffers: u64) -> DamageRing {
-    let hist: Vec<Region> = std.Vec.new()
+    let hist: Vec<wlood.util.region.Region> = std.Vec.new()
     let i = 0u64
     while i < nbuffers {
-        hist.push(empty_region())
+        hist.push(wlood.util.region.new_region())
         i = i + 1
     }
-    DamageRing { current: empty_region(), history: hist, nbuffers }
+    DamageRing { current: wlood.util.region.new_region(), history: hist, nbuffers }
 }
 
 pub fn ring_add(move ring: DamageRing, x0: i64, y0: i64, x1: i64, y1: i64) -> DamageRing {
@@ -139,40 +70,37 @@ pub fn ring_add(move ring: DamageRing, x0: i64, y0: i64, x1: i64, y1: i64) -> Da
     ring
 }
 
-pub fn ring_add_rect(move ring: DamageRing, q: Rect) -> DamageRing {
+pub fn ring_add_rect(move ring: DamageRing, q: wlood.util.region.Rect) -> DamageRing {
     ring.current = add_rect(move ring.current, q)
     ring
 }
 
-pub fn ring_add_region(move ring: DamageRing, move r: Region) -> DamageRing {
+pub fn ring_add_region(move ring: DamageRing, move r: wlood.util.region.Region) -> DamageRing {
     ring.current = union(move ring.current, move r)
     ring
 }
 
 /// Damage to render for `buffer` now: current unioned with what
 /// that buffer showed last time (wlroots pending_commit_damage).
-pub fn accumulate(ring: DamageRing, buffer: u64) -> Region {
-    let out = ring.current.rects.clone()
+pub fn accumulate(ring: DamageRing, buffer: u64) -> wlood.util.region.Region {
     if buffer < ring.history.len() {
-        for q in ring.history[buffer].rects.view_of() {
-            out.push(q)
-        }
+        return wlood.util.region.union(ring.current, ring.history[buffer])
     }
-    Region { rects: out }
+    wlood.util.region.Region { rects: ring.current.rects.clone() }
 }
 
 /// Record `presented` as the damage now on `buffer`, clear current
 /// (wlroots wlr_damage_ring_commit_buffer semantics).
-pub fn commit_buffer(move ring: DamageRing, buffer: u64, move presented: Region) -> DamageRing {
+pub fn commit_buffer(move ring: DamageRing, buffer: u64, move presented: wlood.util.region.Region) -> DamageRing {
     if buffer < ring.history.len() {
         ring.history[buffer] = presented
     }
-    ring.current = empty_region()
+    ring.current = wlood.util.region.new_region()
     ring
 }
 
 pub fn ring_reset(move ring: DamageRing) -> DamageRing {
-    ring.current = empty_region()
+    ring.current = wlood.util.region.new_region()
     ring
 }
 
@@ -185,24 +113,18 @@ test "damage: ring unions current with per-buffer history" {
     // reuse buffer 0 with only a small new damage: old damage returns
     ring = ring_add(move ring, 20, 20, 25, 25)
     let acc2 = accumulate(ring, 0)
-    let m = merged(mut acc2)
-    assert m.rects.len() == 2
+    assert acc2.rects.len() == 2
     // buffer 1 was never presented: only current damage
     let acc3 = accumulate(ring, 1)
-    assert merged(mut acc3).rects.len() == 1
+    assert acc3.rects.len() == 1
     // clip drops out-of-output rects
     let acc4 = accumulate(ring, 0)
     let c = clip(acc4, 22, 100)
     assert bbox(c).x1 == 22
 }
 
-test "damage: merged coalesces overlaps, ignores inverted" {
+test "damage: add ignores inverted rects" {
     let r = empty_region()
-    r = add(move r, 0, 0, 10, 10)
-    r = add(move r, 5, 5, 20, 20)
-    r = add(move r, 30, 30, 20, 20)
-    let m = merged(mut r)
-    assert m.rects.len() == 1
-    assert bbox(m).x1 == 20
-    assert is_empty(Region { rects: std.Vec.new() })
+    let r2 = add(move r, 30, 30, 20, 20)
+    assert is_empty(r2)
 }

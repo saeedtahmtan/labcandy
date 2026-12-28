@@ -204,7 +204,7 @@ glue modules are marked `extra`.
 | `types/xdg_shell/wlr_xdg_toplevel.c` | `types/xdg_shell/wlr_xdg_toplevel.blood` | pending |
 | `util/addon.c` | `util/addon.blood` | pending |
 | `util/array.c` | `util/array.blood` | pending |
-| `util/box.c` | `util/box.blood` | pending |
+| `util/box.c` | `util/box.blood` | converted: Box/FBox intersection/bounds/contains/closest-point/transforms, tested |
 | `util/env.c` | `util/env.blood` | pending |
 | `util/fd.c` | `util/fd.blood` | pending |
 | `util/global.c` | `util/global.blood` | pending |
@@ -212,7 +212,7 @@ glue modules are marked `extra`.
 | `util/matrix.c` | `util/matrix.blood` | pending |
 | `util/mem.c` | `util/mem.blood` | pending |
 | `util/rect_union.c` | `util/rect_union.blood` | pending |
-| `util/region.c` | `util/region.blood` | pending |
+| `util/region.c` | `util/region.blood` | converted: pixman-equivalent region algebra (normalize/union/intersect/subtract/xor/contains/extents) + scale/transform/expand/rotated_bounds/confine ported from region.c, tested |
 | `util/set.c` | `util/set.blood` | pending |
 | `util/shm.c` | `util/shm.blood` | pending |
 | `util/time.c` | `util/time.blood` | pending |

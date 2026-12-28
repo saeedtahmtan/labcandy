@@ -1,0 +1,387 @@
+/// Converted from wlroots `util/region.c`, which is built on
+/// pixman_region32. Pixman is not available to a pure-Blood
+/// wlroots, so this file recreates the pixman region semantics
+/// natively: a Region is a set of disjoint rectangles kept
+/// normalized (subtract-split union construction), with
+/// union/intersect/subtract/xor/contains/extents plus the
+/// wlroots-specific scale/transform/expand/rotated-bounds/confine
+/// operations ported function-for-function from region.c.
+namespace wlood.util.region
+
+@derive(Copy)
+pub struct Rect {
+    pub x0: i64
+    pub y0: i64
+    pub x1: i64
+    pub y1: i64
+}
+
+pub struct Region {
+    pub rects: Vec<Rect>
+}
+
+pub fn new_region() -> Region {
+    Region { rects: std.Vec.new() }
+}
+
+pub fn rect_valid(r: Rect) -> bool {
+    r.x1 > r.x0 && r.y1 > r.y0
+}
+
+fn imax(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn imin(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+}
+
+/// Append a \\ b (split a around the overlap) to out.
+fn sub_one(a: Rect, b: Rect, mut out: Vec<Rect>) {
+    if !overlap(a, b) {
+        out.push(a)
+        return
+    }
+    let ix0 = imax(a.x0, b.x0)
+    let iy0 = imax(a.y0, b.y0)
+    let ix1 = imin(a.x1, b.x1)
+    let iy1 = imin(a.y1, b.y1)
+    if iy0 > a.y0 {
+        out.push(Rect { x0: a.x0, y0: a.y0, x1: a.x1, y1: iy0 })
+    }
+    if iy1 < a.y1 {
+        out.push(Rect { x0: a.x0, y0: iy1, x1: a.x1, y1: a.y1 })
+    }
+    if ix0 > a.x0 {
+        out.push(Rect { x0: a.x0, y0: iy0, x1: ix0, y1: iy1 })
+    }
+    if ix1 < a.x1 {
+        out.push(Rect { x0: ix1, y0: iy0, x1: a.x1, y1: iy1 })
+    }
+}
+
+/// a minus every rect in others (others need not be disjoint).
+fn sub_list(rect: Rect, others: [Rect]) -> Vec<Rect> {
+    let pieces: Vec<Rect> = std.Vec.new()
+    if rect_valid(rect) {
+        pieces.push(rect)
+    }
+    let cur: Vec<Rect> = pieces.clone()
+    for o in others {
+        let next: Vec<Rect> = std.Vec.new()
+        for p in cur.view_of() {
+            sub_one(p, o, mut next)
+        }
+        cur = next
+    }
+    cur
+}
+
+/// Normalize an arbitrary rect list into a disjoint Region
+/// (pixman_region32_init_rects equivalent).
+pub fn normalize(rects: Vec<Rect>) -> Region {
+    let acc: Vec<Rect> = std.Vec.new()
+    for r in rects.view_of() {
+        if rect_valid(r) {
+            let pieces = sub_list(r, acc.view_of())
+            for p in pieces.view_of() {
+                acc.push(p)
+            }
+        }
+    }
+    Region { rects: acc }
+}
+
+pub fn from_rect(q: Rect) -> Region {
+    let v: Vec<Rect> = std.Vec.new()
+    if rect_valid(q) {
+        v.push(q)
+    }
+    Region { rects: v }
+}
+
+pub fn is_empty(r: Region) -> bool {
+    r.rects.len() == 0
+}
+
+pub fn clear() -> Region {
+    new_region()
+}
+
+pub fn add_rect(r: Region, q: Rect) -> Region {
+    union(r, from_rect(q))
+}
+
+pub fn union(a: Region, b: Region) -> Region {
+    let all: Vec<Rect> = a.rects.clone()
+    for q in b.rects.view_of() {
+        all.push(q)
+    }
+    normalize(all)
+}
+
+pub fn intersect(a: Region, b: Region) -> Region {
+    let out: Vec<Rect> = std.Vec.new()
+    for p in a.rects.view_of() {
+        for q in b.rects.view_of() {
+            let r = Rect {
+                x0: imax(p.x0, q.x0), y0: imax(p.y0, q.y0),
+                x1: imin(p.x1, q.x1), y1: imin(p.y1, q.y1),
+            }
+            if rect_valid(r) {
+                out.push(r)
+            }
+        }
+    }
+    normalize(out)
+}
+
+pub fn intersect_rect(r: Region, q: Rect) -> Region {
+    intersect(r, from_rect(q))
+}
+
+pub fn subtract(a: Region, b: Region) -> Region {
+    let result: Vec<Rect> = a.rects.clone()
+    for br in b.rects.view_of() {
+        let next: Vec<Rect> = std.Vec.new()
+        for p in result.view_of() {
+            sub_one(p, br, mut next)
+        }
+        result = next
+    }
+    Region { rects: result }
+}
+
+pub fn xor(a: Region, b: Region) -> Region {
+    let left = subtract(a, b)
+    let right = subtract(b, a)
+    union(left, right)
+}
+
+/// Extents (pixman_region32_extents): bounding box, empty = 0,0,0,0.
+pub fn extents(r: Region) -> Rect {
+    if r.rects.len() == 0 {
+        return Rect { x0: 0, y0: 0, x1: 0, y1: 0 }
+    }
+    let b = r.rects[0]
+    for q in r.rects.view_of() {
+        if q.x0 < b.x0 { b.x0 = q.x0 }
+        if q.y0 < b.y0 { b.y0 = q.y0 }
+        if q.x1 > b.x1 { b.x1 = q.x1 }
+        if q.y1 > b.y1 { b.y1 = q.y1 }
+    }
+    b
+}
+
+/// Does the region contain point (x,y)? Also returns the
+/// containing rect (pixman_region32_contains_point out-box).
+pub fn contains_point(r: Region, x: i64, y: i64) -> (bool, Rect) {
+    for q in r.rects.view_of() {
+        if x >= q.x0 && x < q.x1 && y >= q.y0 && y < q.y1 {
+            return (true, q)
+        }
+    }
+    (false, Rect { x0: 0, y0: 0, x1: 0, y1: 0 })
+}
+
+pub fn rectangles(r: Region) -> Vec<Rect> {
+    r.rects.clone()
+}
+
+fn floor_i(v: f64) -> i64 {
+    std.f64.floor(v).to_i64()
+}
+
+fn ceil_i(v: f64) -> i64 {
+    std.f64.ceil(v).to_i64()
+}
+
+// C fmin/fmax semantics: NaN operand is ignored (region_confine
+// relies on this when dx or dy is 0, giving 0/0 = NaN).
+fn fmin2(a: f64, b: f64) -> f64 {
+    if a != a { return b }
+    if b != b { return a }
+    if a < b { a } else { b }
+}
+
+fn fmax2(a: f64, b: f64) -> f64 {
+    if a != a { return b }
+    if b != b { return a }
+    if a > b { a } else { b }
+}
+
+/// wlr_region_scale_xy
+pub fn scale_xy(r: Region, sx: f64, sy: f64) -> Region {
+    if sx == 1.0 && sy == 1.0 {
+        return Region { rects: r.rects.clone() }
+    }
+    let out: Vec<Rect> = std.Vec.new()
+    for q in r.rects.view_of() {
+        out.push(Rect {
+            x0: floor_i(q.x0.to_f64() * sx),
+            y0: floor_i(q.y0.to_f64() * sy),
+            x1: ceil_i(q.x1.to_f64() * sx),
+            y1: ceil_i(q.y1.to_f64() * sy),
+        })
+    }
+    normalize(out)
+}
+
+pub fn scale(r: Region, s: f64) -> Region {
+    scale_xy(r, s, s)
+}
+
+/// wlr_region_transform (wl_output_transform 0..7 as in box.blood).
+pub fn transform(r: Region, t: i64, width: i64, height: i64) -> Region {
+    if t == 0 {
+        return Region { rects: r.rects.clone() }
+    }
+    let out: Vec<Rect> = std.Vec.new()
+    for q in r.rects.view_of() {
+        let d = match t {
+            1 => Rect { x0: height - q.y1, y0: q.x0, x1: height - q.y0, y1: q.x1 },
+            2 => Rect { x0: width - q.x1, y0: height - q.y1, x1: width - q.x0, y1: height - q.y0 },
+            3 => Rect { x0: q.y0, y0: width - q.x1, x1: q.y1, y1: width - q.x0 },
+            4 => Rect { x0: width - q.x1, y0: q.y0, x1: width - q.x0, y1: q.y1 },
+            5 => Rect { x0: q.y0, y0: q.x0, x1: q.y1, y1: q.x1 },
+            6 => Rect { x0: q.x0, y0: height - q.y1, x1: q.x1, y1: height - q.y0 },
+            7 => Rect { x0: height - q.y1, y0: width - q.x1, x1: height - q.y0, y1: width - q.x0 },
+            _ => q,
+        }
+        out.push(d)
+    }
+    normalize(out)
+}
+
+/// wlr_region_expand
+pub fn expand(r: Region, distance: i64) -> Region {
+    if distance == 0 {
+        return Region { rects: r.rects.clone() }
+    }
+    let out: Vec<Rect> = std.Vec.new()
+    for q in r.rects.view_of() {
+        out.push(Rect {
+            x0: q.x0 - distance, y0: q.y0 - distance,
+            x1: q.x1 + distance, y1: q.y1 + distance,
+        })
+    }
+    normalize(out)
+}
+
+/// wlr_region_rotated_bounds
+pub fn rotated_bounds(r: Region, rotation: f64, ox: i64, oy: i64) -> Region {
+    if rotation == 0.0 {
+        return Region { rects: r.rects.clone() }
+    }
+    let cosr = std.f64.cos(rotation)
+    let sinr = std.f64.sin(rotation)
+    let out: Vec<Rect> = std.Vec.new()
+    for q in r.rects.view_of() {
+        let x1 = (q.x0 - ox).to_f64()
+        let y1 = (q.y0 - oy).to_f64()
+        let x2 = (q.x1 - ox).to_f64()
+        let y2 = (q.y1 - oy).to_f64()
+        let rx1 = x1 * cosr - y1 * sinr
+        let ry1 = x1 * sinr + y1 * cosr
+        let rx2 = x2 * cosr - y1 * sinr
+        let ry2 = x2 * sinr + y1 * cosr
+        let rx3 = x2 * cosr - y2 * sinr
+        let ry3 = x2 * sinr + y2 * cosr
+        let rx4 = x1 * cosr - y2 * sinr
+        let ry4 = x1 * sinr + y2 * cosr
+        let nx1 = fmin2(fmin2(rx1, rx2), fmin2(rx3, rx4))
+        let ny1 = fmin2(fmin2(ry1, ry2), fmin2(ry3, ry4))
+        let nx2 = fmax2(fmax2(rx1, rx2), fmax2(rx3, rx4))
+        let ny2 = fmax2(fmax2(ry1, ry2), fmax2(ry3, ry4))
+        out.push(Rect {
+            x0: floor_i(ox.to_f64() + nx1),
+            y0: floor_i(oy.to_f64() + ny1),
+            x1: ceil_i(ox.to_f64() + nx2),
+            y1: ceil_i(oy.to_f64() + ny2),
+        })
+    }
+    normalize(out)
+}
+
+fn region_confine(r: Region, x1: f64, y1: f64, x2: f64, y2: f64, bx: Rect) -> (f64, f64) {
+    let bx1 = bx.x0.to_f64()
+    let by1 = bx.y0.to_f64()
+    let bx2 = bx.x1.to_f64()
+    let by2 = bx.y1.to_f64()
+    let x_clamped = fmax2(fmin2(x2, bx2 - 1.0), bx1)
+    let y_clamped = fmax2(fmin2(y2, by2 - 1.0), by1)
+    if std.f64.floor(x_clamped) == std.f64.floor(x2) && std.f64.floor(y_clamped) == std.f64.floor(y2) {
+        return (x2, y2)
+    }
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let delta = fmin2(std.f64.abs(x_clamped - x1) / std.f64.abs(dx), std.f64.abs(y_clamped - y1) / std.f64.abs(dy))
+    let x = fmax2(fmin2(delta * dx + x1, bx2 - 1.0), bx1)
+    let y = fmax2(fmin2(delta * dy + y1, by2 - 1.0), by1)
+    let x_ext = std.f64.floor(x).to_i64() + if dx == 0.0 { 0 } else if dx > 0.0 { 1 } else { -1 }
+    let y_ext = std.f64.floor(y).to_i64() + if dy == 0.0 { 0 } else if dy > 0.0 { 1 } else { -1 }
+    let (inside, _) = contains_point(r, x_ext, y_ext)
+    if inside {
+        return region_confine(r, x, y, x2, y2, bx)
+    } else if dx == 0.0 || dy == 0.0 {
+        return (x, y)
+    } else {
+        let bordering_x = x == bx1 || x == bx2 - 1.0
+        let bordering_y = y == by1 || y == by2 - 1.0
+        if bordering_x == bordering_y {
+            let (_, y2_pot) = region_confine(r, x, y, x, y2, bx)
+            let (x2_pot, _) = region_confine(r, x, y, x2, y, bx)
+            if std.f64.abs(x2_pot - x) > std.f64.abs(y2_pot - y) {
+                return (x2_pot, y)
+            }
+            return (x, y2_pot)
+        } else if bordering_x {
+            return region_confine(r, x, y, x, y2, bx)
+        }
+        return region_confine(r, x, y, x2, y, bx)
+    }
+}
+
+/// wlr_region_confine: clamp segment end inside the region.
+pub fn confine(r: Region, x1: f64, y1: f64, x2: f64, y2: f64) -> (bool, f64, f64) {
+    let (inside, bx) = contains_point(r, std.f64.floor(x1).to_i64(), std.f64.floor(y1).to_i64())
+    if inside {
+        let (ox, oy) = region_confine(r, x1, y1, x2, y2, bx)
+        return (true, ox, oy)
+    }
+    (false, x2, y2)
+}
+
+test "region: union/intersect/subtract exact disjoint semantics" {
+    let a = from_rect(Rect { x0: 0, y0: 0, x1: 10, y1: 10 })
+    let b = from_rect(Rect { x0: 5, y0: 5, x1: 15, y1: 15 })
+    let u = union(a, b)
+    // union area = 100+100-25 = 175, disjoint rects cover exactly
+    let area = 0i64
+    for q in u.rects.view_of() {
+        area = area + (q.x1 - q.x0) * (q.y1 - q.y0)
+    }
+    assert area == 175
+    let i = intersect(a, b)
+    assert extents(i).x1 - extents(i).x0 == 5
+    assert i.rects.len() == 1
+    let s = subtract(a, b)
+    let sarea = 0i64
+    for q in s.rects.view_of() {
+        sarea = sarea + (q.x1 - q.x0) * (q.y1 - q.y0)
+    }
+    assert sarea == 75
+    let (hit, bx) = contains_point(u, 12, 12)
+    assert hit && bx.x0 == 5
+    let e = expand(a, 5)
+    let eb = extents(e)
+    assert eb.x0 == -5 && eb.x1 == 15
+    let sc = scale(a, 2.0)
+    assert extents(sc).x1 == 20
+    let (ch, cx2, _) = confine(u, 1.0, 1.0, 100.0, 1.0)
+    assert ch && cx2 < 100.0 && cx2 >= 9.0
+}

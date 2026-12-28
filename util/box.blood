@@ -1,0 +1,190 @@
+/// Converted from wlroots `util/box.c` (+ `include/wlr/util/box.h`):
+/// box intersection/bounds/contains/closest-point and output
+/// transform mapping, semantics identical to the C original.
+namespace wlood.util.box
+
+@derive(Copy)
+pub struct Box {
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+@derive(Copy)
+pub struct FBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn empty_box() -> Box {
+    Box { x: 0, y: 0, width: 0, height: 0 }
+}
+
+pub fn is_empty(b: Box) -> bool {
+    b.width <= 0 || b.height <= 0
+}
+
+pub fn f_is_empty(b: FBox) -> bool {
+    b.width <= 0.0 || b.height <= 0.0
+}
+
+fn imax(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn imin(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+/// Closest point in box to (x,y); NaN (0/0 here via NaN f64) if empty.
+/// Bottom/right edges inset by 1/256 like the C original.
+pub fn closest_point(b: Box, x: f64, y: f64) -> (f64, f64) {
+    if is_empty(b) {
+        let nan: f64 = 0.0 / 0.0
+        return (nan, nan)
+    }
+    let bx = b.x.to_f64()
+    let by = b.y.to_f64()
+    let dx = if x < bx {
+        bx
+    } else if x > bx + b.width.to_f64() - 1.0 / 256.0 {
+        bx + b.width.to_f64() - 1.0 / 256.0
+    } else {
+        x
+    }
+    let dy = if y < by {
+        by
+    } else if y > by + b.height.to_f64() - 1.0 / 256.0 {
+        by + b.height.to_f64() - 1.0 / 256.0
+    } else {
+        y
+    }
+    (dx, dy)
+}
+
+/// (hit, intersection); empty box (0,0,0,0) + false when disjoint.
+pub fn intersection(a: Box, b: Box) -> (bool, Box) {
+    if is_empty(a) || is_empty(b) {
+        return (false, empty_box())
+    }
+    let x1 = imax(a.x, b.x)
+    let y1 = imax(a.y, b.y)
+    let x2 = imin(a.x + a.width, b.x + b.width)
+    let y2 = imin(a.y + a.height, b.y + b.height)
+    let dest = Box { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }
+    if is_empty(dest) {
+        return (false, empty_box())
+    }
+    (true, dest)
+}
+
+/// Minimum bounding box containing both (empty boxes ignored).
+pub fn bounds(a: Box, b: Box) -> (bool, Box) {
+    let ae = is_empty(a)
+    let be = is_empty(b)
+    if ae && be {
+        return (false, empty_box())
+    }
+    if ae {
+        return (true, b)
+    }
+    if be {
+        return (true, a)
+    }
+    let x_min = imin(a.x, b.x)
+    let y_min = imin(a.y, b.y)
+    let x_max = imax(a.x + a.width, b.x + b.width)
+    let y_max = imax(a.y + a.height, b.y + b.height)
+    (true, Box { x: x_min, y: y_min, width: x_max - x_min, height: y_max - y_min })
+}
+
+pub fn contains_point(b: Box, x: f64, y: f64) -> bool {
+    if is_empty(b) {
+        return false
+    }
+    x >= b.x.to_f64() && x < (b.x + b.width).to_f64() && y >= b.y.to_f64() && y < (b.y + b.height).to_f64()
+}
+
+pub fn contains_box(bigger: Box, smaller: Box) -> bool {
+    if is_empty(bigger) || is_empty(smaller) {
+        return false
+    }
+    smaller.x >= bigger.x && smaller.x + smaller.width <= bigger.x + bigger.width && smaller.y >= bigger.y && smaller.y + smaller.height <= bigger.y + bigger.height
+}
+
+pub fn intersects(a: Box, b: Box) -> bool {
+    if is_empty(a) || is_empty(b) {
+        return false
+    }
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+pub fn equal(a: Box, b: Box) -> bool {
+    // Empty boxes compare equal to each other (C: NULL-normalized).
+    if is_empty(a) && is_empty(b) {
+        return true
+    }
+    a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+}
+
+pub fn f_equal(a: FBox, b: FBox) -> bool {
+    if f_is_empty(a) && f_is_empty(b) {
+        return true
+    }
+    a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+}
+
+/// wl_output_transform values (wayland.xml): normal=0, 90=1, 180=2,
+/// 270=3, flipped=4, flipped-90=5, flipped-180=6, flipped-270=7.
+pub fn transform(b: Box, t: i64, width: i64, height: i64) -> Box {
+    let (dw, dh) = if t % 2 == 0 { (b.width, b.height) } else { (b.height, b.width) }
+    let (x, y) = match t {
+        1 => (height - b.y - b.height, b.x),
+        2 => (width - b.x - b.width, height - b.y - b.height),
+        3 => (b.y, width - b.x - b.width),
+        4 => (width - b.x - b.width, b.y),
+        5 => (b.y, b.x),
+        6 => (b.x, height - b.y - b.height),
+        7 => (height - b.y - b.height, width - b.x - b.width),
+        _ => (b.x, b.y),
+    }
+    Box { x, y, width: dw, height: dh }
+}
+
+pub fn f_transform(b: FBox, t: i64, width: f64, height: f64) -> FBox {
+    let (dw, dh) = if t % 2 == 0 { (b.width, b.height) } else { (b.height, b.width) }
+    let (x, y) = match t {
+        1 => (height - b.y - b.height, b.x),
+        2 => (width - b.x - b.width, height - b.y - b.height),
+        3 => (b.y, width - b.x - b.width),
+        4 => (width - b.x - b.width, b.y),
+        5 => (b.y, b.x),
+        6 => (b.x, height - b.y - b.height),
+        7 => (height - b.y - b.height, width - b.x - b.width),
+        _ => (b.x, b.y),
+    }
+    FBox { x, y, width: dw, height: dh }
+}
+
+test "box: intersection/bounds/contains/transform match C semantics" {
+    let a = Box { x: 0, y: 0, width: 100, height: 50 }
+    let b = Box { x: 50, y: 25, width: 100, height: 50 }
+    let (hit, i) = intersection(a, b)
+    assert hit && i.x == 50 && i.y == 25 && i.width == 50 && i.height == 25
+    let (hit2, _) = intersection(a, Box { x: 200, y: 200, width: 10, height: 10 })
+    assert !hit2
+    let (_, bd) = bounds(a, b)
+    assert bd.width == 150 && bd.height == 75
+    assert contains_point(a, 99.9, 49.9)
+    assert !contains_point(a, 100.0, 50.0)
+    assert contains_box(a, Box { x: 10, y: 10, width: 10, height: 10 })
+    assert intersects(a, b)
+    let (cx, cy) = closest_point(a, 150.0, -5.0)
+    assert cx > 99.0 && cx < 100.0 && cy == 0.0
+    // 90-degree transform into 200x100 output: w/h swap
+    let t = transform(Box { x: 10, y: 20, width: 30, height: 40 }, 1, 200, 100)
+    assert t.width == 40 && t.height == 30 && t.x == 100 - 20 - 40 && t.y == 10
+}
