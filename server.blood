@@ -11,13 +11,17 @@ namespace wlood.server
 pub struct SurfaceState {
     pub buffer: u32
     pub committed: u32
-    pub frame_cb: u32
     pub x: i64
     pub y: i64
     pub placed: bool
     pub parent: u32
     pub off_x: i64
     pub off_y: i64
+}
+
+pub struct FrameReq {
+    pub surface: u32
+    pub cb: u32
 }
 
 @derive(Copy)
@@ -128,6 +132,8 @@ pub struct Client {
     pub kb_keymap: Vec<u8>
     pub kb_keymap_gen: u32
     pub kb_sent_gen: u32
+    pub pending_frames: Vec<FrameReq>
+    pub seat_version: u32
 }
 
 pub fn new_client() -> Client needs { std.os.Libc } {
@@ -150,6 +156,8 @@ pub fn new_client() -> Client needs { std.os.Libc } {
         kb_keymap: std.Vec.new(),
         kb_keymap_gen: 0,
         kb_sent_gen: 0,
+        pending_frames: std.Vec.new(),
+        seat_version: 0,
     }
     push_object(mut c, 1, Obj.Display)
     c
@@ -666,6 +674,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 let id = wlood.wire.read_u32(mut r)?
                 let new_obj = object_for_global(iface, version)
                 if new_obj is .Seat {
+                    c.seat_version = version
                     send_seat_events(mut c, id)
                 } else if new_obj is .Output { .. } {
                     send_output_events(mut c, id, version)
@@ -697,7 +706,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 0 => { // create_surface
                     let id = wlood.wire.read_u32(mut r)?
                     push_object(mut c, id, Obj.Surface(SurfaceState {
-                        buffer: 0, committed: 0, frame_cb: 0, x: 0, y: 0, placed: false,
+                        buffer: 0, committed: 0, x: 0, y: 0, placed: false,
                         parent: 0, off_x: 0, off_y: 0,
                     }))
                 }
@@ -777,9 +786,14 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     s.off_x = ox.to_i64()
                     s.off_y = oy.to_i64()
                 }
-                3 => { // frame: new callback id, answered on commit
-                    s.frame_cb = wlood.wire.read_u32(mut r)?
-                    push_object(mut c, s.frame_cb, Obj.Callback { serial: 0 })
+                3 => { // frame: new callback id, answered on commit.
+                    // Requests STACK: every pending callback for this
+                    // surface fires at the next commit. Overwriting a
+                    // single slot drops callbacks and hangs clients
+                    // (GLFW waits on the frame callback to redraw).
+                    let cb = wlood.wire.read_u32(mut r)?
+                    push_object(mut c, cb, Obj.Callback { serial: 0 })
+                    c.pending_frames.push(FrameReq { surface: h.object, cb })
                 }
                 6 => { // commit
                     let prev_buffer = s.committed
@@ -789,13 +803,22 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                         emit_end(mut c, at_rel, prev_buffer, 0)
                     }
                     c.dirty = true
-                    if s.frame_cb != 0 {
+                    let firing = std.Vec.new()
+                    let keep = std.Vec.new()
+                    for fr in c.pending_frames.view_of() {
+                        if fr.surface == h.object {
+                            firing.push(fr.cb)
+                        } else {
+                            keep.push(FrameReq { surface: fr.surface, cb: fr.cb })
+                        }
+                    }
+                    c.pending_frames = keep
+                    for cb in move firing {
                         let serial = next_serial(mut c)
-                        send_callback_done(mut c, s.frame_cb, serial)
-                        send_delete_id(mut c, s.frame_cb)
-                        let gone = take_out(mut c, s.frame_cb)
+                        send_callback_done(mut c, cb, serial)
+                        send_delete_id(mut c, cb)
+                        let gone = take_out(mut c, cb)
                         consume_old(move gone)
-                        s.frame_cb = 0
                     }
                     if !s.placed && s.parent == 0 {
                         let n = c.placed_count
@@ -1828,7 +1851,12 @@ fn first_top_surface(c: Client) -> u32 {
 }
 
 fn send_ptr_frame(mut c: Client, ptr_obj: u32) {
-    let at = emit_begin(mut c, ptr_obj, 5) // wl_pointer.frame (v5+)
+    // wl_pointer.frame exists only from v5; sending it to a pointer
+    // bound below v5 is a fatal protocol error in libwayland.
+    if c.seat_version < 5 {
+        return
+    }
+    let at = emit_begin(mut c, ptr_obj, 5) // wl_pointer.frame
     emit_end(mut c, at, ptr_obj, 5)
 }
 
@@ -1856,6 +1884,7 @@ fn ptr_do_enter(mut c: Client, ev: wlood.nested.InputEvent, ptr_obj: u32, kb_obj
             emit_end(mut c, atl, ptr_obj, 1)
             send_ptr_frame(mut c, ptr_obj)
         }
+        let kb_changed = c.kb_surface != surf
         if c.kb_surface != 0 && c.kb_surface != surf && kb_obj != 0 {
             let at = emit_begin(mut c, kb_obj, 2) // wl_keyboard.leave
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
@@ -1875,7 +1904,7 @@ fn ptr_do_enter(mut c: Client, ev: wlood.nested.InputEvent, ptr_obj: u32, kb_obj
             emit_end(mut c, at, ptr_obj, 0)
             send_ptr_frame(mut c, ptr_obj)
         }
-        if kb_obj != 0 {
+        if kb_obj != 0 && kb_changed {
             let at = emit_begin(mut c, kb_obj, 1) // wl_keyboard.enter
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, surf)
@@ -2198,7 +2227,7 @@ test "input: keyboard/pointer events use correct opcodes" {
     provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = new_client()
     defer close_client(move c)
-    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 11, committed: 11, frame_cb: 0, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0 }))
+    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 11, committed: 11, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0 }))
     push_object(mut c, 11, Obj.Buffer(BufferState { pool: 0, offset: 0, width: 100, height: 100, stride: 400, format: 0 }))
     push_object(mut c, 20, Obj.Pointer { surface: 0, cursor_surface: 0, hot_x: 0, hot_y: 0 })
     push_object(mut c, 21, Obj.Keyboard)
@@ -2222,5 +2251,29 @@ test "input: keyboard/pointer events use correct opcodes" {
     dispatch_input(mut c, wlood.nested.InputEvent { kind: 4, x: 0, y: 0, button: 272, state: 1, time: 8, key: 0, surface: 0 })
     let h3 = wlood.wire.decode_header(c.out.view_of(), 0)
     assert h3 is .Some(wlood.wire.Header { object: 20, opcode: 3, size: 24 })
+    }
+}
+
+// Regression: two wl_surface.frame requests before one commit must
+// BOTH fire at that commit (they stack). Dropping one hangs clients
+// that wait on the frame callback (GLFW redraw loops) — the window
+// freezes and looks crashed.
+test "surface frame callbacks stack and all fire on commit" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
+    let c = new_client()
+    defer close_client(move c)
+    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 0, committed: 0, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0 }))
+    for cb in [30u32, 31u32] {
+        let msg = std.Vec.with_capacity_u8(32)
+        let at = wlood.wire.begin(mut msg, 10, 3)
+        wlood.wire.put_u32(mut msg, cb)
+        wlood.wire.finish(mut msg, at, 10, 3)
+        dispatch(mut c, wlood.wire.Header { object: 10, opcode: 3, size: 12 }, msg.view_of()[8..12], b"", mut 0)?
+    }
+    assert c.pending_frames.len() == 2
+    dispatch(mut c, wlood.wire.Header { object: 10, opcode: 6, size: 8 }, b"", b"", mut 0)?
+    assert c.pending_frames.len() == 0
+    // done(12: one u32 callback_data) + delete_id(12) per callback.
+    assert c.out.len() == 48
     }
 }
