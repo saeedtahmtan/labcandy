@@ -126,7 +126,7 @@ glue modules are marked `extra`.
 | `types/tablet_v2/wlr_tablet_v2_tool.c` | `types/tablet_v2/wlr_tablet_v2_tool.blood` | converted (sub-agent): tool proximity/axes/buttons/frame batching/grabs |
 | `types/wlr_alpha_modifier_v1.c` | `types/wlr_alpha_modifier_v1.blood` | converted: multiplier pending->current synced state, opacity query |
 | `types/wlr_color_management_v1.c` | `types/wlr_color_management_v1.blood` | pending |
-| `types/wlr_color_representation_v1.c` | `types/wlr_color_representation_v1.blood` | pending |
+| `types/wlr_color_representation_v1.c` | `types/wlr_color_representation_v1.blood` | converted: supported alpha/coeffs-range validation, synced pending/current state, commit pixel-format consistency checks |
 | `types/wlr_compositor.c` | `types/wlr_compositor.blood` | converted (core): surface state machine, finalize/damage-update/commit, opaque/input regions, frame callbacks (wire dispatch pending protocol layer) |
 | `types/wlr_content_type_v1.c` | `types/wlr_content_type_v1.blood` | converted: synced content-type state, duplicate rejection |
 | `types/wlr_cursor.c` | `types/wlr_cursor.blood` | pending |

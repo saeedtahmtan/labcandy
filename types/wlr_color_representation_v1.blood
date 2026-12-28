@@ -1,0 +1,198 @@
+/// Converted from wlroots `types/wlr_color_representation_v1.c`:
+/// per-surface color representation synced state (alpha mode,
+/// coefficients+range, chroma location) validated against the
+/// manager's supported lists, with commit-time pixel-format
+/// consistency checks (identity/full required for RGB,
+/// forbidden for YCbCr). Wire supported/done events become
+/// records for the protocol layer.
+namespace wlood.types.wlr_color_representation_v1
+
+pub const ERR_SURFACE_EXISTS: i64 = 0
+pub const ERR_INERT: i64 = 0
+pub const ERR_ALPHA_MODE: i64 = 1
+pub const ERR_COEFFICIENTS: i64 = 2
+pub const ERR_CHROMA_LOCATION: i64 = 3
+pub const ERR_PIXEL_FORMAT: i64 = 4
+
+pub const COEFFS_IDENTITY: u32 = 3
+pub const RANGE_FULL: u32 = 1
+pub const RANGE_LIMITED: u32 = 0
+
+pub struct ReprState {
+    pub alpha_mode: u32,
+    pub coefficients: u32,
+    pub range: u32,
+    pub chroma_location: u32,
+}
+
+pub struct SurfaceRepr {
+    pub surface_id: u64,
+    pub pending: ReprState,
+    pub current: ReprState,
+    pub inert: bool,
+}
+
+pub struct SupportedEvent {
+    pub kind: i64,
+    pub alpha_mode: u32,
+    pub coefficients: u32,
+    pub range: u32,
+}
+// kind: 1 = supported_alpha_mode, 2 = supported_coeffs_and_ranges, 3 = done
+
+pub struct ColorReprManager {
+    pub supported_alpha: Vec<u32>,
+    pub supported_cr: Vec<(u32, u32)>,
+    pub surfaces: Vec<SurfaceRepr>,
+}
+
+pub fn new_manager(move alpha_modes: Vec<u32>, move coeffs_ranges: Vec<(u32, u32)>) -> ColorReprManager {
+    ColorReprManager { supported_alpha: alpha_modes, supported_cr: coeffs_ranges, surfaces: std.Vec.new() }
+}
+
+fn zero_state() -> ReprState {
+    ReprState { alpha_mode: 0, coefficients: 0, range: 0, chroma_location: 0 }
+}
+
+/// manager_bind send_supported records.
+pub fn supported_events(mgr: ColorReprManager) -> Vec<SupportedEvent> {
+    let out: Vec<SupportedEvent> = std.Vec.new()
+    for a in mgr.supported_alpha.view_of() {
+        out.push(SupportedEvent { kind: 1, alpha_mode: a, coefficients: 0, range: 0 })
+    }
+    for cr in mgr.supported_cr.view_of() {
+        out.push(SupportedEvent { kind: 2, alpha_mode: 0, coefficients: cr.0, range: cr.1 })
+    }
+    out.push(SupportedEvent { kind: 3, alpha_mode: 0, coefficients: 0, range: 0 })
+    out
+}
+
+pub fn find(mgr: ColorReprManager, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.surfaces.len() {
+        if mgr.surfaces[i].surface_id == surface_id && !mgr.surfaces[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// color_repr_manager_handle_get_surface.
+pub fn get_surface(mut mgr: ColorReprManager, surface_id: u64) -> (bool, u64) {
+    if find(mgr, surface_id) >= 0 {
+        return (false, 0)
+    }
+    let at = mgr.surfaces.len()
+    mgr.surfaces.push(SurfaceRepr { surface_id, pending: zero_state(), current: zero_state(), inert: false })
+    (true, at)
+}
+
+pub fn set_alpha_mode(mut mgr: ColorReprManager, idx: u64, alpha_mode: u32) -> (bool, i64) {
+    if mgr.surfaces[idx].inert {
+        return (false, ERR_INERT)
+    }
+    let found = false
+    for a in mgr.supported_alpha.view_of() {
+        if a == alpha_mode {
+            found = true
+        }
+    }
+    if !found {
+        return (false, ERR_ALPHA_MODE)
+    }
+    mgr.surfaces[idx].pending.alpha_mode = alpha_mode
+    (true, -1)
+}
+
+pub fn set_coefficients_and_range(mut mgr: ColorReprManager, idx: u64, coefficients: u32, range: u32) -> (bool, i64) {
+    if mgr.surfaces[idx].inert {
+        return (false, ERR_INERT)
+    }
+    let found = false
+    for cr in mgr.supported_cr.view_of() {
+        if cr.0 == coefficients && cr.1 == range {
+            found = true
+        }
+    }
+    if !found {
+        return (false, ERR_COEFFICIENTS)
+    }
+    mgr.surfaces[idx].pending.coefficients = coefficients
+    mgr.surfaces[idx].pending.range = range
+    (true, -1)
+}
+
+pub fn set_chroma_location(mut mgr: ColorReprManager, idx: u64, chroma_location: u32) -> (bool, i64) {
+    if mgr.surfaces[idx].inert {
+        return (false, ERR_INERT)
+    }
+    if chroma_location > 6 {
+        return (false, ERR_CHROMA_LOCATION)
+    }
+    mgr.surfaces[idx].pending.chroma_location = chroma_location
+    (true, -1)
+}
+
+/// surface_synced_commit: move pending->current, then the
+/// pixel-format consistency check. Returns error code or -1.
+pub fn on_commit(mut mgr: ColorReprManager, idx: u64, buffer_drm_format: u32) -> i64 {
+    mgr.surfaces[idx].current = mgr.surfaces[idx].pending
+    let cur = mgr.surfaces[idx].current
+    if cur.coefficients == 0 && cur.range == 0 {
+        return -1
+    }
+    if buffer_drm_format == 0 {
+        return -1
+    }
+    let is_ycbcr = wlood.render.pixel_format_table.is_ycbcr(buffer_drm_format)
+    let identity_full = cur.coefficients == COEFFS_IDENTITY && cur.range == RANGE_FULL
+    if is_ycbcr {
+        if identity_full {
+            return ERR_PIXEL_FORMAT
+        }
+    } else if !identity_full {
+        return ERR_PIXEL_FORMAT
+    }
+    -1
+}
+
+pub fn surface_destroyed(mut mgr: ColorReprManager, surface_id: u64) {
+    let idx = find(mgr, surface_id)
+    if idx >= 0 {
+        mgr.surfaces[idx.to_u64()].inert = true
+    }
+}
+
+pub fn current(mgr: ColorReprManager, surface_id: u64) -> ReprState {
+    let idx = find(mgr, surface_id)
+    if idx < 0 {
+        return zero_state()
+    }
+    mgr.surfaces[idx.to_u64()].current
+}
+
+test "color representation: supported validation and commit checks" {
+    let alphas: Vec<u32> = std.Vec.new()
+    alphas.push(1)
+    let crs: Vec<(u32, u32)> = std.Vec.new()
+    crs.push((3, 1))
+    crs.push((1, 0))
+    let mgr = new_manager(move alphas, move crs)
+    let ev = supported_events(mgr)
+    assert ev.len() == 4 && ev[3].kind == 3
+    let (ok, idx) = get_surface(mut mgr, 9)
+    assert ok
+    let (ok2, _) = get_surface(mut mgr, 9)
+    assert !ok2
+    assert set_alpha_mode(mut mgr, idx, 1).0
+    assert set_alpha_mode(mut mgr, idx, 99).1 == ERR_ALPHA_MODE
+    assert set_coefficients_and_range(mut mgr, idx, 3, 1).0
+    assert set_coefficients_and_range(mut mgr, idx, 2, 0).1 == ERR_COEFFICIENTS
+    assert set_chroma_location(mut mgr, idx, 7).1 == ERR_CHROMA_LOCATION
+    // identity/full on RGB buffer: ok; on YCbCr (NV12): error
+    assert on_commit(mut mgr, idx, wlood.render.drm_fourcc.XRGB8888) == -1
+    assert current(mgr, 9).coefficients == 3
+    surface_destroyed(mut mgr, 9)
+    assert set_alpha_mode(mut mgr, idx, 1).1 == ERR_INERT
+}
