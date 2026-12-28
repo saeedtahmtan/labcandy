@@ -1,0 +1,147 @@
+/// Converted from wlroots `render/swapchain.c`: 4-slot buffer
+/// swapchain over an allocator with acquire/release tracking.
+/// Listenener-based release notification becomes an explicit
+/// `release_slot` call (C: buffer release signal clears
+/// `acquired`), matching slot_handle_release semantics.
+namespace wlood.render.swapchain
+
+pub const CAP: u64 = 4
+
+pub struct Slot {
+    pub has_buffer: bool,
+    pub acquired: bool,
+    pub buffer: wlood.types.buffer.buffer.Buffer,
+}
+
+pub struct Swapchain {
+    pub width: i64,
+    pub height: i64,
+    pub format: wlood.render.drm_format_set.DrmFormat,
+    pub slots: Vec<Slot>,
+    pub allocator_gone: bool,
+}
+
+fn empty_slot() -> Slot {
+    Slot {
+        has_buffer: false,
+        acquired: false,
+        buffer: wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.Shm, 0, 0, 0, 0, std.Vec.new()),
+    }
+}
+
+pub fn create(width: i64, height: i64, format: wlood.render.drm_format_set.DrmFormat) -> Swapchain {
+    let slots: Vec<Slot> = std.Vec.new()
+    let i = 0u64
+    while i < CAP {
+        slots.push(empty_slot())
+        i = i + 1
+    }
+    Swapchain { width, height, format: wlood.render.drm_format_set.format_copy(format), slots, allocator_gone: false }
+}
+
+pub fn mark_allocator_gone(mut sc: Swapchain) {
+    sc.allocator_gone = true
+}
+
+fn slot_acquire(mut sc: Swapchain, idx: u64) {
+    sc.slots[idx].acquired = true
+    wlood.types.buffer.buffer.lock(mut sc.slots[idx].buffer)
+}
+
+/// wlr_swapchain_acquire: returns slot index or -1.
+/// Allocates through the caller-supplied allocator when a free
+/// unoccupied slot exists and the allocator is alive.
+pub fn acquire(mut sc: Swapchain, mut alloc: wlood.render.allocator.allocator.Allocator) -> i64 needs { std.os.Libc, std.sys.FsSys } {
+    let free_idx = -1i64
+    let i = 0u64
+    while i < CAP {
+        if sc.slots[i].acquired {
+            i = i + 1
+            continue
+        }
+        if sc.slots[i].has_buffer {
+            slot_acquire(mut sc, i)
+            return i.to_i64()
+        }
+        free_idx = i.to_i64()
+        i = i + 1
+    }
+    if free_idx < 0 {
+        return -1
+    }
+    if sc.allocator_gone {
+        return -1
+    }
+    let (ok, buf) = wlood.render.allocator.allocator.create_buffer(mut alloc, sc.width, sc.height, sc.format)
+    if !ok {
+        return -1
+    }
+    let idx = free_idx.to_u64()
+    sc.slots[idx].buffer = buf
+    sc.slots[idx].has_buffer = true
+    slot_acquire(mut sc, idx)
+    free_idx
+}
+
+/// slot release (C slot_handle_release on buffer release signal).
+pub fn release_slot(mut sc: Swapchain, idx: u64) needs { std.os.Libc } {
+    if idx >= CAP || !sc.slots[idx].acquired {
+        return
+    }
+    sc.slots[idx].acquired = false
+    let _fired = wlood.types.buffer.buffer.unlock(mut sc.slots[idx].buffer)
+}
+
+pub fn has_buffer(sc: Swapchain, buffer_id: u64) -> bool {
+    let i = 0u64
+    while i < CAP {
+        if sc.slots[i].has_buffer && sc.slots[i].buffer.id == buffer_id {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn destroy(mut sc: Swapchain) needs { std.os.Libc } {
+    let i = 0u64
+    while i < CAP {
+        if sc.slots[i].has_buffer {
+            if sc.slots[i].acquired {
+                sc.slots[i].acquired = false
+            }
+            wlood.types.buffer.buffer.drop_buffer(mut sc.slots[i].buffer)
+            sc.slots[i].has_buffer = false
+        }
+        i = i + 1
+    }
+}
+
+test "swapchain: acquire/reuse/release, exhaustion, allocator gone" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        let fmt = wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.XRGB8888)
+        let sc = create(8, 8, fmt)
+        let alloc = wlood.render.allocator.allocator.create_shm()
+        // wlroots allocates into the LAST free slot (free_slot
+        // is overwritten for every empty slot in the scan).
+        let a0 = acquire(mut sc, mut alloc)
+        assert a0 == 3
+        let a1 = acquire(mut sc, mut alloc)
+        assert a1 == 2
+        release_slot(mut sc, (a0).to_u64())
+        // freed slot is reused before allocating a new buffer
+        let a2 = acquire(mut sc, mut alloc)
+        assert a2 == 3
+        assert has_buffer(sc, sc.slots[3].buffer.id)
+        // fill remaining slots, then exhaustion
+        let a3 = acquire(mut sc, mut alloc)
+        let a4 = acquire(mut sc, mut alloc)
+        assert a3 >= 0 && a4 >= 0
+        assert acquire(mut sc, mut alloc) == -1
+        destroy(mut sc)
+        // allocator gone: fresh chain cannot allocate
+        let sc2 = create(8, 8, fmt)
+        mark_allocator_gone(mut sc2)
+        assert acquire(mut sc2, mut alloc) == -1
+    }
+}

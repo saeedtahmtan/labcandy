@@ -1,0 +1,40 @@
+/// Converted from wlroots `render/allocator/shm.c`:
+/// shm allocator creating wlr_buffers backed by exclusive
+/// shm files (util/shm). Pixel storage is a RAM Vec owned by
+/// the buffer (Blood has no mmap-stable buffer type yet); the
+/// shm fd is still allocated per buffer and closed on destroy,
+/// matching the C resource lifecycle.
+namespace wlood.render.allocator.shm
+
+pub fn create_buffer(alloc_id: u64, width: i64, height: i64, fmt: wlood.render.drm_format_set.DrmFormat) -> (bool, wlood.types.buffer.buffer.Buffer) needs { std.os.Libc, std.sys.FsSys } {
+    let (found, info) = wlood.render.pixel_format.get_info(fmt.format)
+    let empty = wlood.types.buffer.buffer.init_buffer(alloc_id, wlood.types.buffer.buffer.BufferKind.Shm, 0, 0, 0, 0, std.Vec.new())
+    if !found {
+        return (false, empty)
+    }
+    let stride = wlood.render.pixel_format.min_stride(info, width)
+    if stride <= 0 {
+        return (false, empty)
+    }
+    let size = (stride * height).to_u64()
+    let fd = wlood.util.shm.allocate_shm_file(size)
+    if fd < 0 {
+        return (false, empty)
+    }
+    let b = wlood.types.buffer.buffer.init_buffer(alloc_id, wlood.types.buffer.buffer.BufferKind.Shm, width, height, fmt.format, stride, wlood.util.mem.filled_vec(size, 0))
+    b.shm_fd = fd
+    (true, b)
+}
+
+test "shm allocator: creates buffer with min stride, rejects bad format" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        let fmt = wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.XRGB8888)
+        let (ok, b) = create_buffer(1, 10, 5, fmt)
+        assert ok && b.width == 10 && b.stride == 40 && b.data.len() == 200
+        wlood.types.buffer.buffer.drop_buffer(mut b)
+        assert b.destroyed && b.shm_fd == -1
+        let bad = wlood.render.drm_format_set.format_init(0xdeadbeef)
+        let (ok2, _) = create_buffer(2, 10, 5, bad)
+        assert !ok2
+    }
+}

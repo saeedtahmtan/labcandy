@@ -1,0 +1,208 @@
+/// Converted from wlroots `types/buffer/buffer.c`
+/// (wlr_buffer core): refcounted locks, dropped/destroy
+/// deferral, data-pointer access gating, release/destroy
+/// signals, is_opaque. wl_signal listeners become token lists:
+/// emit returns the listener tokens to fire (Blood has no
+/// stored closures; callers dispatch by token, which is how
+/// our event loop already works).
+namespace wlood.types.buffer.buffer
+
+@derive(Copy)
+pub enum BufferKind {
+    ReadonlyData,
+    Shm,
+    Client,
+    Dmabuf,
+}
+
+pub const DATA_PTR_ACCESS_READ: u64 = 1
+pub const DATA_PTR_ACCESS_WRITE: u64 = 2
+
+pub struct ShmAttrs {
+    pub format: u32,
+    pub width: i64,
+    pub height: i64,
+    pub stride: i64,
+    pub offset: i64,
+}
+
+pub struct Buffer {
+    pub id: u64,
+    pub kind: BufferKind,
+    pub width: i64,
+    pub height: i64,
+    /// DRM format if known (0 = DRM_FORMAT_INVALID).
+    pub drm_format: u32,
+    pub stride: i64,
+    /// Backing bytes (owned; shm/dmabuf impls fill via access).
+    pub data: Vec<u8>,
+    pub n_locks: u64,
+    pub dropped: bool,
+    pub accessing: bool,
+    pub destroyed: bool,
+    pub destroy_listeners: Vec<u64>,
+    pub release_listeners: Vec<u64>,
+    pub addons: wlood.util.addon.AddonSet,
+    /// shm allocator fd (its own file; closed on destroy).
+    pub shm_fd: i32,
+}
+
+pub fn init_buffer(id: u64, kind: BufferKind, width: i64, height: i64, drm_format: u32, stride: i64, move data: Vec<u8>) -> Buffer {
+    Buffer {
+        id, kind, width, height, drm_format, stride, data,
+        n_locks: 0, dropped: false, accessing: false, destroyed: false,
+        destroy_listeners: std.Vec.new(), release_listeners: std.Vec.new(),
+        addons: wlood.util.addon.new_set(), shm_fd: -1,
+    }
+}
+
+fn consider_destroy(mut b: Buffer) needs { std.os.Libc } {
+    if !b.dropped || b.n_locks > 0 {
+        return
+    }
+    b.destroyed = true
+    b.data = std.Vec.new()
+    if b.shm_fd >= 0 {
+        std.os.close_quiet(std.os.from_raw(b.shm_fd))
+        b.shm_fd = -1
+    }
+}
+
+/// wlr_buffer_finish: emit destroy, clear listeners/addons.
+pub fn finish(mut b: Buffer) -> Vec<u64> {
+    let fired = b.destroy_listeners.clone()
+    b.destroy_listeners = std.Vec.new()
+    b.release_listeners = std.Vec.new()
+    wlood.util.addon.set_finish(mut b.addons)
+    fired
+}
+
+/// wlr_buffer_drop: mark dropped; destroys when locks drain.
+pub fn drop_buffer(mut b: Buffer) needs { std.os.Libc } {
+    b.dropped = true
+    consider_destroy(mut b)
+}
+
+/// wlr_buffer_lock.
+pub fn lock(mut b: Buffer) {
+    b.n_locks = b.n_locks + 1
+}
+
+/// wlr_buffer_unlock: returns release-listener tokens fired
+/// when the lock count reaches zero (C emits buffer release).
+pub fn unlock(mut b: Buffer) -> Vec<u64> needs { std.os.Libc } {
+    if b.n_locks == 0 {
+        return std.Vec.new()
+    }
+    b.n_locks = b.n_locks - 1
+    let fired: Vec<u64> = std.Vec.new()
+    if b.n_locks == 0 {
+        for t in b.release_listeners.view_of() {
+            fired.push(t)
+        }
+    }
+    consider_destroy(mut b)
+    fired
+}
+
+pub fn add_destroy_listener(mut b: Buffer, token: u64) {
+    b.destroy_listeners.push(token)
+}
+
+pub fn add_release_listener(mut b: Buffer, token: u64) {
+    b.release_listeners.push(token)
+}
+
+/// wlr_buffer_get_shm.
+pub fn get_shm(b: Buffer) -> (bool, ShmAttrs) {
+    if b.kind is .Shm {
+        return (true, ShmAttrs { format: b.drm_format, width: b.width, height: b.height, stride: b.stride, offset: 0 })
+    }
+    (false, ShmAttrs { format: 0, width: 0, height: 0, stride: 0, offset: 0 })
+}
+
+/// wlr_buffer_get_dmabuf: only Dmabuf-kind buffers (dmabuf.c port).
+pub fn get_dmabuf(b: Buffer) -> (bool, ShmAttrs) {
+    if b.kind is .Dmabuf {
+        return (true, ShmAttrs { format: b.drm_format, width: b.width, height: b.height, stride: b.stride, offset: 0 })
+    }
+    (false, ShmAttrs { format: 0, width: 0, height: 0, stride: 0, offset: 0 })
+}
+
+/// wlr_buffer_begin_data_ptr_access: returns (ok, format, stride).
+/// ReadonlyData rejects WRITE; Shm allows both; Client/Dmabuf
+/// accessors land with their files (currently reject).
+pub fn begin_data_ptr_access(mut b: Buffer, flags: u64) -> (bool, u32, i64) {
+    if b.accessing {
+        return (false, 0, 0)
+    }
+    let ok = match b.kind {
+        BufferKind.ReadonlyData => (flags & DATA_PTR_ACCESS_WRITE) == 0,
+        BufferKind.Shm => b.data.len() > 0 || b.stride == 0,
+        _ => false,
+    }
+    if !ok {
+        return (false, 0, 0)
+    }
+    b.accessing = true
+    (true, b.drm_format, b.stride)
+}
+
+pub fn end_data_ptr_access(mut b: Buffer) {
+    b.accessing = false
+}
+
+/// buffer_get_drm_format: dmabuf first, then shm (C order).
+pub fn get_drm_format(b: Buffer) -> u32 {
+    let (has_dmabuf, dmabuf) = get_dmabuf(b)
+    if has_dmabuf {
+        return dmabuf.format
+    }
+    let (has_shm, shm) = get_shm(b)
+    if has_shm {
+        return shm.format
+    }
+    0
+}
+
+/// wlr_buffer_is_opaque (incl. single-pixel ARGB special case).
+pub fn is_opaque(b: Buffer) -> bool {
+    let format = get_drm_format(b)
+    if format != 0 {
+        return !wlood.render.pixel_format.has_alpha(format)
+    }
+    if b.width == 1 && b.height == 1 && b.drm_format == wlood.render.drm_fourcc.ARGB8888 {
+        if b.data.len() >= 4 && b.data[3] == 0xff {
+            return true
+        }
+    }
+    if b.drm_format != 0 {
+        return !wlood.render.pixel_format.has_alpha(b.drm_format)
+    }
+    false
+}
+
+test "buffer: lock/drop/release/destroy deferral semantics" {
+    provide { std.os.Libc } {
+        let b = init_buffer(1, BufferKind.ReadonlyData, 2, 2, wlood.render.drm_fourcc.ARGB8888, 8, wlood.util.mem.filled_vec(16, 0xff))
+        lock(mut b)
+        lock(mut b)
+        assert unlock(mut b).len() == 0
+        add_release_listener(mut b, 42)
+        drop_buffer(mut b)
+        assert !b.destroyed
+        let fired = unlock(mut b)
+        assert fired.len() == 1 && fired[0] == 42
+        assert b.destroyed
+        // data ptr access gating
+        let b2 = init_buffer(2, BufferKind.ReadonlyData, 1, 1, wlood.render.drm_fourcc.ARGB8888, 4, wlood.util.mem.filled_vec(4, 0))
+        let (ok_w, _, _) = begin_data_ptr_access(mut b2, DATA_PTR_ACCESS_WRITE)
+        assert !ok_w
+        let (ok_r, fmt, _) = begin_data_ptr_access(mut b2, DATA_PTR_ACCESS_READ)
+        assert ok_r && fmt == wlood.render.drm_fourcc.ARGB8888
+        end_data_ptr_access(mut b2)
+        // opaque: 1x1 ARGB with alpha 0xff via data, format known path
+        let b3 = init_buffer(3, BufferKind.ReadonlyData, 1, 1, wlood.render.drm_fourcc.ARGB8888, 4, wlood.util.mem.filled_vec(4, 0xff))
+        assert is_opaque(b3)
+    }
+}

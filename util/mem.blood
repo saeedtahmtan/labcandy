@@ -11,6 +11,16 @@ pub fn memdup(src: [u8]) -> Vec<u8> {
     out
 }
 
+pub fn filled_vec(n: u64, v: u8) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i < n {
+        std.Vec.push_byte(mut out, v)
+        i = i + 1
+    }
+    out
+}
+
 test "mem: memdup copies bytes" {
     let d = memdup(b"hello")
     assert d.len() == 5 && d[0] == 104 && d[4] == 111

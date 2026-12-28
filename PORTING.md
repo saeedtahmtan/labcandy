@@ -50,10 +50,10 @@ glue modules are marked `extra`.
 | `examples/simple.c` | `examples/simple.blood` | pending |
 | `examples/tablet.c` | `examples/tablet.blood` | pending |
 | `examples/touch.c` | `examples/touch.blood` | pending |
-| `render/allocator/allocator.c` | `render/allocator/allocator.blood` | pending |
+| `render/allocator/allocator.c` | `render/allocator/allocator.blood` | converted: allocator kinds/caps, shm dispatch, autocreate selection order (DRM reopen pending backend/drm) |
 | `render/allocator/drm_dumb.c` | `render/allocator/drm_dumb.blood` | pending |
 | `render/allocator/gbm.c` | `render/allocator/gbm.blood` | pending |
-| `render/allocator/shm.c` | `render/allocator/shm.blood` | pending |
+| `render/allocator/shm.c` | `render/allocator/shm.blood` | converted: exclusive shm file buffers via util/shm (RAM-backed pixels, fd lifecycle matching) |
 | `render/allocator/udmabuf.c` | `render/allocator/udmabuf.blood` | pending |
 | `render/color.c` | `render/color.blood` | converted: inverse EOTF evals, LUT/matrix/pipeline transforms + compose, primaries to XYZ |
 | `render/color_fallback.c` | `render/color_fallback.blood` | pending |
@@ -76,7 +76,7 @@ glue modules are marked `extra`.
 | `render/pixman/pixel_format.c` | `render/pixman/pixel_format.blood` | converted: drm<->pixman lookup |
 | `render/pixman/pixel_format_table.c` | `render/pixman/pixel_format_table.blood` | converted: generated LE table (script from C table + drm_fourcc.h + pixman.h) |
 | `render/pixman/renderer.c` | `render/pixman/renderer.blood` | pending |
-| `render/swapchain.c` | `render/swapchain.blood` | pending |
+| `render/swapchain.c` | `render/swapchain.blood` | converted: 4-slot acquire/release/reuse incl last-free-slot allocation semantics |
 | `render/vulkan/pass.c` | `render/vulkan/pass.blood` | pending |
 | `render/vulkan/pixel_format.c` | `render/vulkan/pixel_format.blood` | pending |
 | `render/vulkan/renderer.c` | `render/vulkan/renderer.blood` | pending |
@@ -91,11 +91,11 @@ glue modules are marked `extra`.
 | `test/test_scene.c` | `test/test_scene.blood` | pending |
 | `test/test_vulkan_stage_buffer.c` | `test/test_vulkan_stage_buffer.blood` | pending |
 | `tinywl/tinywl.c` | `tinywl/tinywl.blood` | pending |
-| `types/buffer/buffer.c` | `types/buffer/buffer.blood` | pending |
-| `types/buffer/client.c` | `types/buffer/client.blood` | pending |
-| `types/buffer/dmabuf.c` | `types/buffer/dmabuf.blood` | pending |
-| `types/buffer/readonly_data.c` | `types/buffer/readonly_data.blood` | pending |
-| `types/buffer/resource.c` | `types/buffer/resource.blood` | pending |
+| `types/buffer/buffer.c` | `types/buffer/buffer.blood` | converted: lock/drop/destroy deferral, data-ptr gating, release/destroy listener tokens, is_opaque, get_shm/dmabuf/format |
+| `types/buffer/client.c` | `types/buffer/client.blood` | pending (needs wl_resource protocol layer) |
+| `types/buffer/dmabuf.c` | `types/buffer/dmabuf.blood` | pending (needs types/wlr_buffer dmabuf + linux-dmabuf protocol) |
+| `types/buffer/readonly_data.c` | `types/buffer/readonly_data.blood` | converted: readonly data buffer (owned copy; drop always ok) |
+| `types/buffer/resource.c` | `types/buffer/resource.blood` | pending (wl_resource management layer) |
 | `types/data_device/wlr_data_device.c` | `types/data_device/wlr_data_device.blood` | pending |
 | `types/data_device/wlr_data_offer.c` | `types/data_device/wlr_data_offer.blood` | pending |
 | `types/data_device/wlr_data_source.c` | `types/data_device/wlr_data_source.blood` | pending |

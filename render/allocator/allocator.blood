@@ -1,0 +1,77 @@
+/// Converted from wlroots `render/allocator/allocator.c`
+/// (allocator interface + autocreate selection order; the
+/// DRM-node reopening path lands with backend/drm, GBM/udmabuf
+/// allocators with their files). Buffer creation dispatches
+/// by allocator kind; shm is the portable fallback.
+namespace wlood.render.allocator.allocator
+
+pub const BUFFER_CAP_DATA_PTR: u64 = 1
+pub const BUFFER_CAP_DMABUF: u64 = 2
+pub const BUFFER_CAP_SHM: u64 = 4
+
+@derive(Copy)
+pub enum AllocatorKind {
+    Shm,
+    Gbm,
+    Udmabuf,
+    DrmDumb,
+}
+
+pub struct Allocator {
+    pub kind: AllocatorKind,
+    pub buffer_caps: u64,
+    pub next_id: u64,
+    pub destroyed: bool,
+}
+
+pub fn init_allocator(kind: AllocatorKind, buffer_caps: u64) -> Allocator {
+    Allocator { kind, buffer_caps, next_id: 1, destroyed: false }
+}
+
+/// wlr_shm_allocator_create.
+pub fn create_shm() -> Allocator {
+    init_allocator(AllocatorKind.Shm, BUFFER_CAP_DATA_PTR | BUFFER_CAP_SHM)
+}
+
+pub fn destroy_allocator(mut a: Allocator) {
+    a.destroyed = true
+}
+
+/// wlr_allocator_create_buffer dispatch (shm implemented;
+/// gbm/udmabuf/drm-dumb pending their files).
+pub fn create_buffer(mut a: Allocator, width: i64, height: i64, fmt: wlood.render.drm_format_set.DrmFormat) -> (bool, wlood.types.buffer.buffer.Buffer) needs { std.os.Libc, std.sys.FsSys } {
+    let id = a.next_id
+    a.next_id = id + 1
+    match a.kind {
+        AllocatorKind.Shm => wlood.render.allocator.shm.create_buffer(id, width, height, fmt),
+        _ => (false, wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.Shm, 0, 0, 0, 0, std.Vec.new())),
+    }
+}
+
+/// wlr_allocator_init caps check helpers (autocreate selection
+/// inputs): backend caps & renderer caps & drm availability.
+pub fn autocreate_kind(backend_caps: u64, renderer_caps: u64, has_drm_fd: bool) -> AllocatorKind {
+    // Mirrors allocator.c order: GBM (dmabuf both sides + drm fd),
+    // then udmabuf, then drm-dumb, finally shm fallback.
+    let gbm_caps = BUFFER_CAP_DMABUF
+    if (backend_caps & gbm_caps) != 0 && (renderer_caps & gbm_caps) != 0 && has_drm_fd {
+        return AllocatorKind.Gbm
+    }
+    if has_drm_fd {
+        return AllocatorKind.DrmDumb
+    }
+    AllocatorKind.Shm
+}
+
+test "allocator: shm create + autocreate selection order" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        let a = create_shm()
+        assert a.buffer_caps == (BUFFER_CAP_DATA_PTR | BUFFER_CAP_SHM)
+        let fmt = wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.ARGB8888)
+        let (ok, b) = create_buffer(mut a, 4, 4, fmt)
+        assert ok && b.id == 1
+        assert autocreate_kind(BUFFER_CAP_DMABUF, BUFFER_CAP_DMABUF, true) is .Gbm
+        assert autocreate_kind(0, 0, true) is .DrmDumb
+        assert autocreate_kind(0, 0, false) is .Shm
+    }
+}

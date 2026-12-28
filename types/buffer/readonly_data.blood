@@ -1,0 +1,25 @@
+/// Converted from wlroots `types/buffer/readonly_data.c`:
+/// read-only data buffer wrapping caller-owned bytes. In Blood
+/// the buffer owns a copy of the bytes, so the C saved_data
+/// copy-on-drop path is unnecessary (drop cannot dangle).
+namespace wlood.types.buffer.readonly_data
+
+pub fn create(id: u64, format: u32, stride: i64, width: i64, height: i64, move data: Vec<u8>) -> wlood.types.buffer.buffer.Buffer {
+    wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.ReadonlyData, width, height, format, stride, move data)
+}
+
+/// readonly_data_buffer_drop: always ok in Blood (owned copy).
+pub fn drop_readonly(mut b: wlood.types.buffer.buffer.Buffer) -> bool needs { std.os.Libc } {
+    wlood.types.buffer.buffer.drop_buffer(mut b)
+    true
+}
+
+test "readonly_data: create + drop with lock held stays alive" {
+    provide { std.os.Libc } {
+        let b = create(9, wlood.render.drm_fourcc.ARGB8888, 4, 1, 1, wlood.util.mem.filled_vec(4, 0x12))
+        wlood.types.buffer.buffer.lock(mut b)
+        assert drop_readonly(mut b)
+        assert !b.destroyed && b.dropped
+        assert b.data[0] == 0x12
+    }
+}
