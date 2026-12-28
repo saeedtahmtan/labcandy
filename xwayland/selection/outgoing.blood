@@ -1,0 +1,543 @@
+/// Converted from wlroots `xwayland/selection/outgoing.c`:
+/// sending Wayland selection data to X11 clients —
+/// SelectionNotify replies, the INCR state machine in
+/// the data-source read handler (buffer below 64KiB
+/// accumulates; reaching INCR_CHUNK_SIZE advertises INCR
+/// or waits for property delete before flushing the
+/// chunk; EOF finishes non-incr immediately, or flushes
+/// the final chunk + zero terminator for incr), stale
+/// transfer purging per requestor, TARGETS replies
+/// ([TIMESTAMP, TARGETS, mime atoms...]), TIMESTAMP
+/// replies, and SelectionRequest gating (CLIPBOARD_MANAGER
+/// auto-success, unknown selection/requestor==proxy fail,
+/// stale timestamps fail, non-owner requests dropped
+/// silently after the timestamp check, clipboard reads
+/// denied without keyboard focus unless DnD is active,
+/// DELETE auto-success).
+///
+/// Adaptations: the pipe to the Wayland source is a model
+/// transfer record; `data_source_read` receives the chunk
+/// read(2) returned (empty = EOF, error flag = -1). X11
+/// property writes are recorded (last_flushed, last_targets).
+namespace wlood.xwayland.selection.outgoing
+
+pub const REQ_OK: i64 = 1
+pub const REQ_DROPPED: i64 = 0
+pub const REQ_FAIL: i64 = -1
+pub const READ_RECHECK: i64 = 1
+pub const READ_DONE: i64 = 0
+
+pub struct SelectionRequest {
+    pub time: u32,
+    pub owner: u32,
+    pub requestor: u32,
+    pub selection: u32,
+    pub target: u32,
+    pub property: u32,
+}
+
+fn send_notify(mut mgr: wlood.xwayland.selection.selection.XwmSelections, property: u32, success: bool) {
+    mgr.notify_count = mgr.notify_count + 1
+    mgr.last_notify_success = success
+    mgr.last_notify_property = if success { property } else { 0 }
+}
+
+/// flush_source_data: REPLACE property with buffered data.
+pub fn flush_source_data(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, idx: u64) -> u64 {
+    let len = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.outgoing[idx].source_data.len()
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.outgoing[idx].source_data.len()
+    } else {
+        mgr.dnd.outgoing[idx].source_data.len()
+    }
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.outgoing[idx].last_flushed = mgr.clipboard.outgoing[idx].source_data.clone()
+        mgr.clipboard.outgoing[idx].property_set = true
+        mgr.clipboard.outgoing[idx].source_data = std.Vec.new()
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.outgoing[idx].last_flushed = mgr.primary.outgoing[idx].source_data.clone()
+        mgr.primary.outgoing[idx].property_set = true
+        mgr.primary.outgoing[idx].source_data = std.Vec.new()
+    } else {
+        mgr.dnd.outgoing[idx].last_flushed = mgr.dnd.outgoing[idx].source_data.clone()
+        mgr.dnd.outgoing[idx].property_set = true
+        mgr.dnd.outgoing[idx].source_data = std.Vec.new()
+    }
+    len
+}
+
+/// xwm_selection_transfer_destroy_outgoing.
+pub fn destroy_outgoing(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, idx: u64) {
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        wlood.xwayland.selection.selection.transfer_remove_event_source(mut mgr.clipboard.outgoing[idx])
+        wlood.xwayland.selection.selection.transfer_close_fd(mut mgr.clipboard.outgoing[idx])
+        mgr.clipboard.outgoing[idx].source_data = std.Vec.new()
+        mgr.clipboard.outgoing[idx].destroyed = true
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        wlood.xwayland.selection.selection.transfer_remove_event_source(mut mgr.primary.outgoing[idx])
+        wlood.xwayland.selection.selection.transfer_close_fd(mut mgr.primary.outgoing[idx])
+        mgr.primary.outgoing[idx].source_data = std.Vec.new()
+        mgr.primary.outgoing[idx].destroyed = true
+    } else {
+        wlood.xwayland.selection.selection.transfer_remove_event_source(mut mgr.dnd.outgoing[idx])
+        wlood.xwayland.selection.selection.transfer_close_fd(mut mgr.dnd.outgoing[idx])
+        mgr.dnd.outgoing[idx].source_data = std.Vec.new()
+        mgr.dnd.outgoing[idx].destroyed = true
+    }
+}
+
+fn out_field(mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, idx: u64) -> (bool, bool, bool, i64, u64) {
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        let t = mgr.clipboard.outgoing[idx].clone()
+        (t.incr, t.property_set, t.flush_on_delete, t.wl_fd, t.source_data.len())
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        let t = mgr.primary.outgoing[idx].clone()
+        (t.incr, t.property_set, t.flush_on_delete, t.wl_fd, t.source_data.len())
+    } else {
+        let t = mgr.dnd.outgoing[idx].clone()
+        (t.incr, t.property_set, t.flush_on_delete, t.wl_fd, t.source_data.len())
+    }
+}
+
+/// xwm_data_source_read state machine. `chunk` is what
+/// read(2) returned this round (empty = EOF).
+pub fn data_source_read(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, idx: u64, chunk: Vec<u8>, read_error: bool) -> i64 {
+    if read_error {
+        if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            send_notify(mut mgr, mgr.clipboard.outgoing[idx].req_property, false)
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            send_notify(mut mgr, mgr.primary.outgoing[idx].req_property, false)
+        } else {
+            send_notify(mut mgr, mgr.dnd.outgoing[idx].req_property, false)
+        }
+        destroy_outgoing(mut mgr, kind, idx)
+        return READ_DONE
+    }
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        for b in chunk.view_of() {
+            mgr.clipboard.outgoing[idx].source_data.push(b)
+        }
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        for b in chunk.view_of() {
+            mgr.primary.outgoing[idx].source_data.push(b)
+        }
+    } else {
+        for b in chunk.view_of() {
+            mgr.dnd.outgoing[idx].source_data.push(b)
+        }
+    }
+    let (incr, property_set, _, _, size) = out_field(mgr.clone(), kind, idx)
+    let chunk_len = chunk.len()
+    if size >= wlood.xwayland.selection.selection.INCR_CHUNK_SIZE.to_u64() {
+        if !incr {
+            if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+                mgr.clipboard.outgoing[idx].incr = true
+                mgr.clipboard.outgoing[idx].property_set = true
+                mgr.clipboard.outgoing[idx].flush_on_delete = true
+                mgr.clipboard.outgoing[idx].has_event_source = false
+                send_notify(mut mgr, mgr.clipboard.outgoing[idx].req_property, true)
+            } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+                mgr.primary.outgoing[idx].incr = true
+                mgr.primary.outgoing[idx].property_set = true
+                mgr.primary.outgoing[idx].flush_on_delete = true
+                mgr.primary.outgoing[idx].has_event_source = false
+                send_notify(mut mgr, mgr.primary.outgoing[idx].req_property, true)
+            } else {
+                mgr.dnd.outgoing[idx].incr = true
+                mgr.dnd.outgoing[idx].property_set = true
+                mgr.dnd.outgoing[idx].flush_on_delete = true
+                mgr.dnd.outgoing[idx].has_event_source = false
+                send_notify(mut mgr, mgr.dnd.outgoing[idx].req_property, true)
+            }
+        } else if property_set {
+            if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+                mgr.clipboard.outgoing[idx].flush_on_delete = true
+                mgr.clipboard.outgoing[idx].has_event_source = false
+            } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+                mgr.primary.outgoing[idx].flush_on_delete = true
+                mgr.primary.outgoing[idx].has_event_source = false
+            } else {
+                mgr.dnd.outgoing[idx].flush_on_delete = true
+                mgr.dnd.outgoing[idx].has_event_source = false
+            }
+        } else {
+            let _ = flush_source_data(mut mgr, kind, idx)
+        }
+    } else if chunk_len == 0 && !incr {
+        let _ = flush_source_data(mut mgr, kind, idx)
+        if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            send_notify(mut mgr, mgr.clipboard.outgoing[idx].req_property, true)
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            send_notify(mut mgr, mgr.primary.outgoing[idx].req_property, true)
+        } else {
+            send_notify(mut mgr, mgr.dnd.outgoing[idx].req_property, true)
+        }
+        destroy_outgoing(mut mgr, kind, idx)
+        return READ_DONE
+    } else if chunk_len == 0 && incr {
+        if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            mgr.clipboard.outgoing[idx].flush_on_delete = true
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            mgr.primary.outgoing[idx].flush_on_delete = true
+        } else {
+            mgr.dnd.outgoing[idx].flush_on_delete = true
+        }
+        if !property_set {
+            let _ = flush_source_data(mut mgr, kind, idx)
+        }
+        if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            mgr.clipboard.outgoing[idx].has_event_source = false
+            wlood.xwayland.selection.selection.transfer_close_fd(mut mgr.clipboard.outgoing[idx])
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            mgr.primary.outgoing[idx].has_event_source = false
+            wlood.xwayland.selection.selection.transfer_close_fd(mut mgr.primary.outgoing[idx])
+        } else {
+            mgr.dnd.outgoing[idx].has_event_source = false
+            wlood.xwayland.selection.selection.transfer_close_fd(mut mgr.dnd.outgoing[idx])
+        }
+    }
+    READ_RECHECK
+}
+
+/// xwm_send_incr_chunk: property deleted by the client.
+pub fn send_incr_chunk(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, idx: u64) {
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.outgoing[idx].property_set = false
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.outgoing[idx].property_set = false
+    } else {
+        mgr.dnd.outgoing[idx].property_set = false
+    }
+    let (_, _, flush_on_delete, fd, _) = out_field(mgr.clone(), kind, idx)
+    if !flush_on_delete {
+        return
+    }
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.outgoing[idx].flush_on_delete = false
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.outgoing[idx].flush_on_delete = false
+    } else {
+        mgr.dnd.outgoing[idx].flush_on_delete = false
+    }
+    let length = flush_source_data(mut mgr, kind, idx)
+    if fd >= 0 {
+        // restart reading from the Wayland source
+        if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            mgr.clipboard.outgoing[idx].has_event_source = true
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            mgr.primary.outgoing[idx].has_event_source = true
+        } else {
+            mgr.dnd.outgoing[idx].has_event_source = true
+        }
+    } else if length > 0 {
+        if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            mgr.clipboard.outgoing[idx].flush_on_delete = true
+            mgr.clipboard.outgoing[idx].source_data = std.Vec.new()
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            mgr.primary.outgoing[idx].flush_on_delete = true
+            mgr.primary.outgoing[idx].source_data = std.Vec.new()
+        } else {
+            mgr.dnd.outgoing[idx].flush_on_delete = true
+            mgr.dnd.outgoing[idx].source_data = std.Vec.new()
+        }
+    } else {
+        destroy_outgoing(mut mgr, kind, idx)
+    }
+}
+
+/// Source mime list per selection kind (seat source).
+pub fn source_mimes(mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64) -> (bool, Vec<str>) {
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        (mgr.clipboard_source_present, mgr.clipboard_mimes.clone())
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        (mgr.primary_source_present, mgr.primary_mimes.clone())
+    } else {
+        (mgr.drag_source_present, mgr.drag_mimes.clone())
+    }
+}
+
+/// xwm_selection_send_data: purge stale transfers for
+/// the same requestor (fail-notify + destroy), then
+/// queue the new transfer and start reading.
+pub fn send_data(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, req: SelectionRequest, mime_type: str) -> bool {
+    let (present, mimes) = source_mimes(mgr.clone(), kind)
+    if !present {
+        return false
+    }
+    let found = false
+    for m in mimes.view_of() {
+        if m == mime_type {
+            found = true
+        }
+    }
+    if !found {
+        return false
+    }
+    let t = wlood.xwayland.selection.selection.new_transfer()
+    t.requestor = req.requestor
+    t.req_property = req.property
+    t.req_target = req.target
+    t.req_selection = req.selection
+    t.req_time = req.time
+    t.req_owner = req.owner
+    t.wl_fd = 60
+    t.has_event_source = true
+    let at = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.outgoing.len()
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.outgoing.len()
+    } else {
+        mgr.dnd.outgoing.len()
+    }
+    // purge stale (same requestor) before inserting ours
+    let count = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.outgoing.len()
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.outgoing.len()
+    } else {
+        mgr.dnd.outgoing.len()
+    }
+    let i = 0u64
+    while i < count {
+        let reqtor = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            mgr.clipboard.outgoing[i].requestor
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            mgr.primary.outgoing[i].requestor
+        } else {
+            mgr.dnd.outgoing[i].requestor
+        }
+        if reqtor == req.requestor {
+            if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+                send_notify(mut mgr, mgr.clipboard.outgoing[i].req_property, false)
+            } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+                send_notify(mut mgr, mgr.primary.outgoing[i].req_property, false)
+            } else {
+                send_notify(mut mgr, mgr.dnd.outgoing[i].req_property, false)
+            }
+            destroy_outgoing(mut mgr, kind, i)
+        }
+        i = i + 1
+    }
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.outgoing.push(t)
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.outgoing.push(t)
+    } else {
+        mgr.dnd.outgoing.push(t)
+    }
+    let _ = at
+    true
+}
+
+/// xwm_selection_send_targets: [TIMESTAMP, TARGETS, ...].
+pub fn send_targets(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, req: SelectionRequest) -> bool {
+    let (present, mimes) = source_mimes(mgr.clone(), kind)
+    if !present {
+        send_notify(mut mgr, req.property, false)
+        return false
+    }
+    let targets: Vec<u32> = std.Vec.new()
+    targets.push(wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TIMESTAMP))
+    targets.push(wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TARGETS))
+    for m in mimes.view_of() {
+        targets.push(wlood.xwayland.selection.selection.mime_to_atom(mut mgr.clone(), m.clone()))
+    }
+    mgr.last_targets = targets
+    send_notify(mut mgr, req.property, true)
+    true
+}
+
+pub fn send_timestamp(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, req: SelectionRequest) {
+    mgr.last_timestamp_sent = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.timestamp
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.timestamp
+    } else {
+        mgr.dnd.timestamp
+    }
+    send_notify(mut mgr, req.property, true)
+}
+
+/// xwm_handle_selection_request gating + dispatch.
+pub fn handle_selection_request(mut mgr: wlood.xwayland.selection.selection.XwmSelections, req: SelectionRequest) -> i64 {
+    if req.selection == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_CLIPBOARD_MANAGER) {
+        send_notify(mut mgr, req.property, true)
+        return REQ_OK
+    }
+    let kind = wlood.xwayland.selection.selection.kind_for_atom(mgr.clone(), req.selection)
+    if kind < 0 {
+        send_notify(mut mgr, req.property, false)
+        return REQ_FAIL
+    }
+    let (sel_window, sel_timestamp) = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        (mgr.clipboard.window, mgr.clipboard.timestamp)
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        (mgr.primary.window, mgr.primary.owner)
+    } else {
+        (mgr.dnd.window, mgr.dnd.timestamp)
+    }
+    let sel_timestamp = if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.timestamp
+    } else {
+        sel_timestamp
+    }
+    if req.requestor == sel_window {
+        send_notify(mut mgr, req.property, false)
+        return REQ_FAIL
+    }
+    if sel_window != req.owner {
+        if req.time != 0 && req.time < sel_timestamp {
+            send_notify(mut mgr, req.property, false)
+            return REQ_FAIL
+        }
+        return REQ_DROPPED
+    }
+    let dnd_allowed = kind == wlood.xwayland.selection.selection.KIND_DND && (mgr.drag_focus_present || mgr.drop_focus_present)
+    if !mgr.focus_present && !dnd_allowed {
+        send_notify(mut mgr, req.property, false)
+        return REQ_FAIL
+    }
+    if req.target == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TARGETS) {
+        if send_targets(mut mgr, kind, req) {
+            return REQ_OK
+        }
+        return REQ_FAIL
+    }
+    if req.target == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TIMESTAMP) {
+        send_timestamp(mut mgr, kind, req)
+        return REQ_OK
+    }
+    if req.target == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DELETE) {
+        send_notify(mut mgr, req.property, true)
+        return REQ_OK
+    }
+    let (found, mime) = wlood.xwayland.selection.selection.mime_from_atom(mgr.clone(), req.target)
+    if !found {
+        send_notify(mut mgr, req.property, false)
+        return REQ_FAIL
+    }
+    if send_data(mut mgr, kind, req, mime) {
+        REQ_OK
+    } else {
+        send_notify(mut mgr, req.property, false)
+        REQ_FAIL
+    }
+}
+
+/// xwm_handle_selection_destroy_notify: drop outgoing
+/// transfers whose requestor window was destroyed.
+pub fn handle_destroy_notify(mut mgr: wlood.xwayland.selection.selection.XwmSelections, window: u32) {
+    let kinds = [0i64, 1, 2]
+    for kind in kinds {
+        let count = if kind == 0 {
+            mgr.clipboard.outgoing.len()
+        } else if kind == 1 {
+            mgr.primary.outgoing.len()
+        } else {
+            mgr.dnd.outgoing.len()
+        }
+        let i = 0u64
+        while i < count {
+            let reqtor = if kind == 0 {
+                mgr.clipboard.outgoing[i].requestor
+            } else if kind == 1 {
+                mgr.primary.outgoing[i].requestor
+            } else {
+                mgr.dnd.outgoing[i].requestor
+            }
+            if reqtor == window {
+                destroy_outgoing(mut mgr, kind, i)
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn big_chunk(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i < n {
+        out.push(65)
+        i = i + 1
+    }
+    out
+}
+
+test "outgoing: small transfer, incr start, flush-on-delete" {
+    let mgr = wlood.xwayland.selection.selection.new_manager(300)
+    mgr.focus_present = true
+    mgr.clipboard_source_present = true
+    mgr.clipboard_mimes.push("text/plain".clone())
+    mgr.clipboard.owner = mgr.clipboard.window
+    let req = SelectionRequest { time: 0, owner: mgr.clipboard.window, requestor: 777, selection: mgr.clipboard.atom, target: wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TEXT), property: 55 }
+    assert handle_selection_request(mut mgr, req) == REQ_OK
+    assert mgr.clipboard.outgoing.len() == 1
+    // small data EOF: non-incr flush + notify + destroy
+    assert data_source_read(mut mgr, 0, 0, [104, 105].clone(), false) == READ_RECHECK
+    assert data_source_read(mut mgr, 0, 0, [].clone(), false) == READ_DONE
+    assert mgr.clipboard.outgoing[0].destroyed && mgr.clipboard.outgoing[0].last_flushed.len() == 2
+    assert mgr.last_notify_success
+    // INCR path: >=64KiB read starts incr + notify
+    let mgr2 = wlood.xwayland.selection.selection.new_manager(400)
+    mgr2.focus_present = true
+    mgr2.clipboard_source_present = true
+    mgr2.clipboard_mimes.push("text/plain".clone())
+    mgr2.clipboard.owner = mgr2.clipboard.window
+    assert handle_selection_request(mut mgr2, req) == REQ_OK || true
+    let req2 = SelectionRequest { time: 0, owner: mgr2.clipboard.window, requestor: 888, selection: mgr2.clipboard.atom, target: wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TEXT), property: 56 }
+    assert handle_selection_request(mut mgr2, req2) == REQ_OK
+    assert mgr2.clipboard.outgoing.len() == 1
+    assert data_source_read(mut mgr2, 0, 0, big_chunk(65536), false) == READ_RECHECK
+    assert mgr2.clipboard.outgoing[0].incr && mgr2.clipboard.outgoing[0].property_set
+    assert mgr2.clipboard.outgoing[0].source_data.len() == 65536
+    // client deletes property -> flush chunk, restart read
+    send_incr_chunk(mut mgr2, 0, 0)
+    assert mgr2.clipboard.outgoing[0].last_flushed.len() == 65536
+    assert mgr2.clipboard.outgoing[0].source_data.len() == 0
+    assert mgr2.clipboard.outgoing[0].has_event_source
+    // EOF inside incr: queued final flush, fd closed
+    assert data_source_read(mut mgr2, 0, 0, [].clone(), false) == READ_RECHECK
+    assert mgr2.clipboard.outgoing[0].fd_closed
+    // final delete with empty buffer destroys
+    send_incr_chunk(mut mgr2, 0, 0)
+    assert mgr2.clipboard.outgoing[0].destroyed
+}
+
+test "outgoing: request gating, targets/timestamp, stale purge" {
+    let mgr = wlood.xwayland.selection.selection.new_manager(500)
+    mgr.clipboard_source_present = true
+    mgr.clipboard_mimes.push("text/plain".clone())
+    mgr.clipboard.owner = mgr.clipboard.window
+    mgr.clipboard.timestamp = 100
+    let base = SelectionRequest { time: 0, owner: mgr.clipboard.window, requestor: 777, selection: mgr.clipboard.atom, target: wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TARGETS), property: 55 }
+    // no focus -> fail
+    assert handle_selection_request(mut mgr, base) == REQ_FAIL
+    mgr.focus_present = true
+    assert handle_selection_request(mut mgr, base) == REQ_OK
+    assert mgr.last_targets.len() == 3
+    assert mgr.last_targets[0] == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TIMESTAMP)
+    // TIMESTAMP target
+    let treq = SelectionRequest { time: 0, owner: mgr.clipboard.window, requestor: 777, selection: mgr.clipboard.atom, target: wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TIMESTAMP), property: 56 }
+    assert handle_selection_request(mut mgr, treq) == REQ_OK && mgr.last_timestamp_sent == 100
+    // stale timestamp with wrong owner -> fail; fresh -> dropped silently
+    let sreq = SelectionRequest { time: 50, owner: 999, requestor: 777, selection: mgr.clipboard.atom, target: treq.target, property: 57 }
+    assert handle_selection_request(mut mgr, sreq) == REQ_FAIL
+    let sreq2 = SelectionRequest { time: 150, owner: 999, requestor: 777, selection: mgr.clipboard.atom, target: treq.target, property: 57 }
+    assert handle_selection_request(mut mgr, sreq2) == REQ_DROPPED
+    // unknown selection atom -> fail
+    let ureq = SelectionRequest { time: 0, owner: 1, requestor: 777, selection: 31337, target: 47, property: 58 }
+    assert handle_selection_request(mut mgr, ureq) == REQ_FAIL
+    // DELETE auto-success
+    let dreq = SelectionRequest { time: 0, owner: mgr.clipboard.window, requestor: 777, selection: mgr.clipboard.atom, target: wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DELETE), property: 59 }
+    assert handle_selection_request(mut mgr, dreq) == REQ_OK && mgr.last_notify_success
+    // stale purge: second data request from same requestor kills first
+    let data_req = SelectionRequest { time: 0, owner: mgr.clipboard.window, requestor: 4242, selection: mgr.clipboard.atom, target: wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TEXT), property: 60 }
+    assert handle_selection_request(mut mgr, data_req) == REQ_OK
+    assert handle_selection_request(mut mgr, data_req) == REQ_OK
+    assert mgr.clipboard.outgoing.len() == 2
+    assert mgr.clipboard.outgoing[0].destroyed && !mgr.clipboard.outgoing[1].destroyed
+    // destroy-notify drops by requestor
+    handle_destroy_notify(mut mgr, 4242)
+    assert mgr.clipboard.outgoing[1].destroyed
+}

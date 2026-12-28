@@ -1,0 +1,151 @@
+/// Converted from wlroots `examples/scene-graph.c`: scene-
+/// graph compositor stacking new surfaces at a growing
+/// offset, each with a 3px grey border rect behind the
+/// surface buffer (border pos+0, buffer pos+3, border size
+/// surface+2*3 set on commit). Scene state lives in the
+/// ported wlood.types.scene.wlr_scene module.
+namespace wlood.examples.scene_graph
+
+pub const BORDER_WIDTH: i64 = 3
+pub const SURFACE_STEP: i64 = 50
+pub const BORDER_COLOR: u32 = 0x7f7f7fffu32
+
+@derive(Copy)
+pub struct SurfaceEntry {
+    pub id: u64,
+    pub border_idx: u64,
+    pub buffer_idx: u64,
+    pub pos: i64,
+    pub ext_w: i64,
+    pub ext_h: i64,
+    pub size_zero_requested: bool,
+}
+
+pub struct Server {
+    pub scene: wlood.types.scene.wlr_scene.Scene,
+    pub surface_offset: i64,
+    pub surfaces: Vec<SurfaceEntry>,
+    pub frame_commits: u64,
+}
+
+pub fn new_server(bg: u32) -> Server {
+    Server {
+        scene: wlood.types.scene.wlr_scene.create_scene(bg),
+        surface_offset: 0, surfaces: std.Vec.new(), frame_commits: 0,
+    }
+}
+
+fn find_entry(s: Server, id: u64) -> i64 {
+    let i = 0u64
+    while i < s.surfaces.len() {
+        if s.surfaces[i].id == id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// server_handle_new_surface: border rect first (0x0 until
+/// commit), then the surface buffer node at pos+border.
+pub fn handle_new_surface(mut srv: Server, id: u64, w: i64, h: i64) -> bool {
+    if find_entry(srv, id) >= 0 {
+        return false
+    }
+    let pos = srv.surface_offset
+    srv.surface_offset = pos + SURFACE_STEP
+    let root = srv.scene.root
+    let border = wlood.types.scene.wlr_scene.add_rect(mut srv.scene, root, pos, pos, 0, 0, BORDER_COLOR)
+    let pixels: Vec<u32> = std.Vec.new()
+    let n = 0i64
+    while n < w * h {
+        pixels.push(0xffffffffu32)
+        n = n + 1
+    }
+    let node = wlood.types.scene.wlr_scene.add_buffer(mut srv.scene, root, pos + BORDER_WIDTH, pos + BORDER_WIDTH, move pixels, w, h, 0.0)
+    srv.surfaces.push(SurfaceEntry {
+        id, border_idx: border, buffer_idx: node, pos,
+        ext_w: w, ext_h: h, size_zero_requested: false,
+    })
+    true
+}
+
+/// surface_handle_commit: border grows to surface + 2*border;
+/// initial toplevel commit requests size (0,0).
+pub fn surface_commit(mut srv: Server, id: u64, w: i64, h: i64, is_toplevel_initial: bool) -> bool {
+    let idx = find_entry(srv, id)
+    if idx < 0 {
+        return false
+    }
+    let i = idx.to_u64()
+    let border = srv.surfaces[i].border_idx
+    srv.scene.nodes[border].w = w + 2 * BORDER_WIDTH
+    srv.scene.nodes[border].h = h + 2 * BORDER_WIDTH
+    wlood.types.scene.wlr_scene.touch_node(mut srv.scene, border)
+    srv.surfaces[i].ext_w = w
+    srv.surfaces[i].ext_h = h
+    if is_toplevel_initial {
+        srv.surfaces[i].size_zero_requested = true
+    }
+    true
+}
+
+pub fn surface_destroy(mut srv: Server, id: u64) -> bool {
+    let idx = find_entry(srv, id)
+    if idx < 0 {
+        return false
+    }
+    let i = idx.to_u64()
+    let buf = srv.surfaces[i].buffer_idx
+    let border = srv.surfaces[i].border_idx
+    wlood.types.scene.wlr_scene.destroy_node(mut srv.scene, buf)
+    wlood.types.scene.wlr_scene.destroy_node(mut srv.scene, border)
+    let kept: Vec<SurfaceEntry> = std.Vec.new()
+    let j = 0u64
+    while j < srv.surfaces.len() {
+        if srv.surfaces[j].id != id {
+            kept.push(srv.surfaces[j])
+        }
+        j = j + 1
+    }
+    srv.surfaces = kept
+    true
+}
+
+/// output frame: commit scene output (damage render here).
+pub fn output_frame(mut srv: Server, mut frame: wlood.types.scene.wlr_scene.Frame) -> bool {
+    let dmg = wlood.types.scene.wlr_scene.render(mut srv.scene, mut frame)
+    if wlood.util.region.is_empty(dmg) {
+        return false
+    }
+    srv.frame_commits = srv.frame_commits + 1
+    true
+}
+
+test "scene-graph: stacking offsets, border size, destroy" {
+    provide { std.os.Libc } {
+        let srv = new_server(0xff202020u32)
+        assert handle_new_surface(mut srv, 1, 100, 80)
+        assert handle_new_surface(mut srv, 2, 50, 60)
+        assert handle_new_surface(mut srv, 3, 10, 10)
+        assert !handle_new_surface(mut srv, 2, 5, 5)
+        assert srv.surface_offset == 150
+        assert srv.surfaces[0].pos == 0 && srv.surfaces[1].pos == 50 && srv.surfaces[2].pos == 100
+        let (bx, by) = wlood.types.scene.wlr_scene.abs_pos(srv.scene, srv.surfaces[1].buffer_idx)
+        assert bx == 53 && by == 53
+        assert surface_commit(mut srv, 2, 50, 60, true)
+        let bi = srv.surfaces[1].border_idx
+        assert srv.scene.nodes[bi].w == 56 && srv.scene.nodes[bi].h == 66
+        assert srv.surfaces[1].size_zero_requested
+        assert surface_destroy(mut srv, 2)
+        assert srv.surfaces.len() == 2
+        assert find_entry(srv, 2) == -1
+        assert surface_commit(mut srv, 1, 100, 80, false)
+        let f = wlood.types.scene.wlr_scene.new_frame(300, 300, 0xff202020u32)
+        assert output_frame(mut srv, mut f)
+        // surface 1 texel at (3,3) painted white, border pixel (0,0) grey
+        assert f.pixels[(3u64 * 300 + 3)] == 0xffffffffu32
+        assert f.pixels[0] == BORDER_COLOR
+        assert srv.frame_commits == 1
+    }
+}

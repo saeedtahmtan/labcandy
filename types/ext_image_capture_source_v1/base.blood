@@ -1,0 +1,203 @@
+/// Converted from wlroots `types/ext_image_capture_source_v1/base.c`:
+/// the shared ext_image_capture_source_v1 base object: resource
+/// list, destroyed/constraints_update/frame signal flags (flushed
+/// by the owning source), cursor sub-state, and constraint
+/// derivation from a swapchain (single shm format, dmabuf formats
+/// from the swapchain format plus ARGB8888/XRGB8888 fallbacks from
+/// the renderer's render formats when dmabuf is available).
+namespace wlood.types.ext_image_capture_source_v1.base
+
+pub const KIND_GENERIC: i64 = 0
+pub const KIND_OUTPUT: i64 = 1
+pub const KIND_OUTPUT_CURSOR: i64 = 2
+pub const KIND_SCENE: i64 = 3
+
+pub const DRM_FORMAT_INVALID: u32 = 0
+
+pub struct CursorState {
+    pub entered: bool,
+    pub x: i64,
+    pub y: i64,
+    pub hotspot_x: i64,
+    pub hotspot_y: i64,
+    pub update_pending: bool,
+}
+
+pub struct Source {
+    pub kind: i64,
+    pub width: i64,
+    pub height: i64,
+    pub shm_formats: Vec<u32>,
+    pub dmabuf_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub dmabuf_device: u64,
+    pub resources: Vec<u64>,
+    pub destroyed: bool,
+    pub constraints_pending: bool,
+    pub frame_pending: bool,
+    pub cursor: CursorState,
+}
+
+fn blank_cursor() -> CursorState {
+    CursorState { entered: false, x: 0, y: 0, hotspot_x: 0, hotspot_y: 0, update_pending: false }
+}
+
+/// wlr_ext_image_capture_source_v1_init.
+pub fn init_source(kind: i64) -> Source {
+    Source {
+        kind, width: 0, height: 0, shm_formats: std.Vec.new(),
+        dmabuf_formats: wlood.render.drm_format_set.new_set(),
+        dmabuf_device: 0, resources: std.Vec.new(), destroyed: false,
+        constraints_pending: false, frame_pending: false, cursor: blank_cursor(),
+    }
+}
+
+pub fn new_source(kind: i64) -> Source {
+    init_source(kind)
+}
+
+pub fn clone_source(s: Source) -> Source {
+    Source {
+        kind: s.kind, width: s.width, height: s.height,
+        shm_formats: s.shm_formats.clone(),
+        dmabuf_formats: wlood.render.drm_format_set.set_copy(s.dmabuf_formats),
+        dmabuf_device: s.dmabuf_device, resources: s.resources.clone(),
+        destroyed: s.destroyed, constraints_pending: s.constraints_pending,
+        frame_pending: s.frame_pending,
+        cursor: CursorState {
+            entered: s.cursor.entered, x: s.cursor.x, y: s.cursor.y,
+            hotspot_x: s.cursor.hotspot_x, hotspot_y: s.cursor.hotspot_y,
+            update_pending: s.cursor.update_pending,
+        },
+    }
+}
+
+/// wlr_ext_image_capture_source_v1_create_resource. With
+/// `valid == false` (C passes a NULL source) the resource is inert:
+/// it is not tracked and always succeeds.
+pub fn create_resource(mut s: Source, client_id: u64, valid: bool) -> bool {
+    if !valid {
+        return true
+    }
+    if s.destroyed {
+        return false
+    }
+    s.resources.push(client_id)
+    true
+}
+
+/// wlr_ext_image_capture_source_v1_finish: resources made inert,
+/// formats freed, destroyed flag set.
+pub fn finish_source(mut s: Source) {
+    s.destroyed = true
+    s.resources = std.Vec.new()
+    s.shm_formats = std.Vec.new()
+    s.dmabuf_formats = wlood.render.drm_format_set.new_set()
+    s.constraints_pending = false
+    s.frame_pending = false
+}
+
+fn add_format_all(mut set: wlood.render.drm_format_set.DrmFormatSet, fmt: wlood.render.drm_format_set.DrmFormat) {
+    let owned = wlood.render.drm_format_set.format_copy(fmt)
+    let mods = owned.modifiers.clone()
+    let i = 0u64
+    while i < mods.len() {
+        wlood.render.drm_format_set.set_add(mut set, owned.format, mods[i])
+        i = i + 1
+    }
+    if mods.len() == 0 {
+        // A format with no modifiers is still recorded (implicit).
+        let have = wlood.render.drm_format_set.set_has(set, owned.format, 0)
+        if !have {
+            let _added = wlood.render.drm_format_set.set_add(mut set, owned.format, 0)
+        }
+    }
+}
+
+/// wlr_ext_image_capture_source_v1_set_constraints_from_swapchain.
+/// `shm_format == DRM_FORMAT_INVALID` leaves previous shm formats;
+/// dmabuf constraints are only rebuilt when `dmabuf_capable`.
+pub fn set_constraints_from_swapchain(mut s: Source, width: i64, height: i64, shm_format: u32, dmabuf_capable: bool, dmabuf_device: u64, swapchain_format: wlood.render.drm_format_set.DrmFormat, render_formats: wlood.render.drm_format_set.DrmFormatSet) -> bool {
+    s.width = width
+    s.height = height
+    if shm_format != DRM_FORMAT_INVALID {
+        s.shm_formats = std.Vec.new()
+        s.shm_formats.push(shm_format)
+    }
+    if dmabuf_capable {
+        s.dmabuf_device = dmabuf_device
+        s.dmabuf_formats = wlood.render.drm_format_set.new_set()
+        add_format_all(mut s.dmabuf_formats, swapchain_format)
+        let fallbacks: Vec<u32> = std.Vec.new()
+        fallbacks.push(wlood.render.drm_fourcc.ARGB8888)
+        fallbacks.push(wlood.render.drm_fourcc.XRGB8888)
+        for fb in fallbacks.view_of() {
+            if fb == swapchain_format.format {
+                continue
+            }
+            let (found, fmt) = wlood.render.drm_format_set.set_get(render_formats, fb)
+            if found {
+                add_format_all(mut s.dmabuf_formats, fmt)
+            }
+        }
+    }
+    s.constraints_pending = true
+    true
+}
+
+pub fn consume_constraints_update(mut s: Source) -> bool {
+    let was = s.constraints_pending
+    s.constraints_pending = false
+    was
+}
+
+pub fn signal_frame(mut s: Source) {
+    s.frame_pending = true
+}
+
+pub fn consume_frame(mut s: Source) -> bool {
+    let was = s.frame_pending
+    s.frame_pending = false
+    was
+}
+
+// --- cursor sub-object (wlr_ext_image_capture_source_v1_cursor_*) ---
+
+/// cursor update signal: stores state and marks update_pending.
+pub fn cursor_update(mut s: Source, entered: bool, x: i64, y: i64, hotspot_x: i64, hotspot_y: i64) {
+    s.cursor.entered = entered
+    s.cursor.x = x
+    s.cursor.y = y
+    s.cursor.hotspot_x = hotspot_x
+    s.cursor.hotspot_y = hotspot_y
+    s.cursor.update_pending = true
+}
+
+pub fn consume_cursor_update(mut s: Source) -> bool {
+    let was = s.cursor.update_pending
+    s.cursor.update_pending = false
+    was
+}
+
+test "ext image capture base: resources, constraints, cursor" {
+    let s = new_source(KIND_GENERIC)
+    assert create_resource(mut s, 10, true)
+    assert create_resource(mut s, 11, false) && s.resources.len() == 1
+    let swap_fmt = wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.ARGB8888)
+    let render = wlood.render.drm_format_set.new_set()
+    wlood.render.drm_format_set.set_add(mut render, wlood.render.drm_fourcc.ARGB8888, 7)
+    wlood.render.drm_format_set.set_add(mut render, wlood.render.drm_fourcc.XRGB8888, 9)
+    assert set_constraints_from_swapchain(mut s, 800, 600, wlood.render.drm_fourcc.ARGB8888, true, 42, swap_fmt, render)
+    assert s.width == 800 && s.height == 600 && s.shm_formats.len() == 1
+    assert s.dmabuf_device == 42 && s.dmabuf_formats.formats.len() == 2
+    assert wlood.render.drm_format_set.set_has(s.dmabuf_formats, wlood.render.drm_fourcc.XRGB8888, 9u64)
+    assert consume_constraints_update(mut s) && !consume_constraints_update(mut s)
+    signal_frame(mut s)
+    assert consume_frame(mut s) && !consume_frame(mut s)
+    cursor_update(mut s, true, 5, 6, 1, 2)
+    assert s.cursor.entered && s.cursor.x == 5 && consume_cursor_update(mut s)
+    let c = clone_source(s)
+    assert c.width == 800 && c.shm_formats.len() == 1 && c.resources.len() == 1
+    finish_source(mut s)
+    assert s.destroyed && s.resources.len() == 0 && s.dmabuf_formats.formats.len() == 0
+    assert !create_resource(mut s, 12, true)
+}

@@ -1,0 +1,171 @@
+/// Converted from wlroots `examples/output-layout.c`: a
+/// 128x128 cat texture bouncing inside an output layout.
+/// animate_cat samples the four corners (+128 offsets,
+/// faithful to C) via wlr_output_layout_output_at and flips
+/// velocity components on collision (full loss resets to the
+/// output origin +20); arrow keys adjust velocity by 75,
+/// Escape terminates. Layout queries use the ported
+/// wlood.types.wlr_output_layout module.
+namespace wlood.examples.output_layout
+
+pub const CAT_SIZE: i64 = 128
+pub const KEY_DELTA: f64 = 75.0
+pub const KEY_ESCAPE: i64 = 0xff1b
+pub const KEY_LEFT: i64 = 0xff51
+pub const KEY_RIGHT: i64 = 0xff53
+pub const KEY_UP: i64 = 0xff52
+pub const KEY_DOWN: i64 = 0xff54
+
+pub struct SampleState {
+    pub layout: wlood.types.wlr_output_layout.OutputLayout,
+    pub x_offs: f64,
+    pub y_offs: f64,
+    pub x_vel: f64,
+    pub y_vel: f64,
+    pub last_ms: i64,
+    pub terminated: bool,
+}
+
+pub fn new_state() -> SampleState {
+    SampleState {
+        layout: wlood.types.wlr_output_layout.create_layout(),
+        x_offs: 0.0, y_offs: 0.0, x_vel: 500.0, y_vel: 500.0,
+        last_ms: 0, terminated: false,
+    }
+}
+
+pub fn add_output_auto(mut s: SampleState, move output: wlood.types.output.output.Output) {
+    wlood.types.wlr_output_layout.add_auto(mut s.layout, move output)
+}
+
+pub fn add_output_at(mut s: SampleState, move output: wlood.types.output.output.Output, x: i64, y: i64) {
+    wlood.types.wlr_output_layout.add(mut s.layout, move output, x, y)
+}
+
+pub fn remove_output(mut s: SampleState, name: str) {
+    wlood.types.wlr_output_layout.remove(mut s.layout, name)
+}
+
+fn fabsf(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+/// animate_cat for `output_name` at frame time now_ms.
+/// Returns the cat's local box on that output when visible.
+pub fn animate_cat(mut s: SampleState, output_name: str, now_ms: i64) -> (bool, f64, f64) {
+    let mut_ms = (now_ms - s.last_ms).to_f64()
+    let secs = mut_ms / 1000.0
+    if secs > 0.1 {
+        secs = 0.0
+    }
+    let sz = CAT_SIZE.to_f64()
+    let (ur, _) = wlood.types.wlr_output_layout.output_at(s.layout, s.x_offs + sz, s.y_offs)
+    let (ul, _) = wlood.types.wlr_output_layout.output_at(s.layout, s.x_offs, s.y_offs)
+    let (ll, _) = wlood.types.wlr_output_layout.output_at(s.layout, s.x_offs, s.y_offs + sz)
+    let (lr, _) = wlood.types.wlr_output_layout.output_at(s.layout, s.x_offs + sz, s.y_offs + sz)
+    let ur_c = !ur
+    let ul_c = !ul
+    let ll_c = !ll
+    let lr_c = !lr
+    if ur_c && ul_c && ll_c && lr_c {
+        let b = wlood.types.wlr_output_layout.get_box(s.layout, output_name)
+        s.x_offs = b.x.to_f64() + 20.0
+        s.y_offs = b.y.to_f64() + 20.0
+    } else if ur_c && ul_c {
+        s.y_vel = fabsf(s.y_vel)
+    } else if lr_c && ll_c {
+        s.y_vel = -fabsf(s.y_vel)
+    } else if ll_c && ul_c {
+        s.x_vel = fabsf(s.x_vel)
+    } else if ur_c && lr_c {
+        s.x_vel = -fabsf(s.x_vel)
+    } else {
+        if ur_c || lr_c {
+            s.x_vel = -fabsf(s.x_vel)
+        }
+        if ul_c || ll_c {
+            s.x_vel = fabsf(s.x_vel)
+        }
+        if ul_c || ur_c {
+            s.y_vel = fabsf(s.y_vel)
+        }
+        if ll_c || lr_c {
+            s.y_vel = -fabsf(s.y_vel)
+        }
+    }
+    s.x_offs = s.x_offs + s.x_vel * secs
+    s.y_offs = s.y_offs + s.y_vel * secs
+    s.last_ms = now_ms
+    let cat = wlood.util.box.Box {
+        x: s.x_offs.to_i64(), y: s.y_offs.to_i64(), width: CAT_SIZE, height: CAT_SIZE,
+    }
+    if wlood.types.wlr_output_layout.intersects(s.layout, output_name, cat) {
+        let (lx, ly) = wlood.types.wlr_output_layout.output_coords(s.layout, output_name, s.x_offs, s.y_offs)
+        return (true, lx, ly)
+    }
+    (false, s.x_offs, s.y_offs)
+}
+
+pub fn update_velocities(mut s: SampleState, x_diff: f64, y_diff: f64) {
+    s.x_vel = s.x_vel + x_diff
+    s.y_vel = s.y_vel + y_diff
+}
+
+/// keyboard_key_notify: Escape quits; arrows (pressed) nudge velocity.
+pub fn key_event(mut s: SampleState, keysym: i64, pressed: bool) {
+    if keysym == KEY_ESCAPE {
+        s.terminated = true
+    }
+    if pressed {
+        if keysym == KEY_LEFT {
+            update_velocities(mut s, -KEY_DELTA, 0.0)
+        } else if keysym == KEY_RIGHT {
+            update_velocities(mut s, KEY_DELTA, 0.0)
+        } else if keysym == KEY_UP {
+            update_velocities(mut s, 0.0, -KEY_DELTA)
+        } else if keysym == KEY_DOWN {
+            update_velocities(mut s, 0.0, KEY_DELTA)
+        }
+    }
+}
+
+test "output-layout: bounce, reset, keys" {
+    provide { std.os.Libc } {
+        let s = new_state()
+        let a = wlood.types.output.output.new_output("A")
+        wlood.types.output.output.set_custom_mode(mut a, 1920, 1080, 60000)
+        add_output_at(mut s, move a, 0, 0)
+        // free flight: 16ms at vel 500 -> +8px each axis
+        let (vis, lx, ly) = animate_cat(mut s, "A", 16)
+        assert vis && lx > 7.9 && lx < 8.1 && ly > 7.9 && ly < 8.1
+        // long stall (>0.1s) pauses animation (VT switch guard)
+        let (vis2, lx2, _) = animate_cat(mut s, "A", 5000)
+        assert vis2 && lx2 > 7.9 && lx2 < 8.1
+        // right-edge collision: corners at x+128 off-output flip x_vel
+        s.x_offs = 1850.0
+        s.y_offs = 100.0
+        s.x_vel = 500.0
+        s.last_ms = 5000
+        let _r = animate_cat(mut s, "A", 5016)
+        assert s.x_vel == -500.0
+        // bottom-edge collision flips y_vel negative
+        s.x_offs = 100.0
+        s.y_offs = 1000.0
+        s.y_vel = 500.0
+        s.last_ms = 5016
+        let _r2 = animate_cat(mut s, "A", 5032)
+        assert s.y_vel == -500.0
+        // fully lost cat resets to output origin + 20
+        s.x_offs = 9000.0
+        s.y_offs = 9000.0
+        s.last_ms = 5032
+        let (vis3, lx3, ly3) = animate_cat(mut s, "A", 5048)
+        assert vis3 && lx3 > 11.0 && lx3 < 13.0 && ly3 > 11.0 && ly3 < 13.0
+        key_event(mut s, KEY_LEFT, true)
+        assert s.x_vel == -575.0
+        key_event(mut s, KEY_DOWN, false)
+        assert s.y_vel == -500.0
+        key_event(mut s, KEY_ESCAPE, true)
+        assert s.terminated
+    }
+}

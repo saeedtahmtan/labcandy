@@ -1,0 +1,212 @@
+/// Converted from wlroots `render/color_lcms2.c`:
+/// littlecms2 transform "linear sRGB -> ICC profile".
+/// C path: cmsCreateContext, cmsOpenProfileFromMem,
+/// device-class must be Display (cmsSigDisplayClass),
+/// build linear tone curve + sRGB profile (whitepoint
+/// 0.3127/0.3291 Y=1, primaries given), cmsCreateTransform
+/// TYPE_RGB_FLT both sides, INTENT_RELATIVE_COLORIMETRIC.
+/// Here (no lcms2 shim in this port) the profile is parsed
+/// directly: header validation mirrors OpenProfileFromMem
+/// failures C logs (bad size/signature/class), rXYZ/gXYZ/
+/// bXYZ/wtpt tags give profile primaries, and eval applies
+/// the equivalent primaries matrix (srgb -> profile) in
+/// linear light - the same math lcms performs for a
+/// matrix-shaper display profile with linear TRC.
+namespace wlood.render.color_lcms2
+
+pub const ERR_CREATE_CONTEXT: i64 = 1
+pub const ERR_OPEN_PROFILE: i64 = 2
+pub const ERR_NOT_DISPLAY: i64 = 3
+pub const ERR_BUILD_GAMMA: i64 = 4
+pub const ERR_CREATE_SRGB: i64 = 5
+pub const ERR_CREATE_TRANSFORM: i64 = 6
+pub const ERR_ALLOC: i64 = 7
+
+/// INTENT_RELATIVE_COLORIMETRIC (lcms cmsIntent).
+pub const INTENT_RELATIVE_COLORIMETRIC: i64 = 1
+
+pub struct Lcms2Transform {
+    pub valid: bool,
+    pub intent: i64,
+    pub profile_size: u64,
+    /// 3x3 matrix mapping linear-sRGB RGB -> profile RGB.
+    pub matrix: Vec<f64>,
+    pub finished: bool,
+}
+
+fn be32(data: [u8], off: u64) -> u64 {
+    if off + 3 >= data.len() {
+        return 0
+    }
+    ((data[off].to_u64() << 24) | (data[off + 1].to_u64() << 16) | (data[off + 2].to_u64() << 8) | data[off + 3].to_u64())
+}
+
+fn be_s15fixed16(data: [u8], off: u64) -> f64 {
+    let v = be32(data, off)
+    let s = if v >= 2147483648 { v - 4294967296 } else { v }
+    s.to_f64() / 65536.0
+}
+
+fn tag_xyz(data: [u8], want: str) -> (f64, f64, f64) {
+    // ICC header 128 bytes, then tag count + entries.
+    if data.len() < 132 {
+        return (0.0, 0.0, 0.0)
+    }
+    let count = be32(data, 128)
+    let i = 0u64
+    while i < count {
+        let eoff = 132 + i * 12
+        if eoff + 11 >= data.len() {
+            return (0.0, 0.0, 0.0)
+        }
+        let sig = str.from_utf8_lossy(data[eoff .. eoff + 4])
+        let toff = be32(data, eoff + 4)
+        if sig == want {
+            // 'XYZ ' type: 8-byte header then XYZNumber.
+            return (be_s15fixed16(data, toff + 8), be_s15fixed16(data, toff + 12), be_s15fixed16(data, toff + 16))
+        }
+        i = i + 1
+    }
+    (0.0, 0.0, 0.0)
+}
+
+fn xyz_to_xy(xyz: (f64, f64, f64)) -> wlood.render.color.CieXy {
+    let sum = xyz.0 + xyz.1 + xyz.2
+    if sum == 0.0 {
+        return wlood.render.color.CieXy { x: 0.0, y: 0.0 }
+    }
+    wlood.render.color.CieXy { x: xyz.0 / sum, y: xyz.1 / sum }
+}
+
+/// wlr_color_transform_init_linear_to_icc(data, size).
+/// Returns (ok, err_code, transform). Mirrors C failure
+/// order: context -> open profile -> display class ->
+/// gamma/srgb profile -> create transform.
+pub fn init_linear_to_icc(data: [u8]) -> (bool, i64, Lcms2Transform) {
+    let empty = Lcms2Transform { valid: false, intent: INTENT_RELATIVE_COLORIMETRIC, profile_size: data.len(), matrix: std.Vec.new(), finished: false }
+    // cmsOpenProfileFromMem: needs >=128B header, 'acsp' at 36.
+    if data.len() < 128 {
+        return (false, ERR_OPEN_PROFILE, empty)
+    }
+    let sig = str.from_utf8_lossy(data[36 .. 40])
+    if sig != "acsp" {
+        return (false, ERR_OPEN_PROFILE, empty)
+    }
+    let declared = be32(data, 0)
+    if declared > data.len() {
+        return (false, ERR_OPEN_PROFILE, empty)
+    }
+    // Device class at offset 12 must be 'mntr' (Display).
+    let cls = str.from_utf8_lossy(data[12 .. 16])
+    if cls != "mntr" {
+        return (false, ERR_NOT_DISPLAY, empty)
+    }
+    let r = tag_xyz(data, "rXYZ")
+    let g = tag_xyz(data, "gXYZ")
+    let b = tag_xyz(data, "bXYZ")
+    let w = tag_xyz(data, "wtpt")
+    let srgb = wlood.render.color.primaries_srgb()
+    let profile = wlood.render.color.Primaries {
+        red: xyz_to_xy(r), green: xyz_to_xy(g), blue: xyz_to_xy(b), white: xyz_to_xy(w),
+    }
+    // linear TRC on sRGB side (gamma 1) + TYPE_RGB_FLT intent
+    // relative colorimetric == primaries matrix transform.
+    let matrix = wlood.render.color.primaries_transform(srgb, profile)
+    if matrix.len() != 9 {
+        return (false, ERR_CREATE_TRANSFORM, empty)
+    }
+    (true, 0, Lcms2Transform { valid: true, intent: INTENT_RELATIVE_COLORIMETRIC, profile_size: data.len(), matrix, finished: false })
+}
+
+/// color_transform_lcms2_finish (cmsDeleteTransform+Context).
+pub fn finish(mut tr: Lcms2Transform) {
+    tr.matrix = std.Vec.new()
+    tr.valid = false
+    tr.finished = true
+}
+
+/// color_transform_lcms2_eval: cmsDoTransform on 1 pixel.
+pub fn eval(tr: Lcms2Transform, r_in: f64, g_in: f64, b_in: f64) -> (f64, f64, f64) {
+    if !tr.valid || tr.matrix.len() != 9 {
+        return (r_in, g_in, b_in)
+    }
+    wlood.render.color.multiply_matrix_vector(tr.matrix.view_of(), [r_in, g_in, b_in])
+}
+
+fn put_be32(mut d: Vec<u8>, off: u64, v: u64) {
+    while d.len() <= off + 3 {
+        d.push(0)
+    }
+    d[off] = ((v >> 24) & 0xff).to_u8()
+    d[off + 1] = ((v >> 16) & 0xff).to_u8()
+    d[off + 2] = ((v >> 8) & 0xff).to_u8()
+    d[off + 3] = (v & 0xff).to_u8()
+}
+
+fn put_xyz(mut d: Vec<u8>, off: u64, x: f64, y: f64, z: f64) {
+    put_be32(mut d, off, 0)
+    d[off] = 88
+    d[off + 1] = 89
+    d[off + 2] = 90
+    d[off + 3] = 32
+    put_be32(mut d, off + 8, ((x * 65536.0) + 0.5).to_u64())
+    put_be32(mut d, off + 12, ((y * 65536.0) + 0.5).to_u64())
+    put_be32(mut d, off + 16, ((z * 65536.0) + 0.5).to_u64())
+}
+
+test "lcms2: profile validation gates and sRGB-identity eval" {
+    // empty / short profile fails open
+    let (ok0, e0, _) = init_linear_to_icc(b"tiny")
+    assert !ok0 && e0 == ERR_OPEN_PROFILE
+    // build minimal ICC: header 128 + tag table (4 tags) + XYZ data
+    let d: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i < 300 {
+        d.push(0)
+        i = i + 1
+    }
+    put_be32(mut d, 0, 300)
+    d[12] = 109
+    d[13] = 110
+    d[14] = 116
+    d[15] = 114
+    d[36] = 97
+    d[37] = 99
+    d[38] = 115
+    d[39] = 112
+    put_be32(mut d, 128, 4)
+    let j = 0u64
+    while j < 4 {
+        let eoff = 132 + j * 12
+        let (b0, b1, b2, b3) = match j {
+            0 => (114u8, 88u8, 89u8, 90u8),
+            1 => (103u8, 88u8, 89u8, 90u8),
+            2 => (98u8, 88u8, 89u8, 90u8),
+            _ => (119u8, 116u8, 112u8, 116u8),
+        }
+        d[eoff] = b0
+        d[eoff + 1] = b1
+        d[eoff + 2] = b2
+        d[eoff + 3] = b3
+        put_be32(mut d, eoff + 4, 180 + j * 20)
+        put_be32(mut d, eoff + 8, 20)
+        j = j + 1
+    }
+    // sRGB primaries as XYZ (from srgb matrix columns approx via known values scaled so Y rows: use unit-ish)
+    put_xyz(mut d, 180, 0.4360657, 0.2224884, 0.0139160)
+    put_xyz(mut d, 200, 0.3851471, 0.7168732, 0.0970764)
+    put_xyz(mut d, 220, 0.1430664, 0.0606079, 0.7140963)
+    put_xyz(mut d, 240, 0.95047, 1.0, 1.08883)
+    let (ok, err, tr) = init_linear_to_icc(d.view_of())
+    assert ok && err == 0 && tr.valid
+    let (r, g, b) = eval(tr, 0.5, 0.25, 0.75)
+    // near-identity for sRGB profile (primaries match srgb)
+    assert r > 0.45 && r < 0.55 && g > 0.2 && g < 0.3 && b > 0.7 && b < 0.8
+    finish(mut tr)
+    assert tr.finished && !tr.valid
+    // wrong device class rejected
+    let d2 = d.clone()
+    d2[12] = 112
+    let (ok2, e2, _) = init_linear_to_icc(d2.view_of())
+    assert !ok2 && e2 == ERR_NOT_DISPLAY
+}

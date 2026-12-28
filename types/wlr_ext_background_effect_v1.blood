@@ -1,0 +1,231 @@
+/// Converted from wlroots `types/wlr_ext_background_effect_v1.c`:
+/// one ext_background_effect_surface_v1 per wl_surface (a second
+/// is BACKGROUND_EFFECT_EXISTS); set_blur_region updates pending
+/// synced state (NULL/empty clears it) and is an error on an
+/// inert (surface-destroyed) object; commit moves pending to
+/// current. Manager capabilities are broadcast on bind and when
+/// changed via set_capability.
+namespace wlood.types.wlr_ext_background_effect_v1
+
+pub const VERSION: u32 = 1
+pub const CAP_BLUR: u32 = 1
+
+pub const ERR_BACKGROUND_EFFECT_EXISTS: i64 = 0
+pub const ERR_SURFACE_DESTROYED: i64 = 0
+
+pub const EV_CAPABILITIES: i64 = 1
+pub const EV_DESTROY: i64 = 2
+
+pub struct Event {
+    pub kind: i64,
+    pub surface_id: u64,
+    pub client_id: u64,
+    pub capabilities: u32,
+}
+
+pub struct SurfaceEffect {
+    pub surface_id: u64,
+    pub pending_blur: wlood.util.region.Region,
+    pub current_blur: wlood.util.region.Region,
+    pub inert: bool,
+    pub destroyed: bool,
+}
+
+fn clone_region(r: wlood.util.region.Region) -> wlood.util.region.Region {
+    let out: Vec<wlood.util.region.Rect> = std.Vec.new()
+    for q in r.rects.view_of() {
+        out.push(q)
+    }
+    wlood.util.region.Region { rects: out }
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub version: u32,
+    pub capabilities: u32,
+    pub clients: Vec<u64>,
+    pub surfaces: Vec<SurfaceEffect>,
+    pub events: Vec<Event>,
+}
+
+fn blank(kind: i64, surface_id: u64) -> Event {
+    Event { kind, surface_id, client_id: 0, capabilities: 0 }
+}
+
+pub fn new_manager(capabilities: u32) -> Manager {
+    new_manager_version(VERSION, capabilities)
+}
+
+pub fn create_manager(capabilities: u32) -> Manager {
+    new_manager(capabilities)
+}
+
+pub fn new_manager_version(version: u32, capabilities: u32) -> Manager {
+    let v = if version > VERSION { VERSION } else { version }
+    Manager {
+        valid: true, version: v, capabilities, clients: std.Vec.new(),
+        surfaces: std.Vec.new(), events: std.Vec.new(),
+    }
+}
+
+pub fn find(mgr: Manager, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.surfaces.len() {
+        if mgr.surfaces[i].surface_id == surface_id && !mgr.surfaces[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// manager_bind: register client and send capabilities.
+pub fn bind_client(mut mgr: Manager, client_id: u64) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    if !mgr.valid {
+        return out
+    }
+    mgr.clients.push(client_id)
+    let ev = blank(EV_CAPABILITIES, 0)
+    ev.client_id = client_id
+    ev.capabilities = mgr.capabilities
+    out.push(ev)
+    out
+}
+
+/// wlr_ext_background_effect_manager_v1_set_capability: no-op
+/// when unchanged; otherwise broadcast to every bound client.
+pub fn set_capability(mut mgr: Manager, capabilities: u32) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    if !mgr.valid || capabilities == mgr.capabilities {
+        return out
+    }
+    mgr.capabilities = capabilities
+    for c in mgr.clients.view_of() {
+        let ev = blank(EV_CAPABILITIES, 0)
+        ev.client_id = c
+        ev.capabilities = capabilities
+        out.push(ev)
+    }
+    out
+}
+
+/// get_background_effect: (error_code, index). A second object
+/// for the same surface is BACKGROUND_EFFECT_EXISTS.
+pub fn get_background_effect(mut mgr: Manager, surface_id: u64) -> (i64, u64) {
+    if !mgr.valid {
+        return (ERR_BACKGROUND_EFFECT_EXISTS, 0)
+    }
+    if find(mgr, surface_id) >= 0 && !mgr.surfaces[find(mgr, surface_id).to_u64()].inert {
+        return (ERR_BACKGROUND_EFFECT_EXISTS, 0)
+    }
+    let at = mgr.surfaces.len()
+    mgr.surfaces.push(SurfaceEffect {
+        surface_id, pending_blur: wlood.util.region.clear(),
+        current_blur: wlood.util.region.clear(), inert: false, destroyed: false,
+    })
+    (0, at)
+}
+
+/// surface_handle_set_blur_region: has_region == false models a
+/// NULL wl_region (clears pending).
+pub fn set_blur_region(mut mgr: Manager, idx: u64, has_region: bool, reg: wlood.util.region.Region) -> i64 {
+    if mgr.surfaces[idx].inert || mgr.surfaces[idx].destroyed {
+        return ERR_SURFACE_DESTROYED
+    }
+    if has_region {
+        mgr.surfaces[idx].pending_blur = clone_region(reg)
+    } else {
+        mgr.surfaces[idx].pending_blur = wlood.util.region.clear()
+    }
+    0
+}
+
+/// surface synced commit: pending -> current.
+pub fn on_commit(mut mgr: Manager, idx: u64) {
+    if mgr.surfaces[idx].inert || mgr.surfaces[idx].destroyed {
+        return
+    }
+    mgr.surfaces[idx].current_blur = clone_region(mgr.surfaces[idx].pending_blur)
+}
+
+/// wlr_ext_background_effect_v1_get_surface_state (current).
+pub fn current_blur(mgr: Manager, surface_id: u64) -> wlood.util.region.Region {
+    let idx = find(mgr, surface_id)
+    if idx < 0 {
+        return wlood.util.region.clear()
+    }
+    clone_region(mgr.surfaces[idx.to_u64()].current_blur)
+}
+
+/// Surface destroyed (addon destroy): object becomes inert.
+pub fn on_surface_destroyed(mut mgr: Manager, surface_id: u64) {
+    let idx = find(mgr, surface_id)
+    if idx >= 0 {
+        mgr.surfaces[idx.to_u64()].inert = true
+        mgr.surfaces[idx.to_u64()].destroyed = true
+    }
+}
+
+pub fn destroy_surface(mut mgr: Manager, idx: u64) {
+    if mgr.surfaces[idx].destroyed {
+        return
+    }
+    mgr.surfaces[idx].destroyed = true
+    mgr.surfaces[idx].inert = true
+    mgr.surfaces[idx].pending_blur = wlood.util.region.clear()
+    mgr.surfaces[idx].current_blur = wlood.util.region.clear()
+    let ev = blank(EV_DESTROY, mgr.surfaces[idx].surface_id)
+    mgr.events.push(ev)
+}
+
+pub fn drain_events(mut mgr: Manager) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    for e in mgr.events.view_of() {
+        out.push(Event { kind: e.kind, surface_id: e.surface_id, client_id: e.client_id, capabilities: e.capabilities })
+    }
+    mgr.events = std.Vec.new()
+    out
+}
+
+pub fn destroy_manager(mut mgr: Manager) {
+    mgr.valid = false
+    mgr.surfaces = std.Vec.new()
+    mgr.clients = std.Vec.new()
+}
+
+test "ext background effect: exists, blur pending/current, capabilities, inert" {
+    let mgr = new_manager(CAP_BLUR)
+    let bind = bind_client(mut mgr, 50)
+    assert bind.len() == 1 && bind[0].capabilities == CAP_BLUR && bind[0].client_id == 50
+    // unchanged capability: no broadcast; changed: one per client
+    assert set_capability(mut mgr, CAP_BLUR).len() == 0
+    let caps = set_capability(mut mgr, 0)
+    assert caps.len() == 1 && caps[0].capabilities == 0
+    let (e0, idx) = get_background_effect(mut mgr, 9)
+    assert e0 == 0
+    let (err, _) = get_background_effect(mut mgr, 9)
+    assert err == ERR_BACKGROUND_EFFECT_EXISTS
+    let reg = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 10, y0: 10, x1: 110, y1: 60 })
+    assert set_blur_region(mut mgr, idx, true, reg) == 0
+    assert wlood.util.region.is_empty(current_blur(mgr, 9))
+    on_commit(mut mgr, idx)
+    let cur = current_blur(mgr, 9)
+    assert !wlood.util.region.is_empty(cur)
+    let ext = wlood.util.region.extents(cur)
+    assert ext.x0 == 10 && ext.x1 == 110 && ext.y1 == 60
+    // NULL region clears pending; commit propagates the clear
+    assert set_blur_region(mut mgr, idx, false, wlood.util.region.clear()) == 0
+    on_commit(mut mgr, idx)
+    assert wlood.util.region.is_empty(current_blur(mgr, 9))
+    // inert after surface destruction
+    on_surface_destroyed(mut mgr, 9)
+    assert set_blur_region(mut mgr, idx, true, reg) == ERR_SURFACE_DESTROYED
+    let (e1, idx2) = get_background_effect(mut mgr, 10)
+    assert e1 == 0 && idx2 == 1
+    destroy_surface(mut mgr, idx2)
+    assert mgr.surfaces[idx2].destroyed
+    assert drain_events(mut mgr).len() == 1
+    destroy_manager(mut mgr)
+    assert !mgr.valid
+}

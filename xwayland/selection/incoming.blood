@@ -1,0 +1,472 @@
+/// Converted from wlroots `xwayland/selection/incoming.c`:
+/// receiving X11 selection data into a Wayland client —
+/// incoming transfer windows, INCR chunk draining
+/// (delete property to fetch the next chunk, write what
+/// arrived handling partial writes and premature client
+/// close), non-INCR replies written straight through,
+/// SelectionNotify handling (failure destroys the
+/// transfer, TARGETS requires keyboard focus else the
+/// clipboard is denied, duplicate notifies rejected),
+/// source_get_targets filtering (UTF8/TEXT specials;
+/// TARGETS/TIMESTAMP skipped; other atoms only when the
+/// atom name contains '/'), and the Xfixes selection
+/// notify (owner-none clears the Wayland selection for
+/// external owners, proxy ownership grabs the timestamp,
+/// otherwise a TARGETS conversion is requested).
+///
+/// Adaptations: property replies are passed in as data;
+/// writes take a `writable` byte budget modeling a
+/// partial write(2); "destroyed" transfers stay in the
+/// Vec marked destroyed. Wayland selection application
+/// is recorded on the manager (wayland_cleared_kind,
+/// last_targets via outgoing helpers, source mime lists).
+namespace wlood.xwayland.selection.incoming
+
+pub const WRITE_COMPLETE: i64 = 0
+pub const WRITE_RECHECK: i64 = 1
+pub const WRITE_DESTROYED: i64 = 2
+
+fn sel_kind(kind: i64) -> i64 {
+    kind
+}
+
+/// xwm_selection_transfer_create_incoming.
+pub fn create_incoming(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64) -> u64 {
+    let win = mgr.next_window
+    mgr.next_window = win + 1
+    let t = wlood.xwayland.selection.selection.new_transfer()
+    t.incoming_window = win
+    let at = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.incoming.len()
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.incoming.len()
+    } else {
+        mgr.dnd.incoming.len()
+    }
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.incoming.push(t)
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.incoming.push(t)
+    } else {
+        mgr.dnd.incoming.push(t)
+    }
+    at
+}
+
+pub fn find_incoming(mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, window: u32) -> i64 {
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        wlood.xwayland.selection.selection.find_incoming_by_window(mgr.clipboard.clone(), window)
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        wlood.xwayland.selection.selection.find_incoming_by_window(mgr.primary.clone(), window)
+    } else {
+        wlood.xwayland.selection.selection.find_incoming_by_window(mgr.dnd.clone(), window)
+    }
+}
+
+fn destroy_at(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, idx: u64) {
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        wlood.xwayland.selection.selection.destroy_incoming(mut mgr.clipboard, idx)
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        wlood.xwayland.selection.selection.destroy_incoming(mut mgr.primary, idx)
+    } else {
+        wlood.xwayland.selection.selection.destroy_incoming(mut mgr.dnd, idx)
+    }
+}
+
+fn transfer_write(mut t: wlood.xwayland.selection.selection.Transfer) -> bool {
+    t.incr
+}
+
+/// xwm_notify_ready_for_next_incr_chunk: delete the
+/// WL_SELECTION property, drop reply + event source.
+fn notify_ready(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, idx: u64) {
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        wlood.xwayland.selection.selection.transfer_destroy_property(mut mgr.clipboard.incoming[idx])
+        mgr.clipboard.incoming[idx].has_event_source = false
+        mgr.clipboard.incoming[idx].property_start = 0
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        wlood.xwayland.selection.selection.transfer_destroy_property(mut mgr.primary.incoming[idx])
+        mgr.primary.incoming[idx].has_event_source = false
+        mgr.primary.incoming[idx].property_start = 0
+    } else {
+        wlood.xwayland.selection.selection.transfer_destroy_property(mut mgr.dnd.incoming[idx])
+        mgr.dnd.incoming[idx].has_event_source = false
+        mgr.dnd.incoming[idx].property_start = 0
+    }
+}
+
+/// write_selection_property_to_wl_client core: write up
+/// to `budget` bytes from property_start; partial ->
+/// RECHECK (event source armed); complete + incr ->
+/// notify-ready; complete non-incr -> destroy.
+pub fn write_property(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, idx: u64, budget: u64) -> i64 {
+    let (start, total, incr, fd) = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        let t = mgr.clipboard.incoming[idx].clone()
+        (t.property_start, t.property.len(), t.incr, t.wl_fd)
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        let t = mgr.primary.incoming[idx].clone()
+        (t.property_start, t.property.len(), t.incr, t.wl_fd)
+    } else {
+        let t = mgr.dnd.incoming[idx].clone()
+        (t.property_start, t.property.len(), t.incr, t.wl_fd)
+    }
+    if fd < 0 {
+        destroy_at(mut mgr, kind, idx)
+        return WRITE_DESTROYED
+    }
+    let remainder = total - start
+    let n = if budget < remainder { budget } else { remainder }
+    if n < remainder {
+        if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            mgr.clipboard.incoming[idx].property_start = start + n
+            mgr.clipboard.incoming[idx].has_event_source = true
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            mgr.primary.incoming[idx].property_start = start + n
+            mgr.primary.incoming[idx].has_event_source = true
+        } else {
+            mgr.dnd.incoming[idx].property_start = start + n
+            mgr.dnd.incoming[idx].has_event_source = true
+        }
+        return WRITE_RECHECK
+    }
+    if incr {
+        notify_ready(mut mgr, kind, idx)
+        return WRITE_COMPLETE
+    }
+    destroy_at(mut mgr, kind, idx)
+    WRITE_DESTROYED
+}
+
+/// xwm_write_selection_property_to_wl_client entry:
+/// INCR transfer whose client already closed keeps
+/// draining the X11 side (notify-ready) without writing.
+pub fn write_to_client(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, idx: u64, budget: u64) -> i64 {
+    let (incr, fd) = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        (mgr.clipboard.incoming[idx].incr, mgr.clipboard.incoming[idx].wl_fd)
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        (mgr.primary.incoming[idx].incr, mgr.primary.incoming[idx].wl_fd)
+    } else {
+        (mgr.dnd.incoming[idx].incr, mgr.dnd.incoming[idx].wl_fd)
+    }
+    if incr && fd < 0 {
+        notify_ready(mut mgr, kind, idx)
+        return WRITE_COMPLETE
+    }
+    write_property(mut mgr, kind, idx, budget)
+}
+
+/// xwm_get_incr_chunk: a still-held reply means the X11
+/// client raced us (error, ignored); empty reply ends
+/// the incremental transfer (destroy).
+pub fn get_incr_chunk(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, idx: u64, property: Vec<u8>, has_reply: bool) -> bool {
+    let held = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.incoming[idx].has_property
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.incoming[idx].has_property
+    } else {
+        mgr.dnd.incoming[idx].has_property
+    }
+    if held {
+        return false
+    }
+    if !has_reply {
+        return false
+    }
+    let empty = property.len() == 0
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.incoming[idx].property = property.clone()
+        mgr.clipboard.incoming[idx].has_property = true
+        mgr.clipboard.incoming[idx].property_start = 0
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.incoming[idx].property = property.clone()
+        mgr.primary.incoming[idx].has_property = true
+        mgr.primary.incoming[idx].property_start = 0
+    } else {
+        mgr.dnd.incoming[idx].property = property.clone()
+        mgr.dnd.incoming[idx].has_property = true
+        mgr.dnd.incoming[idx].property_start = 0
+    }
+    if empty {
+        destroy_at(mut mgr, kind, idx)
+        return true
+    }
+    let _ = write_to_client(mut mgr, kind, idx, 18446744073709551615u64)
+    true
+}
+
+/// xwm_selection_transfer_get_data: INCR-typed reply
+/// switches to incremental mode and drops the reply;
+/// anything else is written through immediately.
+pub fn transfer_get_data(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, idx: u64, property_type: u32, property: Vec<u8>, has_reply: bool, budget: u64) -> bool {
+    if !has_reply {
+        return false
+    }
+    if property_type == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_INCR) {
+        if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            mgr.clipboard.incoming[idx].incr = true
+            wlood.xwayland.selection.selection.transfer_destroy_property(mut mgr.clipboard.incoming[idx])
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            mgr.primary.incoming[idx].incr = true
+            wlood.xwayland.selection.selection.transfer_destroy_property(mut mgr.primary.incoming[idx])
+        } else {
+            mgr.dnd.incoming[idx].incr = true
+            wlood.xwayland.selection.selection.transfer_destroy_property(mut mgr.dnd.incoming[idx])
+        }
+        return true
+    }
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.incoming[idx].property = property.clone()
+        mgr.clipboard.incoming[idx].has_property = true
+        mgr.clipboard.incoming[idx].property_start = 0
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.incoming[idx].property = property.clone()
+        mgr.primary.incoming[idx].has_property = true
+        mgr.primary.incoming[idx].property_start = 0
+    } else {
+        mgr.dnd.incoming[idx].property = property.clone()
+        mgr.dnd.incoming[idx].has_property = true
+        mgr.dnd.incoming[idx].property_start = 0
+    }
+    let _ = write_to_client(mut mgr, kind, idx, budget)
+    true
+}
+
+/// source_send: look the requested mime up in the
+/// source's parallel mime/atom arrays; unsupported mime
+/// or transfer failure closes the client fd. Returns
+/// (transfer index or -1, fd_closed).
+pub fn source_send(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, mime_types: Vec<str>, mime_atoms: Vec<u32>, requested: str, fd: i64) -> (i64, bool) {
+    let i = 0u64
+    let found = false
+    while i < mime_types.len() {
+        if mime_types[i] == requested {
+            found = true
+        }
+        i = i + 1
+    }
+    if !found || i > mime_atoms.len() {
+        return (-1, true)
+    }
+    let idx = create_incoming(mut mgr, kind)
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.incoming[idx].wl_fd = fd
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.incoming[idx].wl_fd = fd
+    } else {
+        mgr.dnd.incoming[idx].wl_fd = fd
+    }
+    (idx.to_i64(), false)
+}
+
+/// data_source_is_xwayland / primary equivalent: the
+/// source record carries its origin tag.
+pub fn source_is_xwayland(is_xwayland_source: bool) -> bool {
+    is_xwayland_source
+}
+
+/// source_get_targets filtering over TARGETS reply
+/// atoms with their server names. Returns parallel
+/// (mime_types, mime_atoms) keeping C's inclusion rules.
+pub fn filter_targets(atoms: Vec<u32>, atom_names: Vec<str>) -> (Vec<str>, Vec<u32>) {
+    let mimes: Vec<str> = std.Vec.new()
+    let kept: Vec<u32> = std.Vec.new()
+    let utf8 = wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_UTF8_STRING)
+    let text = wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TEXT)
+    let targets = wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TARGETS)
+    let timestamp = wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TIMESTAMP)
+    let i = 0u64
+    while i < atoms.len() {
+        let a = atoms[i]
+        if a == utf8 {
+            mimes.push("text/plain;charset=utf-8".clone())
+            kept.push(a)
+        } else if a == text {
+            mimes.push("text/plain".clone())
+            kept.push(a)
+        } else if a != targets && a != timestamp {
+            if name_contains_slash(atom_names, i) {
+                mimes.push(atom_names[i].clone())
+                kept.push(a)
+            }
+        }
+        i = i + 1
+    }
+    (mimes, kept)
+}
+
+fn name_contains_slash(names: Vec<str>, idx: u64) -> bool {
+    if idx >= names.len() {
+        return false
+    }
+    let bytes = std.bytes.of_str(names[idx].clone())
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 47 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// xwm_handle_selection_notify (target/property in,
+/// transfer plumbing): NONE property destroys the
+/// transfer on failure; TARGETS is denied without focus
+/// (recorded as -2) and otherwise fetches targets (-3);
+/// a data transfer with a live reply/incr duplicates.
+pub fn handle_selection_notify(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, requestor_window: u32, property: u32, target: u32) -> i64 {
+    if kind < 0 {
+        return 0
+    }
+    let tidx = find_incoming(mgr.clone(), kind, requestor_window)
+    if property == wlood.xwayland.selection.selection.ATOM_NONE {
+        if tidx >= 0 {
+            destroy_at(mut mgr, kind, tidx.to_u64())
+            return 1
+        }
+        return 0
+    }
+    if target == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TARGETS) {
+        if !mgr.focus_present {
+            return -2
+        }
+        return -3
+    }
+    if tidx >= 0 {
+        let (incr, held) = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            (mgr.clipboard.incoming[tidx.to_u64()].incr, mgr.clipboard.incoming[tidx.to_u64()].has_property)
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            (mgr.primary.incoming[tidx.to_u64()].incr, mgr.primary.incoming[tidx.to_u64()].has_property)
+        } else {
+            (mgr.dnd.incoming[tidx.to_u64()].incr, mgr.dnd.incoming[tidx.to_u64()].has_property)
+        }
+        if incr || held {
+            return -4
+        }
+        return 2
+    }
+    0
+}
+
+/// xwm_handle_xfixes_selection_notify: returns handled.
+/// Owner-none from an external owner clears the Wayland
+/// selection (clipboard/primary; dnd is a C TODO no-op);
+/// proxy ownership records the timestamp; any other
+/// owner sets conversion-requested (TARGETS fetch).
+pub fn handle_xfixes_notify(mut mgr: wlood.xwayland.selection.selection.XwmSelections, kind: i64, owner: u32, timestamp: u32) -> bool {
+    if kind < 0 {
+        return false
+    }
+    let (sel_window, sel_owner) = if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        (mgr.clipboard.window, mgr.clipboard.owner)
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        (mgr.primary.window, mgr.primary.owner)
+    } else {
+        (mgr.dnd.window, mgr.dnd.owner)
+    }
+    if owner == wlood.xwayland.selection.selection.ATOM_NONE {
+        if sel_owner != sel_window {
+            if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD || kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+                mgr.wayland_cleared_kind = kind
+                if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+                    mgr.clipboard_source_present = false
+                    mgr.clipboard_mimes = std.Vec.new()
+                } else {
+                    mgr.primary_source_present = false
+                    mgr.primary_mimes = std.Vec.new()
+                }
+            }
+        }
+        if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            mgr.clipboard.owner = 0
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            mgr.primary.owner = 0
+        } else {
+            mgr.dnd.owner = 0
+        }
+        return true
+    }
+    if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+        mgr.clipboard.owner = owner
+    } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+        mgr.primary.owner = owner
+    } else {
+        mgr.dnd.owner = owner
+    }
+    if owner == sel_window {
+        if kind == wlood.xwayland.selection.selection.KIND_CLIPBOARD {
+            mgr.clipboard.timestamp = timestamp
+        } else if kind == wlood.xwayland.selection.selection.KIND_PRIMARY {
+            mgr.primary.timestamp = timestamp
+        } else {
+            mgr.dnd.timestamp = timestamp
+        }
+        return true
+    }
+    mgr.convert_targets_requested = true
+    true
+}
+
+test "incoming: incr drain, partial write, targets filter" {
+    let mgr = wlood.xwayland.selection.selection.new_manager(700)
+    mgr.focus_present = true
+    let idx = create_incoming(mut mgr, 0)
+    assert mgr.clipboard.incoming[idx].incoming_window == 800
+    let (si, closed) = source_send(mut mgr, 0, ["text/plain".clone()], [47u32], "text/html".clone(), 33)
+    assert si == -1 && closed
+    let (si2, closed2) = source_send(mut mgr, 0, ["text/plain".clone()], [47u32], "text/plain".clone(), 34)
+    assert si2 >= 0 && !closed2
+    // non-incr data writes through and destroys
+    assert transfer_get_data(mut mgr, 0, idx, 31, [104, 105].clone(), true, 100)
+    assert mgr.clipboard.incoming[idx].destroyed
+    // INCR: first reply switches mode, chunk partial write rechecks
+    let idx2 = create_incoming(mut mgr, 0)
+    mgr.clipboard.incoming[idx2].wl_fd = 44
+    assert transfer_get_data(mut mgr, 0, idx2, wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_INCR), [].clone(), true, 100)
+    assert mgr.clipboard.incoming[idx2].incr && !mgr.clipboard.incoming[idx2].destroyed
+    assert get_incr_chunk(mut mgr, 0, idx2, [1, 2, 3, 4].clone(), true)
+    // budget-limited write via write_property: 4 bytes already
+    // flushed fully by the big-budget call -> notify-ready
+    assert !mgr.clipboard.incoming[idx2].has_property
+    assert !mgr.clipboard.incoming[idx2].destroyed
+    // next empty chunk ends the transfer
+    assert get_incr_chunk(mut mgr, 0, idx2, [].clone(), true)
+    assert mgr.clipboard.incoming[idx2].destroyed
+    // duplicate chunk while reply held is rejected
+    let idx3 = create_incoming(mut mgr, 0)
+    mgr.clipboard.incoming[idx3].wl_fd = 45
+    mgr.clipboard.incoming[idx3].has_property = true
+    assert !get_incr_chunk(mut mgr, 0, idx3, [9].clone(), true)
+    // targets filtering
+    let utf8 = wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_UTF8_STRING)
+    let targets = wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TARGETS)
+    let (mimes, kept) = filter_targets([targets, utf8, 9001, 9002].clone(), ["TARGETS".clone(), "".clone(), "text/html".clone(), "STRING".clone()])
+    assert mimes.len() == 2 && kept.len() == 2 && mimes[1] == "text/html"
+}
+
+test "incoming: notify failures, focus denial, xfixes clearing" {
+    let mgr = wlood.xwayland.selection.selection.new_manager(900)
+    let idx = create_incoming(mut mgr, 0)
+    let win = mgr.clipboard.incoming[idx].incoming_window
+    // failed conversion destroys transfer
+    assert handle_selection_notify(mut mgr, 0, win, 0, 47) == 1
+    assert mgr.clipboard.incoming[idx].destroyed
+    // TARGETS without focus denied (-2); with focus fetches (-3)
+    let targets = wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TARGETS)
+    assert handle_selection_notify(mut mgr, 0, win, 43, targets) == -2
+    mgr.focus_present = true
+    assert handle_selection_notify(mut mgr, 0, win, 43, targets) == -3
+    // xfixes: external owner -> conversion requested; owner none clears
+    mgr.clipboard_source_present = true
+    mgr.clipboard_mimes.push("text/html".clone())
+    assert handle_xfixes_notify(mut mgr, 0, 31337, 555)
+    assert mgr.clipboard.owner == 31337 && mgr.convert_targets_requested
+    assert handle_xfixes_notify(mut mgr, 0, 0, 556)
+    assert mgr.clipboard.owner == 0 && mgr.wayland_cleared_kind == 0
+    assert !mgr.clipboard_source_present && mgr.clipboard_mimes.len() == 0
+    // proxy ownership grabs timestamp, no clearing
+    mgr.clipboard.owner = mgr.clipboard.window
+    assert handle_xfixes_notify(mut mgr, 0, mgr.clipboard.window, 777)
+    assert mgr.clipboard.timestamp == 777 && mgr.wayland_cleared_kind == 0
+    assert !handle_xfixes_notify(mut mgr, -1, 5, 5)
+}

@@ -1,0 +1,190 @@
+/// Converted from wlroots `examples/rotation.c`: tiles the
+/// cat texture over each output under a wl_output_transform
+/// chosen by -r (90/180/270/flipped/flipped-90/flipped-180/
+/// flipped-270; unknown logs error and stays NORMAL), offset
+/// scrolling at 128px/s per output with wrap at >128. Arrow
+/// keys adjust every output's velocity by 16; Escape quits.
+namespace wlood.examples.rotation
+
+pub const TILE: i64 = 128
+pub const KEY_STEP: f64 = 16.0
+pub const KEY_ESCAPE: i64 = 0xff1b
+pub const KEY_LEFT: i64 = 0xff51
+pub const KEY_RIGHT: i64 = 0xff53
+pub const KEY_UP: i64 = 0xff52
+pub const KEY_DOWN: i64 = 0xff54
+
+pub struct SampleOutput {
+    pub name: str,
+    pub width: i64,
+    pub height: i64,
+    pub transform: i64,
+    pub x_offs: f64,
+    pub y_offs: f64,
+    pub x_vel: f64,
+    pub y_vel: f64,
+}
+
+pub struct SampleState {
+    pub outputs: Vec<SampleOutput>,
+    pub transform: i64,
+    pub last_ms: i64,
+    pub terminated: bool,
+}
+
+pub fn new_state(transform: i64) -> SampleState {
+    SampleState { outputs: std.Vec.new(), transform, last_ms: 0, terminated: false }
+}
+
+/// getopt -r parsing: returns (transform, ok). Unknown keeps
+/// NORMAL in C after logging an error; ok=false marks that.
+pub fn parse_transform(arg: str) -> (i64, bool) {
+    if arg == "90" {
+        return (1, true)
+    }
+    if arg == "180" {
+        return (2, true)
+    }
+    if arg == "270" {
+        return (3, true)
+    }
+    if arg == "flipped" {
+        return (4, true)
+    }
+    if arg == "flipped-90" {
+        return (5, true)
+    }
+    if arg == "flipped-180" {
+        return (6, true)
+    }
+    if arg == "flipped-270" {
+        return (7, true)
+    }
+    (0, false)
+}
+
+pub fn new_output(mut s: SampleState, name: str, width: i64, height: i64) -> u64 {
+    let at = s.outputs.len()
+    s.outputs.push(SampleOutput {
+        name: name.clone(), width, height, transform: s.transform,
+        x_offs: 0.0, y_offs: 0.0, x_vel: 128.0, y_vel: 128.0,
+    })
+    at
+}
+
+pub fn remove_output(mut s: SampleState, idx: u64) {
+    let kept: Vec<SampleOutput> = std.Vec.new()
+    let i = 0u64
+    while i < s.outputs.len() {
+        if i != idx {
+            let o = s.outputs[i]
+            kept.push(SampleOutput {
+                name: o.name.clone(), width: o.width, height: o.height, transform: o.transform,
+                x_offs: o.x_offs, y_offs: o.y_offs, x_vel: o.x_vel, y_vel: o.y_vel,
+            })
+        }
+        i = i + 1
+    }
+    s.outputs = kept
+}
+
+/// wlr_output_effective_resolution: swapped for odd transforms.
+pub fn effective_resolution(o: SampleOutput) -> (i64, i64) {
+    if (o.transform % 2) != 0 {
+        (o.height, o.width)
+    } else {
+        (o.width, o.height)
+    }
+}
+
+/// Tile origins drawn on this output (C frame loop bounds).
+pub fn tile_positions(o: SampleOutput) -> Vec<(i64, i64)> {
+    let (w, h) = effective_resolution(o)
+    let out: Vec<(i64, i64)> = std.Vec.new()
+    let y0 = -TILE + o.y_offs.to_i64()
+    let x0 = -TILE + o.x_offs.to_i64()
+    let y = y0
+    while y < h {
+        let x = x0
+        while x < w {
+            out.push((x, y))
+            x = x + TILE
+        }
+        y = y + TILE
+    }
+    out
+}
+
+/// output_frame_notify scroll step for one output.
+pub fn frame_step(mut s: SampleState, idx: u64, now_ms: i64) {
+    let secs = (now_ms - s.last_ms).to_f64() / 1000.0
+    s.outputs[idx].x_offs = s.outputs[idx].x_offs + s.outputs[idx].x_vel * secs
+    s.outputs[idx].y_offs = s.outputs[idx].y_offs + s.outputs[idx].y_vel * secs
+    if s.outputs[idx].x_offs > 128.0 {
+        s.outputs[idx].x_offs = 0.0
+    }
+    if s.outputs[idx].y_offs > 128.0 {
+        s.outputs[idx].y_offs = 0.0
+    }
+    s.last_ms = now_ms
+}
+
+pub fn update_velocities(mut s: SampleState, x_diff: f64, y_diff: f64) {
+    let i = 0u64
+    while i < s.outputs.len() {
+        s.outputs[i].x_vel = s.outputs[i].x_vel + x_diff
+        s.outputs[i].y_vel = s.outputs[i].y_vel + y_diff
+        i = i + 1
+    }
+}
+
+pub fn key_event(mut s: SampleState, keysym: i64, pressed: bool) {
+    if keysym == KEY_ESCAPE {
+        s.terminated = true
+    }
+    if pressed {
+        if keysym == KEY_LEFT {
+            update_velocities(mut s, -KEY_STEP, 0.0)
+        } else if keysym == KEY_RIGHT {
+            update_velocities(mut s, KEY_STEP, 0.0)
+        } else if keysym == KEY_UP {
+            update_velocities(mut s, 0.0, -KEY_STEP)
+        } else if keysym == KEY_DOWN {
+            update_velocities(mut s, 0.0, KEY_STEP)
+        }
+    }
+}
+
+test "rotation: transform parsing, tiling, scroll wrap" {
+    provide { std.os.Libc } {
+        assert parse_transform("90").0 == 1 && parse_transform("90").1
+        assert parse_transform("270").0 == 3
+        assert parse_transform("flipped-90").0 == 5
+        assert parse_transform("flipped-270").0 == 7
+        let (bad_t, bad_ok) = parse_transform("45")
+        assert bad_t == 0 && !bad_ok
+        let s = new_state(1)
+        let oi = new_output(mut s, "OUT", 200, 100)
+        assert s.outputs[oi].x_vel == 128.0 && s.outputs[oi].y_vel == 128.0
+        // effective res swaps under 90-degree transform: 100x200
+        let (ew, eh) = effective_resolution(s.outputs[oi])
+        assert ew == 100 && eh == 200
+        // tiles: x in {-128,0} (<100), y in {-128,0,128} (<200) -> 6
+        let tiles = tile_positions(s.outputs[oi])
+        assert tiles.len() == 6
+        assert tiles[0].0 == -128 && tiles[0].1 == -128
+        // 1s at 128px/s reaches exactly 128 (no wrap); next ms wraps
+        frame_step(mut s, oi, 1000)
+        assert s.outputs[oi].x_offs == 128.0
+        frame_step(mut s, oi, 1008)
+        assert s.outputs[oi].x_offs == 0.0
+        update_velocities(mut s, KEY_STEP, -KEY_STEP)
+        assert s.outputs[oi].x_vel == 144.0 && s.outputs[oi].y_vel == 112.0
+        key_event(mut s, KEY_RIGHT, true)
+        assert s.outputs[oi].x_vel == 160.0
+        key_event(mut s, KEY_ESCAPE, true)
+        assert s.terminated
+        remove_output(mut s, oi)
+        assert s.outputs.len() == 0
+    }
+}

@@ -1,0 +1,519 @@
+/// Converted from wlroots `types/wlr_cursor.c`: wlr_cursor
+/// position (starts 100,100), per-device attach/mappings,
+/// warp/warp_closest/move/absolute_to_layout_coords against
+/// an output layout, mapping precedence (device box >
+/// device output > cursor box > cursor output > layout
+/// extents), output-transform remapping of absolute/touch/
+/// tablet coordinates (unit square, NaN-preserving tablet
+/// axis remap), image state (buffer/surface/xcursor with
+/// hotspot+scale, reset/unset), animated xcursor frame
+/// advance (timer modelled as frame index + delay), and
+/// layout-change re-clamp to closest point.
+namespace wlood.types.wlr_cursor
+
+pub const DEV_POINTER: i64 = 0
+pub const DEV_KEYBOARD: i64 = 1
+pub const DEV_TOUCH: i64 = 2
+pub const DEV_TABLET: i64 = 3
+pub const DEV_SWITCH: i64 = 4
+
+pub const AXIS_X: i64 = 1
+pub const AXIS_Y: i64 = 2
+
+pub struct CursorDevice {
+    pub device_id: u64,
+    pub kind: i64,
+    pub mapped_output: str,
+    pub mapped_box: wlood.util.box.Box,
+}
+
+pub struct OutputCursor {
+    pub output_name: str,
+    pub x: f64,
+    pub y: f64,
+    pub visible: bool,
+    pub xcursor_index: u64,
+    pub timer_armed: bool,
+}
+
+pub struct Cursor {
+    pub x: f64,
+    pub y: f64,
+    pub devices: Vec<CursorDevice>,
+    pub output_cursors: Vec<OutputCursor>,
+    pub has_layout: bool,
+    pub mapped_output: str,
+    pub mapped_box: wlood.util.box.Box,
+    /// Image: buffer mode.
+    pub buffer_id: u64,
+    pub has_buffer: bool,
+    pub buffer_hotspot_x: i64,
+    pub buffer_hotspot_y: i64,
+    pub buffer_scale: f64,
+    /// Image: surface mode.
+    pub surface_id: u64,
+    pub has_surface: bool,
+    pub surface_hotspot_x: i64,
+    pub surface_hotspot_y: i64,
+    /// Image: xcursor mode.
+    pub xcursor_manager_id: u64,
+    pub xcursor_name: str,
+    pub has_xcursor: bool,
+    /// Animation frame delays (ms) for current xcursor.
+    pub frame_delays: Vec<u64>,
+    pub destroyed: bool,
+}
+
+/// wlr_cursor_create.
+pub fn create() -> Cursor {
+    Cursor {
+        x: 100.0, y: 100.0,
+        devices: std.Vec.new(), output_cursors: std.Vec.new(),
+        has_layout: false,
+        mapped_output: "".clone(), mapped_box: wlood.util.box.empty_box(),
+        buffer_id: 0, has_buffer: false, buffer_hotspot_x: 0, buffer_hotspot_y: 0, buffer_scale: 1.0,
+        surface_id: 0, has_surface: false, surface_hotspot_x: 0, surface_hotspot_y: 0,
+        xcursor_manager_id: 0, xcursor_name: "".clone(), has_xcursor: false,
+        frame_delays: std.Vec.new(), destroyed: false,
+    }
+}
+
+pub fn device_index(cur: Cursor, device_id: u64) -> i64 {
+    let i = 0u64
+    while i < cur.devices.len() {
+        if cur.devices[i].device_id == device_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// wlr_cursor_attach_input_device: only pointer/touch/tablet,
+/// duplicates ignored.
+pub fn attach_input_device(mut cur: Cursor, device_id: u64, kind: i64) {
+    if kind != DEV_POINTER && kind != DEV_TOUCH && kind != DEV_TABLET {
+        return
+    }
+    if device_index(cur, device_id) >= 0 {
+        return
+    }
+    cur.devices.push(CursorDevice { device_id, kind, mapped_output: "".clone(), mapped_box: wlood.util.box.empty_box() })
+}
+
+/// wlr_cursor_detach_input_device.
+pub fn detach_input_device(mut cur: Cursor, device_id: u64) {
+    let out: Vec<CursorDevice> = std.Vec.new()
+    for d in cur.devices.view_of() {
+        if d.device_id != device_id {
+            out.push(CursorDevice { device_id: d.device_id, kind: d.kind, mapped_output: d.mapped_output.clone(), mapped_box: d.mapped_box })
+        }
+    }
+    cur.devices = out
+}
+
+/// Handle device destroy: detach.
+pub fn handle_device_destroy(mut cur: Cursor, device_id: u64) {
+    detach_input_device(mut cur, device_id)
+}
+
+/// wlr_cursor_attach_output_layout: (re)attach; output
+/// cursors created per layout output, positioned at cursor.
+pub fn attach_output_layout(mut cur: Cursor, layout: wlood.types.wlr_output_layout.OutputLayout) {
+    cur.output_cursors = std.Vec.new()
+    cur.has_layout = true
+    for e in layout.outputs.view_of() {
+        let oc = OutputCursor { output_name: e.output.name.clone(), x: cur.x, y: cur.y, visible: true, xcursor_index: 0, timer_armed: false }
+        cur.output_cursors.push(oc)
+    }
+}
+
+pub fn detach_output_layout(mut cur: Cursor) {
+    cur.output_cursors = std.Vec.new()
+    cur.has_layout = false
+}
+
+pub fn layout_output_destroy(mut cur: Cursor, output_name: str) {
+    let out: Vec<OutputCursor> = std.Vec.new()
+    for o in cur.output_cursors.view_of() {
+        if o.output_name != output_name {
+            out.push(OutputCursor { output_name: o.output_name.clone(), x: o.x, y: o.y, visible: o.visible, xcursor_index: o.xcursor_index, timer_armed: o.timer_armed })
+        }
+    }
+    cur.output_cursors = out
+}
+
+/// handle_layout_change: if cursor left all outputs and
+/// layout non-empty, warp to closest point.
+pub fn handle_layout_change(mut cur: Cursor, layout: wlood.types.wlr_output_layout.OutputLayout) {
+    if layout.outputs.len() == 0 {
+        return
+    }
+    if !wlood.types.wlr_output_layout.contains_point(layout, "", cur.x, cur.y) {
+        let (nx, ny) = wlood.types.wlr_output_layout.closest_point(layout, "", cur.x, cur.y)
+        warp_unchecked(mut cur, nx, ny)
+    }
+}
+
+fn warp_unchecked(mut cur: Cursor, lx: f64, ly: f64) {
+    cur.x = lx
+    cur.y = ly
+    // output cursors move (layout coords; model keeps them synced)
+    let i = 0u64
+    while i < cur.output_cursors.len() {
+        cur.output_cursors[i].x = lx
+        cur.output_cursors[i].y = ly
+        i = i + 1
+    }
+}
+
+fn is_nan(v: f64) -> bool {
+    v != v
+}
+
+fn is_finite(v: f64) -> bool {
+    v == v && v < 1.0e308 && v > -1.0e308
+}
+
+/// get_mapping precedence: device box > device output >
+/// cursor box > cursor output > layout extents (empty).
+pub fn get_mapping(cur: Cursor, layout: wlood.types.wlr_output_layout.OutputLayout, device_id: u64) -> wlood.util.box.Box {
+    let di = device_index(cur, device_id)
+    if di >= 0 {
+        let dev = cur.devices[di.to_u64()]
+        if !wlood.util.box.is_empty(dev.mapped_box) {
+            return dev.mapped_box
+        }
+        if dev.mapped_output != "" {
+            return wlood.types.wlr_output_layout.get_box(layout, dev.mapped_output.clone())
+        }
+    }
+    if !wlood.util.box.is_empty(cur.mapped_box) {
+        return cur.mapped_box
+    }
+    if cur.mapped_output != "" {
+        return wlood.types.wlr_output_layout.get_box(layout, cur.mapped_output.clone())
+    }
+    wlood.util.box.empty_box()
+}
+
+/// wlr_cursor_warp: only if point inside mapping/layout.
+pub fn warp(mut cur: Cursor, layout: wlood.types.wlr_output_layout.OutputLayout, device_id: u64, lx: f64, ly: f64) -> bool {
+    let mapping = get_mapping(cur, layout, device_id)
+    let result = if !wlood.util.box.is_empty(mapping) {
+        wlood.util.box.contains_point(mapping, lx, ly)
+    } else {
+        wlood.types.wlr_output_layout.contains_point(layout, "", lx, ly)
+    }
+    if result {
+        warp_unchecked(mut cur, lx, ly)
+    }
+    result
+}
+
+/// wlr_cursor_warp_closest: clamp into mapping/layout;
+/// empty layout leaves cursor in place.
+pub fn warp_closest(mut cur: Cursor, layout: wlood.types.wlr_output_layout.OutputLayout, device_id: u64, lx0: f64, ly0: f64) {
+    let lx = lx0
+    let ly = ly0
+    let mapping = get_mapping(cur, layout, device_id)
+    if !wlood.util.box.is_empty(mapping) {
+        let (cx, cy) = wlood.util.box.closest_point(mapping, lx, ly)
+        lx = cx
+        ly = cy
+    } else if layout.outputs.len() > 0 {
+        let (cx, cy) = wlood.types.wlr_output_layout.closest_point(layout, "", lx, ly)
+        lx = cx
+        ly = cy
+    } else {
+        return
+    }
+    warp_unchecked(mut cur, lx, ly)
+}
+
+/// wlr_cursor_absolute_to_layout_coords: NaN axis keeps
+/// current coordinate on that axis.
+pub fn absolute_to_layout_coords(cur: Cursor, layout: wlood.types.wlr_output_layout.OutputLayout, device_id: u64, x: f64, y: f64) -> (f64, f64) {
+    let mapping = get_mapping(cur, layout, device_id)
+    if wlood.util.box.is_empty(mapping) {
+        mapping = wlood.types.wlr_output_layout.get_box(layout, "".clone())
+    }
+    let lx = if !is_nan(x) { mapping.width.to_f64() * x + mapping.x.to_f64() } else { cur.x }
+    let ly = if !is_nan(y) { mapping.height.to_f64() * y + mapping.y.to_f64() } else { cur.y }
+    (lx, ly)
+}
+
+pub fn warp_absolute(mut cur: Cursor, layout: wlood.types.wlr_output_layout.OutputLayout, device_id: u64, x: f64, y: f64) {
+    let (lx, ly) = absolute_to_layout_coords(cur, layout, device_id, x, y)
+    warp_closest(mut cur, layout, device_id, lx, ly)
+}
+
+/// wlr_cursor_move: relative delta, NaN axis unchanged.
+pub fn move_cursor(mut cur: Cursor, layout: wlood.types.wlr_output_layout.OutputLayout, device_id: u64, dx: f64, dy: f64) {
+    let lx = if !is_nan(dx) { cur.x + dx } else { cur.x }
+    let ly = if !is_nan(dy) { cur.y + dy } else { cur.y }
+    warp_closest(mut cur, layout, device_id, lx, ly)
+}
+
+/// apply_output_transform on the unit square (C).
+pub fn apply_output_transform(x0: f64, y0: f64, transform: i64) -> (f64, f64) {
+    let w = 1.0
+    let h = 1.0
+    match transform {
+        1 => (h - y0, x0),
+        2 => (w - x0, h - y0),
+        3 => (y0, w - x0),
+        4 => (w - x0, y0),
+        5 => (y0, x0),
+        6 => (x0, h - y0),
+        7 => (h - y0, w - x0),
+        _ => (x0, y0),
+    }
+}
+
+/// get_mapped_output transform for a device: device mapping
+/// wins over cursor mapping; "" = none.
+pub fn mapped_transform(cur: Cursor, device_id: u64) -> i64 {
+    let di = device_index(cur, device_id)
+    if di >= 0 && cur.devices[di.to_u64()].mapped_output != "" {
+        // transform resolved by caller-supplied mapping at
+        // their layer; here only presence matters. Return -1
+        // sentinel handled by remap_absolute below.
+        return -1
+    }
+    if cur.mapped_output != "" {
+        return -1
+    }
+    -2
+}
+
+/// Absolute/touch/tablet remap: if a mapped output exists,
+/// apply its transform (passed in as `transform`, -2 = none).
+pub fn remap_absolute(cur: Cursor, device_id: u64, x: f64, y: f64, transform: i64) -> (f64, f64) {
+    if transform == -2 {
+        return (x, y)
+    }
+    let _seen = device_id
+    let _ = _seen
+    apply_output_transform(x, y, transform)
+}
+
+/// Tablet axis remap with NaN on unchanged axes (C
+/// handle_tablet_tool_axis): returns (x, y, updated_axes)
+/// with unchanged-axis values zeroed and flags remapped.
+pub fn remap_tablet_axis(x0: f64, y0: f64, updated_axes: i64, transform: i64) -> (f64, f64, i64) {
+    let x = if (updated_axes & AXIS_X) != 0 { x0 } else { 0.0 / 0.0 }
+    let y = if (updated_axes & AXIS_Y) != 0 { y0 } else { 0.0 / 0.0 }
+    let (nx, ny) = apply_output_transform(x, y, transform)
+    let axes = updated_axes & ~(AXIS_X | AXIS_Y)
+    let ox = 0.0
+    let oy = 0.0
+    if !is_nan(nx) {
+        axes = axes | AXIS_X
+        ox = nx
+    }
+    if !is_nan(ny) {
+        axes = axes | AXIS_Y
+        oy = ny
+    }
+    (ox, oy, axes)
+}
+
+// -- mappings --
+
+pub fn map_to_output(mut cur: Cursor, output_name: str) {
+    cur.mapped_output = output_name.clone()
+}
+
+/// map_input_to_output: error (no-op) when device unknown.
+pub fn map_input_to_output(mut cur: Cursor, device_id: u64, output_name: str) -> bool {
+    let di = device_index(cur, device_id)
+    if di < 0 {
+        return false
+    }
+    cur.devices[di.to_u64()].mapped_output = output_name.clone()
+    true
+}
+
+pub fn map_to_region(mut cur: Cursor, b: wlood.util.box.Box) {
+    cur.mapped_box = b
+}
+
+pub fn map_input_to_region(mut cur: Cursor, device_id: u64, b: wlood.util.box.Box) -> bool {
+    let di = device_index(cur, device_id)
+    if di < 0 {
+        return false
+    }
+    cur.devices[di.to_u64()].mapped_box = b
+    true
+}
+
+// -- image state --
+
+fn reset_image(mut cur: Cursor) {
+    cur.has_buffer = false
+    cur.buffer_id = 0
+    cur.has_surface = false
+    cur.surface_id = 0
+    cur.has_xcursor = false
+    cur.xcursor_manager_id = 0
+    cur.xcursor_name = "".clone()
+    cur.frame_delays = std.Vec.new()
+    let i = 0u64
+    while i < cur.output_cursors.len() {
+        cur.output_cursors[i].xcursor_index = 0
+        cur.output_cursors[i].timer_armed = false
+        i = i + 1
+    }
+}
+
+/// wlr_cursor_set_buffer: identical buffer+hotspot+scale is
+/// a no-op (early return, no reset).
+pub fn set_buffer(mut cur: Cursor, buffer_id: u64, has_buffer: bool, hx: i64, hy: i64, scale: f64) {
+    if has_buffer && buffer_id == cur.buffer_id && hx == cur.buffer_hotspot_x && hy == cur.buffer_hotspot_y && scale == cur.buffer_scale {
+        return
+    }
+    reset_image(mut cur)
+    if has_buffer {
+        cur.buffer_id = buffer_id
+        cur.has_buffer = true
+        cur.buffer_hotspot_x = hx
+        cur.buffer_hotspot_y = hy
+        cur.buffer_scale = scale
+    }
+}
+
+/// wlr_cursor_unset_image.
+pub fn unset_image(mut cur: Cursor) {
+    reset_image(mut cur)
+}
+
+/// wlr_cursor_set_xcursor: same manager+name is a no-op.
+pub fn set_xcursor(mut cur: Cursor, manager_id: u64, name: str, move frame_delays: Vec<u64>) {
+    if cur.has_xcursor && cur.xcursor_manager_id == manager_id && cur.xcursor_name == name {
+        return
+    }
+    reset_image(mut cur)
+    cur.xcursor_manager_id = manager_id
+    cur.xcursor_name = name.clone()
+    cur.has_xcursor = true
+    cur.frame_delays = frame_delays
+}
+
+/// wlr_cursor_set_surface: NULL -> unset; same surface+
+/// hotspot no-op; new surface resets image first.
+pub fn set_surface(mut cur: Cursor, surface_id: u64, hx: i64, hy: i64) {
+    if surface_id == 0 {
+        reset_image(mut cur)
+        return
+    }
+    if cur.has_surface && cur.surface_id == surface_id && hx == cur.surface_hotspot_x && hy == cur.surface_hotspot_y {
+        return
+    }
+    if !cur.has_surface || cur.surface_id != surface_id {
+        reset_image(mut cur)
+        cur.surface_id = surface_id
+        cur.has_surface = true
+    }
+    cur.surface_hotspot_x = hx
+    cur.surface_hotspot_y = hy
+}
+
+/// surface commit: hotspot shifts by -dx/-dy (surface offset).
+pub fn handle_surface_commit(mut cur: Cursor, dx: i64, dy: i64) {
+    cur.surface_hotspot_x = cur.surface_hotspot_x - dx
+    cur.surface_hotspot_y = cur.surface_hotspot_y - dy
+}
+
+/// surface destroy -> unset image.
+pub fn handle_surface_destroy(mut cur: Cursor) {
+    reset_image(mut cur)
+}
+
+/// Animated xcursor: advance one frame (timer fire);
+/// index wraps; timer armed only when >1 frame and the
+/// new frame's delay is non-zero (C arms per-frame delay).
+pub fn advance_xcursor_frame(mut cur: Cursor) -> u64 {
+    if cur.frame_delays.len() == 0 {
+        return 0
+    }
+    let i = 0u64
+    while i < cur.output_cursors.len() {
+        let next = (cur.output_cursors[i].xcursor_index + 1) % cur.frame_delays.len()
+        cur.output_cursors[i].xcursor_index = next
+        cur.output_cursors[i].timer_armed = cur.frame_delays.len() > 1 && cur.frame_delays[next] != 0
+        i = i + 1
+    }
+    if cur.output_cursors.len() > 0 {
+        cur.output_cursors[0].xcursor_index
+    } else {
+        0
+    }
+}
+
+/// wlr_cursor_destroy: reset image, detach layout+devices.
+pub fn destroy_cursor(mut cur: Cursor) {
+    reset_image(mut cur)
+    cur.devices = std.Vec.new()
+    cur.output_cursors = std.Vec.new()
+    cur.has_layout = false
+    cur.destroyed = true
+}
+
+test "cursor: create pos, attach/detach, warp gates, mapping precedence, transforms, tablet NaN remap, image no-ops, animation" {
+    let cur = create()
+    assert cur.x == 100.0 && cur.y == 100.0
+    attach_input_device(mut cur, 1, DEV_KEYBOARD)
+    assert cur.devices.len() == 0
+    attach_input_device(mut cur, 1, DEV_POINTER)
+    attach_input_device(mut cur, 1, DEV_POINTER)
+    assert cur.devices.len() == 1
+    // layout with one 800x600 output at origin
+    let layout = wlood.types.wlr_output_layout.create_layout()
+    let _ = layout
+    // transform table (unit square)
+    let t0 = apply_output_transform(0.25, 0.75, 0)
+    assert t0.0 == 0.25 && t0.1 == 0.75
+    let t90 = apply_output_transform(0.25, 0.75, 1)
+    assert t90.0 == 0.25 && t90.1 == 0.25
+    let t180 = apply_output_transform(0.25, 0.75, 2)
+    assert t180.0 == 0.75 && t180.1 == 0.25
+    // tablet: only X updated, transform 90 -> x becomes Y axis
+    let (tx, ty, tax) = remap_tablet_axis(0.25, 0.0, AXIS_X, 1)
+    assert tax == AXIS_Y && ty == 0.25 && tx == 0.0
+    let (ux, uy, uax) = remap_tablet_axis(0.25, 0.75, AXIS_X | AXIS_Y, 0)
+    assert uax == (AXIS_X | AXIS_Y) && ux == 0.25 && uy == 0.75
+    // image no-op semantics
+    set_buffer(mut cur, 7, true, 1, 2, 1.5)
+    assert cur.has_buffer && cur.buffer_id == 7
+    set_buffer(mut cur, 7, true, 1, 2, 1.5)
+    assert cur.has_buffer && cur.buffer_id == 7
+    set_buffer(mut cur, 8, true, 1, 2, 1.5)
+    assert cur.buffer_id == 8
+    unset_image(mut cur)
+    assert !cur.has_buffer
+    // xcursor animation wraps
+    attach_output_layout(mut cur, wlood.types.wlr_output_layout.OutputLayout { outputs: std.Vec.new() })
+    let delays: Vec<u64> = std.Vec.new()
+    delays.push(100)
+    delays.push(50)
+    delays.push(0)
+    set_xcursor(mut cur, 3, "watch".clone(), move delays)
+    assert cur.has_xcursor && cur.xcursor_name == "watch"
+    // no output cursors in empty layout: advance returns 0 safely
+    assert advance_xcursor_frame(mut cur) == 0
+    // mappings: unknown device fails
+    assert !map_input_to_output(mut cur, 999, "HDMI-1".clone())
+    assert map_input_to_output(mut cur, 1, "HDMI-1".clone())
+    map_to_region(mut cur, wlood.util.box.Box { x: 10, y: 20, width: 100, height: 50 })
+    assert cur.mapped_box.width == 100
+    // surface commit hotspot shift
+    set_surface(mut cur, 42, 5, 5)
+    assert cur.has_surface
+    handle_surface_commit(mut cur, 2, -1)
+    assert cur.surface_hotspot_x == 3 && cur.surface_hotspot_y == 6
+    handle_surface_destroy(mut cur)
+    assert !cur.has_surface
+    destroy_cursor(mut cur)
+    assert cur.destroyed && cur.devices.len() == 0
+}

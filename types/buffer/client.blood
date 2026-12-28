@@ -1,0 +1,136 @@
+/// Converted from wlroots `types/buffer/client.c`:
+/// wlr_client_buffer wraps a source buffer + renderer texture.
+/// Delegates dmabuf/shm/data-ptr ops to source (false/no-op
+/// when source is gone), source-destroy nulls source,
+/// renderer-destroy nulls texture, create locks+drops base
+/// (release before destroy), apply_damage gated on external
+/// lock count (n_locks - n_ignore_locks <= 1) and texture.
+namespace wlood.types.buffer.client
+
+pub struct ClientBuffer {
+    pub base: wlood.types.buffer.buffer.Buffer,
+    /// Source buffer id (0 = none / destroyed).
+    pub source_id: u64,
+    pub has_source: bool,
+    /// Renderer texture present (nulled on renderer destroy).
+    pub has_texture: bool,
+    pub texture_width: i64,
+    pub texture_height: i64,
+    /// Locks not counted by apply_damage (C n_ignore_locks; 0 here).
+    pub n_ignore_locks: u64,
+    pub destroyed: bool,
+}
+
+/// wlr_client_buffer_get: only Client-kind buffers.
+pub fn get_client_buffer(b: wlood.types.buffer.buffer.Buffer) -> bool {
+    b.kind is wlood.types.buffer.buffer.BufferKind.Client
+}
+
+/// wlr_client_buffer_create: texture from source; base init'd
+/// with texture size; then lock+drop so release precedes destroy.
+pub fn create(src: wlood.types.buffer.buffer.Buffer, texture_ok: bool, render_has_texture: bool) -> (bool, ClientBuffer) needs { std.os.Libc } {
+    if !texture_ok || !render_has_texture {
+        let empty_base = wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.Client, 0, 0, 0, 0, std.Vec.new())
+        return (false, ClientBuffer {
+            base: empty_base, source_id: 0, has_source: false, has_texture: false,
+            texture_width: 0, texture_height: 0, n_ignore_locks: 0, destroyed: false,
+        })
+    }
+    let base = wlood.types.buffer.buffer.init_buffer(src.id, wlood.types.buffer.buffer.BufferKind.Client, src.width, src.height, src.drm_format, src.stride, std.Vec.new())
+    let cb = ClientBuffer {
+        base, source_id: src.id, has_source: true, has_texture: true,
+        texture_width: src.width, texture_height: src.height, n_ignore_locks: 0, destroyed: false,
+    }
+    // C: wlr_buffer_lock + wlr_buffer_drop on the wrapper.
+    wlood.types.buffer.buffer.lock(mut cb.base)
+    wlood.types.buffer.buffer.drop_buffer(mut cb.base)
+    (true, cb)
+}
+
+pub fn handle_source_destroy(mut cb: ClientBuffer) {
+    cb.has_source = false
+    cb.source_id = 0
+}
+
+pub fn handle_renderer_destroy(mut cb: ClientBuffer) {
+    cb.has_texture = false
+}
+
+/// client_buffer_destroy: finish base, drop texture, free.
+pub fn destroy(mut cb: ClientBuffer) {
+    let _fired = wlood.types.buffer.buffer.finish(mut cb.base)
+    cb.has_texture = false
+    cb.has_source = false
+    cb.destroyed = true
+}
+
+/// get_dmabuf delegation (false when source NULL).
+pub fn get_dmabuf(cb: ClientBuffer, src: wlood.types.buffer.buffer.Buffer) -> (bool, wlood.types.buffer.buffer.DmabufAttrs) {
+    if !cb.has_source {
+        return (false, wlood.types.buffer.buffer.empty_dmabuf())
+    }
+    wlood.types.buffer.buffer.get_dmabuf(src)
+}
+
+/// get_shm delegation.
+pub fn get_shm(cb: ClientBuffer, src: wlood.types.buffer.buffer.Buffer) -> (bool, wlood.types.buffer.buffer.ShmAttrs) {
+    if !cb.has_source {
+        return (false, wlood.types.buffer.buffer.ShmAttrs { format: 0, width: 0, height: 0, stride: 0, offset: 0 })
+    }
+    wlood.types.buffer.buffer.get_shm(src)
+}
+
+/// begin_data_ptr_access delegation.
+pub fn begin_data_ptr_access(cb: ClientBuffer, mut src: wlood.types.buffer.buffer.Buffer, flags: u64) -> (bool, u32, i64) {
+    if !cb.has_source {
+        return (false, 0, 0)
+    }
+    wlood.types.buffer.buffer.begin_data_ptr_access(mut src, flags)
+}
+
+/// end_data_ptr_access delegation (no-op without source).
+pub fn end_data_ptr_access(cb: ClientBuffer, mut src: wlood.types.buffer.buffer.Buffer) {
+    if !cb.has_source {
+        return
+    }
+    wlood.types.buffer.buffer.end_data_ptr_access(mut src)
+}
+
+/// wlr_client_buffer_apply_damage gate: false when someone
+/// else holds a reference or texture is gone; else texture
+/// update succeeds (modelled by caller supplying ok=true).
+pub fn apply_damage(cb: ClientBuffer) -> bool {
+    if cb.base.n_locks > cb.n_ignore_locks + 1 {
+        return false
+    }
+    if !cb.has_texture {
+        return false
+    }
+    true
+}
+
+test "client buffer: create lock/drop, delegation gates, source/renderer destroy, apply_damage lock gate" {
+    provide { std.os.Libc } {
+        let src = wlood.types.buffer.buffer.init_buffer(9, wlood.types.buffer.buffer.BufferKind.Shm, 4, 3, wlood.render.drm_fourcc.ARGB8888, 16, wlood.util.mem.filled_vec(48, 1))
+        let (ok, cb) = create(src, true, true)
+        assert ok && cb.has_source && cb.has_texture
+        assert cb.base.n_locks == 1 && cb.base.dropped
+        assert cb.texture_width == 4 && cb.texture_height == 3
+        // apply_damage ok at own lock only
+        assert apply_damage(cb)
+        // external lock blocks it
+        cb.base.n_locks = cb.base.n_locks + 1
+        assert !apply_damage(cb)
+        cb.base.n_locks = cb.base.n_locks - 1
+        // source destroy nulls delegations
+        handle_source_destroy(mut cb)
+        assert !cb.has_source
+        let (gok, _, _) = begin_data_ptr_access(cb, mut cb.base, 1)
+        assert !gok
+        // renderer destroy nulls texture + damage
+        handle_renderer_destroy(mut cb)
+        assert !cb.has_texture && !apply_damage(cb)
+        destroy(mut cb)
+        assert cb.destroyed
+    }
+}

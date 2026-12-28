@@ -1,0 +1,192 @@
+/// Converted from wlroots `examples/output-layers.c`:
+/// compositor scanning client surfaces out via output
+/// layers. New surfaces are duplicated per output at
+/// pos = 50 * surface_count, layer created per (output,
+/// surface); on frame, layer states are tested, accepted
+/// surfaces scan out, others fall back to texture rendering,
+/// with first/prev-accepted transition logging. Layers live
+/// in wlood.types.wlr_output_layer.
+namespace wlood.examples.output_layers
+
+@derive(Copy)
+pub struct OutSurface {
+    pub surface_id: u64,
+    pub layer_id: u64,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    pub has_buffer: bool,
+    pub buffer_id: u64,
+    pub first_commit: bool,
+    pub layer_accepted: bool,
+    pub prev_layer_accepted: bool,
+}
+
+pub struct OutState {
+    pub name: str,
+    pub surfaces: Vec<OutSurface>,
+}
+
+pub struct Server {
+    pub layers: wlood.types.wlr_output_layer.OutputLayers,
+    pub outputs: Vec<OutState>,
+}
+
+pub struct FrameOutcome {
+    pub tested_ok: bool,
+    pub fallback_ids: Vec<u64>,
+    pub scanout_logged: Vec<u64>,
+    pub cannot_log: Vec<u64>,
+}
+
+pub fn new_server() -> Server {
+    Server { layers: wlood.types.wlr_output_layer.new_layers(), outputs: std.Vec.new() }
+}
+
+fn output_index(s: Server, name: str) -> i64 {
+    let i = 0u64
+    while i < s.outputs.len() {
+        if s.outputs[i].name == name {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn handle_new_output(mut srv: Server, name: str) -> bool {
+    if output_index(srv, name.clone()) >= 0 {
+        return false
+    }
+    srv.outputs.push(OutState { name: name.clone(), surfaces: std.Vec.new() })
+    true
+}
+
+/// server_handle_new_surface: one entry per output, stacked.
+pub fn handle_new_surface(mut srv: Server, surface_id: u64, w: i64, h: i64, has_buffer: bool, buffer_id: u64) -> u64 {
+    let made = 0u64
+    let oi = 0u64
+    while oi < srv.outputs.len() {
+        let name = srv.outputs[oi].name.clone()
+        let layer = wlood.types.wlr_output_layer.create_layer(mut srv.layers, name)
+        let pos = 50 * srv.outputs[oi].surfaces.len().to_i64()
+        srv.outputs[oi].surfaces.push(OutSurface {
+            surface_id, layer_id: layer, x: pos, y: pos, w, h,
+            has_buffer, buffer_id, first_commit: true,
+            layer_accepted: false, prev_layer_accepted: false,
+        })
+        made = made + 1
+        oi = oi + 1
+    }
+    made
+}
+
+/// surface commit: lock new buffer, unlock old (modelled as
+/// replacing buffer_id/has_buffer).
+pub fn surface_commit(mut srv: Server, surface_id: u64, has_buffer: bool, buffer_id: u64) {
+    let oi = 0u64
+    while oi < srv.outputs.len() {
+        let si = 0u64
+        while si < srv.outputs[oi].surfaces.len() {
+            if srv.outputs[oi].surfaces[si].surface_id == surface_id {
+                srv.outputs[oi].surfaces[si].has_buffer = has_buffer
+                srv.outputs[oi].surfaces[si].buffer_id = buffer_id
+            }
+            si = si + 1
+        }
+        oi = oi + 1
+    }
+}
+
+pub fn surface_destroy(mut srv: Server, surface_id: u64) {
+    let oi = 0u64
+    while oi < srv.outputs.len() {
+        let kept: Vec<OutSurface> = std.Vec.new()
+        let si = 0u64
+        while si < srv.outputs[oi].surfaces.len() {
+            let surf = srv.outputs[oi].surfaces[si]
+            if surf.surface_id == surface_id {
+                wlood.types.wlr_output_layer.destroy_layer(mut srv.layers, surf.layer_id)
+            } else {
+                kept.push(surf)
+            }
+            si = si + 1
+        }
+        srv.outputs[oi].surfaces = kept
+        oi = oi + 1
+    }
+}
+
+/// output_handle_frame: build layer states in order, test
+/// them (test_ok=false aborts frame like C), render fallback
+/// textures for unaccepted buffered surfaces, log scanout
+/// transitions, then update prev/first flags.
+pub fn output_frame(mut srv: Server, output_name: str, accepted: [bool], test_ok: bool) -> FrameOutcome {
+    let outcome = FrameOutcome {
+        tested_ok: false, fallback_ids: std.Vec.new(),
+        scanout_logged: std.Vec.new(), cannot_log: std.Vec.new(),
+    }
+    let oi = output_index(srv, output_name)
+    if oi < 0 || !test_ok {
+        return outcome
+    }
+    let o = oi.to_u64()
+    outcome.tested_ok = true
+    let i = 0u64
+    while i < srv.outputs[o].surfaces.len() {
+        let surf = srv.outputs[o].surfaces[i]
+        let acc = i < accepted.len() && accepted[i]
+        srv.outputs[o].surfaces[i].layer_accepted = acc
+        if surf.has_buffer && !acc {
+            outcome.fallback_ids.push(surf.surface_id)
+        }
+        if surf.has_buffer {
+            if (surf.first_commit || !surf.prev_layer_accepted) && acc {
+                outcome.scanout_logged.push(surf.surface_id)
+            }
+            if (surf.first_commit || surf.prev_layer_accepted) && !acc {
+                outcome.cannot_log.push(surf.surface_id)
+            }
+        }
+        srv.outputs[o].surfaces[i].prev_layer_accepted = acc
+        srv.outputs[o].surfaces[i].first_commit = false
+        i = i + 1
+    }
+    outcome
+}
+
+test "output-layers: stacking, scanout fallback, transitions" {
+    provide { std.os.Libc } {
+        let srv = new_server()
+        assert handle_new_output(mut srv, "HDMI-A-1")
+        assert !handle_new_output(mut srv, "HDMI-A-1")
+        assert handle_new_surface(mut srv, 10, 200, 100, true, 1000) == 1
+        assert handle_new_surface(mut srv, 11, 300, 150, true, 1001) == 1
+        assert srv.outputs[0].surfaces[0].x == 0 && srv.outputs[0].surfaces[0].y == 0
+        assert srv.outputs[0].surfaces[1].x == 50 && srv.outputs[0].surfaces[1].y == 50
+        assert srv.layers.layers.len() == 2
+        // failed state test aborts, flags untouched
+        let bad = output_frame(mut srv, "HDMI-A-1", [true, true], false)
+        assert !bad.tested_ok && srv.outputs[0].surfaces[0].first_commit
+        // surface 10 scans out, 11 falls back to texture render
+        let out = output_frame(mut srv, "HDMI-A-1", [true, false], true)
+        assert out.tested_ok
+        assert out.fallback_ids.len() == 1 && out.fallback_ids[0] == 11
+        assert out.scanout_logged.len() == 1 && out.scanout_logged[0] == 10
+        assert out.cannot_log.len() == 1 && out.cannot_log[0] == 11
+        // steady state: no transition logs
+        let out2 = output_frame(mut srv, "HDMI-A-1", [true, false], true)
+        assert out2.fallback_ids.len() == 1
+        assert out2.scanout_logged.len() == 0 && out2.cannot_log.len() == 0
+        // acceptance flip logs the transitions the other way
+        let out3 = output_frame(mut srv, "HDMI-A-1", [false, true], true)
+        assert out3.cannot_log.len() == 1 && out3.cannot_log[0] == 10
+        assert out3.scanout_logged.len() == 1 && out3.scanout_logged[0] == 11
+        surface_commit(mut srv, 11, false, 0)
+        assert !srv.outputs[0].surfaces[1].has_buffer
+        surface_destroy(mut srv, 10)
+        assert srv.outputs[0].surfaces.len() == 1
+        assert srv.outputs[0].surfaces[0].surface_id == 11
+    }
+}

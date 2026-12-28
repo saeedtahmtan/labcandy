@@ -1,0 +1,347 @@
+/// Converted from wlroots `xwayland/selection/dnd.c`:
+/// XDND bridge between Wayland drags and X11 clients —
+/// dnd action <-> XdndAction atom mapping (copy checked
+/// first, then move, then ask; PRIVATE reads as copy on
+/// the way in), XdndEnter (<=3 mime types embedded in
+/// the message, else the multi-type bit + XdndTypeList
+/// property on the dnd selection window), XdndPosition
+/// (x<<16|y packing + time + action atom), XdndDrop,
+/// XdndLeave, XdndStatus handling (ignored without a
+/// drag or on focus-window mismatch; accepted bit +
+/// negotiated action stored on the source), XdndFinished
+/// handling (only for a finished drag with a seat drag
+/// source and matching drop focus), and the drag
+/// focus/motion/drop/destroy seat handlers (focus change
+/// sends leave + NONE action to the old window before
+/// enter on the new; drag destroy sends leave only when
+/// unaccepted and deliberately keeps drag focus; source
+/// destroy clears drag+drop focus).
+///
+/// Adaptations: drag source state is a `DndState` record
+/// holding model window ids and a DataSource-shaped
+/// action/accepted pair (actions use the
+/// wlr_data_source ACTION_* protocol bits: copy=1,
+/// move=2, link=4; the wl ask bit is 4 on the wire —
+/// see ASK below); sent client messages are recorded in
+/// `events` with their data32 words.
+namespace wlood.xwayland.selection.dnd
+
+pub const ACTION_NONE: u32 = 0
+pub const ACTION_COPY: u32 = 1
+pub const ACTION_MOVE: u32 = 2
+pub const ACTION_ASK: u32 = 4
+
+pub const MSG_ENTER: i64 = 0
+pub const MSG_POSITION: i64 = 1
+pub const MSG_DROP: i64 = 2
+pub const MSG_LEAVE: i64 = 3
+
+pub struct DndEvent {
+    pub kind: i64,
+    pub window: u32,
+    pub d0: u32,
+    pub d1: u32,
+    pub d2: u32,
+    pub d3: u32,
+    pub d4: u32,
+}
+
+pub struct DndState {
+    pub drag_present: bool,
+    pub handlers_linked: bool,
+    pub drag_focus_window: u32,
+    pub drag_focus_x: i64,
+    pub drag_focus_y: i64,
+    pub drop_focus_window: u32,
+    pub source_mimes: Vec<str>,
+    pub source_actions: u32,
+    pub accepted: bool,
+    pub current_action: u32,
+    pub finished: bool,
+    pub dnd_finished_action: u32,
+    pub dnd_finished_performed: bool,
+    pub events: Vec<DndEvent>,
+    pub last_type_list: Vec<u32>,
+}
+
+pub fn new_dnd() -> DndState {
+    DndState {
+        drag_present: false, handlers_linked: false,
+        drag_focus_window: 0, drag_focus_x: 0, drag_focus_y: 0,
+        drop_focus_window: 0, source_mimes: std.Vec.new(),
+        source_actions: 4294967295u32, accepted: false,
+        current_action: 0, finished: false, dnd_finished_action: 0,
+        dnd_finished_performed: false, events: std.Vec.new(),
+        last_type_list: std.Vec.new(),
+    }
+}
+
+/// data_device_manager_dnd_action_to_atom: copy, then
+/// move, then ask (C if/else-if priority order).
+pub fn action_to_atom(actions: u32) -> u32 {
+    if (actions & ACTION_COPY) != 0 {
+        wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_COPY)
+    } else if (actions & ACTION_MOVE) != 0 {
+        wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_MOVE)
+    } else if (actions & ACTION_ASK) != 0 {
+        wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_ASK)
+    } else {
+        0
+    }
+}
+
+/// dnd action from atom: COPY and PRIVATE both read copy.
+pub fn action_from_atom(atom: u32) -> u32 {
+    if atom == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_COPY) || atom == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_PRIVATE) {
+        ACTION_COPY
+    } else if atom == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_MOVE) {
+        ACTION_MOVE
+    } else if atom == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_ASK) {
+        ACTION_ASK
+    } else {
+        ACTION_NONE
+    }
+}
+
+fn push_event(mut d: DndState, kind: i64, window: u32, d0: u32, d1: u32, d2: u32, d3: u32, d4: u32) {
+    d.events.push(DndEvent { kind, window, d0, d1, d2, d3, d4 })
+}
+
+/// xwm_dnd_send_enter.
+pub fn send_enter(mut mgr: wlood.xwayland.selection.selection.XwmSelections, mut d: DndState) {
+    if !d.drag_present || d.drag_focus_window == 0 {
+        return
+    }
+    let n = d.source_mimes.len()
+    let d1 = wlood.xwayland.selection.selection.XDND_VERSION << 24
+    let type_list: Vec<u32> = std.Vec.new()
+    let embedded: Vec<u32> = std.Vec.new()
+    if n <= 3 {
+        for m in d.source_mimes.view_of() {
+            embedded.push(wlood.xwayland.selection.selection.mime_to_atom(mut mgr.clone(), m.clone()))
+        }
+    } else {
+        d1 = d1 | 1
+        for m in d.source_mimes.view_of() {
+            type_list.push(wlood.xwayland.selection.selection.mime_to_atom(mut mgr.clone(), m.clone()))
+        }
+    }
+    d.last_type_list = type_list
+    let d2 = if embedded.len() > 0 { embedded[0] } else { 0 }
+    let d3 = if embedded.len() > 1 { embedded[1] } else { 0 }
+    let d4 = if embedded.len() > 2 { embedded[2] } else { 0 }
+    push_event(mut d, MSG_ENTER, d.drag_focus_window, mgr.dnd.window, d1, d2, d3, d4)
+}
+
+/// xwm_dnd_send_position: (x << 16) | y, time, action.
+pub fn send_position(mut d: DndState, dnd_window: u32, time: u32, x: i64, y: i64) {
+    if !d.drag_present || d.drag_focus_window == 0 {
+        return
+    }
+    let packed = (((x & 65535) << 16) | (y & 65535)).to_u32()
+    push_event(mut d, MSG_POSITION, d.drag_focus_window, dnd_window, 0, packed, time, action_to_atom(d.source_actions))
+}
+
+/// xwm_dnd_send_drop.
+pub fn send_drop(mut d: DndState, dnd_window: u32, time: u32) {
+    if !d.drag_present || d.drag_focus_window == 0 {
+        return
+    }
+    push_event(mut d, MSG_DROP, d.drag_focus_window, dnd_window, 0, time, 0, 0)
+}
+
+/// xwm_dnd_send_leave.
+pub fn send_leave(mut d: DndState, dnd_window: u32) {
+    if d.drag_focus_window == 0 {
+        return
+    }
+    push_event(mut d, MSG_LEAVE, d.drag_focus_window, dnd_window, 0, 0, 0, 0)
+}
+
+/// xwm_handle_selection_client_message for XdndStatus /
+/// XdndFinished. `data` is the five data32 words.
+/// Returns 1 when handled (including ignored cases).
+pub fn handle_client_message(mut d: DndState, type_atom: u32, data: Vec<u32>, seat_has_drag_source: bool) -> i64 {
+    if type_atom == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_STATUS) {
+        if !d.drag_present {
+            return 1
+        }
+        if d.drag_focus_window == 0 || data[0] != d.drag_focus_window {
+            return 1
+        }
+        d.accepted = (data[1] & 1) != 0
+        d.current_action = action_from_atom(data[4])
+        return 1
+    }
+    if type_atom == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_FINISHED) {
+        if !seat_has_drag_source || d.drag_present {
+            return 1
+        }
+        if d.drop_focus_window == 0 || data[0] != d.drop_focus_window {
+            return 1
+        }
+        d.dnd_finished_performed = (data[1] & 1) != 0
+        d.dnd_finished_action = action_from_atom(data[2])
+        d.finished = true
+        return 1
+    }
+    0
+}
+
+/// xwm_set_drag_focus: same focus is a no-op; old focus
+/// gets NONE action + XdndLeave; new focus gets Enter.
+pub fn set_drag_focus(mut mgr: wlood.xwayland.selection.selection.XwmSelections, mut d: DndState, focus_window: u32, focus_x: i64, focus_y: i64) {
+    if focus_window == d.drag_focus_window {
+        return
+    }
+    if d.drag_focus_window != 0 {
+        d.current_action = ACTION_NONE
+        send_leave(mut d, mgr.dnd.window)
+    }
+    d.drag_focus_window = focus_window
+    d.drag_focus_x = focus_x
+    d.drag_focus_y = focus_y
+    if focus_window != 0 {
+        send_enter(mut mgr, mut d)
+    }
+}
+
+/// seat_handle_drag_motion: surface-origin + local offset.
+pub fn drag_motion(mut d: DndState, dnd_window: u32, time: u32, sx: i64, sy: i64) {
+    if d.drag_focus_window == 0 {
+        return
+    }
+    send_position(mut d, dnd_window, time, d.drag_focus_x + sx, d.drag_focus_y + sy)
+}
+
+/// seat_handle_drag_drop: remember drop focus, send drop.
+pub fn drag_drop(mut d: DndState, dnd_window: u32, time: u32) {
+    if d.drag_focus_window == 0 {
+        return
+    }
+    d.drop_focus_window = d.drag_focus_window
+    send_drop(mut d, dnd_window, time)
+}
+
+/// seat_handle_drag_destroy: leave only when unaccepted;
+/// drag focus intentionally retained for the data read.
+pub fn drag_destroy(mut d: DndState, dnd_window: u32) {
+    if d.drag_focus_window != 0 && !d.accepted {
+        send_leave(mut d, dnd_window)
+    }
+    d.drag_present = false
+    d.handlers_linked = false
+}
+
+/// seat_handle_drag_source_destroy: clears both foci.
+pub fn drag_source_destroy(mut d: DndState) {
+    d.handlers_linked = false
+    d.drag_focus_window = 0
+    d.drop_focus_window = 0
+}
+
+/// xwm_seat_handle_start_drag: reset foci, link handlers
+/// when a drag is present.
+pub fn seat_start_drag(mut d: DndState, present: bool, mimes: Vec<str>, actions: u32) {
+    d.drag_focus_window = 0
+    d.drop_focus_window = 0
+    d.drag_present = present
+    d.handlers_linked = present
+    d.accepted = false
+    d.current_action = 0
+    d.finished = false
+    if present {
+        d.source_mimes = mimes.clone()
+        d.source_actions = actions
+    } else {
+        d.source_mimes = std.Vec.new()
+        d.source_actions = 4294967295u32
+    }
+}
+
+/// xwm_seat_unlink_drag_handlers.
+pub fn unlink_drag_handlers(mut d: DndState) {
+    d.handlers_linked = false
+}
+
+test "dnd: action mapping priority and private-as-copy" {
+    assert action_to_atom(ACTION_COPY | ACTION_MOVE) == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_COPY)
+    assert action_to_atom(ACTION_MOVE | ACTION_ASK) == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_MOVE)
+    assert action_to_atom(ACTION_ASK) == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_ASK)
+    assert action_to_atom(0) == 0
+    assert action_from_atom(wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_PRIVATE)) == ACTION_COPY
+    assert action_from_atom(wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_MOVE)) == ACTION_MOVE
+    assert action_from_atom(9999) == ACTION_NONE
+}
+
+test "dnd: enter embedded vs type-list, position packing" {
+    let mgr = wlood.xwayland.selection.selection.new_manager(600)
+    let d = new_dnd()
+    seat_start_drag(mut d, true, ["text/plain".clone(), "image/png".clone()], ACTION_MOVE)
+    set_drag_focus(mut mgr, mut d, 4242, 10, 20)
+    assert d.events.len() == 1 && d.events[0].kind == MSG_ENTER
+    assert d.events[0].d1 == (5u32 << 24)
+    assert d.events[0].d2 == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_TEXT)
+    assert d.events[0].d0 == mgr.dnd.window && d.events[0].window == 4242
+    drag_motion(mut d, mgr.dnd.window, 99, 3, 4)
+    assert d.events.len() == 2 && d.events[1].kind == MSG_POSITION
+    assert d.events[1].d2 == ((13u32 << 16) | 24)
+    assert d.events[1].d3 == 99
+    assert d.events[1].d4 == wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_MOVE)
+    // >3 types: multi bit + type list recorded
+    let d2 = new_dnd()
+    seat_start_drag(mut d2, true, ["a/b".clone(), "c/d".clone(), "e/f".clone(), "g/h".clone()], ACTION_COPY)
+    set_drag_focus(mut mgr, mut d2, 555, 0, 0)
+    assert d2.events[0].d1 == ((5u32 << 24) | 1)
+    assert d2.last_type_list.len() == 4 && d2.events[0].d2 == 0
+    // focus switch sends leave to the old window first
+    set_drag_focus(mut mgr, mut d, 7777, 1, 1)
+    assert d.events[d.events.len() - 2].kind == MSG_LEAVE && d.events[d.events.len() - 2].window == 4242
+    assert d.current_action == ACTION_NONE
+    // clear focus
+    set_drag_focus(mut mgr, mut d, 0, 0, 0)
+    assert d.drag_focus_window == 0
+}
+
+test "dnd: status/finished handling and drop/destroy flows" {
+    let d = new_dnd()
+    let status = wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_STATUS)
+    let finished = wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_FINISHED)
+    let copy_atom = wlood.xwayland.selection.selection.atom_value(wlood.xwayland.selection.selection.ATOM_DND_ACTION_COPY)
+    // status ignored without drag
+    assert handle_client_message(mut d, status, [1, 1, 0, 0, copy_atom].clone(), true) == 1
+    assert !d.accepted
+    let mgr = wlood.xwayland.selection.selection.new_manager(700)
+    seat_start_drag(mut d, true, ["text/plain".clone()], ACTION_COPY)
+    set_drag_focus(mut mgr, mut d, 1000, 0, 0)
+    // wrong window ignored
+    assert handle_client_message(mut d, status, [2000, 1, 0, 0, copy_atom].clone(), true) == 1
+    assert !d.accepted
+    // matching status records accepted + action
+    assert handle_client_message(mut d, status, [1000, 1, 0, 0, copy_atom].clone(), true) == 1
+    assert d.accepted && d.current_action == ACTION_COPY
+    // finished ignored while drag still present
+    assert handle_client_message(mut d, finished, [1000, 1, copy_atom, 0, 0].clone(), true) == 1
+    assert !d.finished
+    drag_drop(mut d, mgr.dnd.window, 1234)
+    assert d.drop_focus_window == 1000
+    assert d.events[d.events.len() - 1].kind == MSG_DROP && d.events[d.events.len() - 1].d2 == 1234
+    // drag destroy while accepted: no leave, focus retained
+    let ev_count = d.events.len()
+    drag_destroy(mut d, mgr.dnd.window)
+    assert !d.drag_present && d.drag_focus_window == 1000 && d.events.len() == ev_count
+    // finished now accepted (drop focus matches)
+    assert handle_client_message(mut d, finished, [1000, 1, copy_atom, 0, 0].clone(), true) == 1
+    assert d.finished && d.dnd_finished_performed && d.dnd_finished_action == ACTION_COPY
+    // unaccepted destroy sends leave
+    let d2 = new_dnd()
+    seat_start_drag(mut d2, true, ["text/plain".clone()], ACTION_COPY)
+    set_drag_focus(mut mgr, mut d2, 3000, 0, 0)
+    drag_destroy(mut d2, mgr.dnd.window)
+    assert d2.events[d2.events.len() - 1].kind == MSG_LEAVE
+    // source destroy clears foci
+    drag_source_destroy(mut d2)
+    assert d2.drag_focus_window == 0
+    // unknown type not handled
+    assert handle_client_message(mut d2, 99999, [0, 0, 0, 0, 0].clone(), true) == 0
+}

@@ -1,0 +1,202 @@
+/// Converted from wlroots `types/wlr_xdg_dialog_v1.c`:
+/// xdg_wm_dialog_v1 creates at most one xdg_dialog_v1 per
+/// xdg_toplevel (a second is ALREADY_USED); a dialog emits
+/// set_modal only on change, ignores requests once inert
+/// (toplevel destroyed), and is destroyed with its toplevel.
+namespace wlood.types.wlr_xdg_dialog_v1
+
+pub const VERSION: u32 = 1
+pub const ERR_ALREADY_USED: i64 = 0
+
+pub const EV_NEW_DIALOG: i64 = 1
+pub const EV_SET_MODAL: i64 = 2
+pub const EV_DESTROY: i64 = 3
+pub const EV_WM_DESTROY: i64 = 4
+
+pub struct Event {
+    pub kind: i64,
+    pub dialog_id: u64,
+    pub toplevel_id: u64,
+    pub modal: bool,
+}
+
+pub struct Dialog {
+    pub id: u64,
+    pub toplevel_id: u64,
+    pub surface_id: u64,
+    pub modal: bool,
+    pub inert: bool,
+    pub destroyed: bool,
+}
+
+pub struct WmDialog {
+    pub valid: bool,
+    pub version: u32,
+    pub next_id: u64,
+    pub dialogs: Vec<Dialog>,
+    pub events: Vec<Event>,
+}
+
+fn blank(kind: i64, dialog_id: u64, toplevel_id: u64) -> Event {
+    Event { kind, dialog_id, toplevel_id, modal: false }
+}
+
+pub fn new_manager() -> WmDialog {
+    new_manager_version(VERSION)
+}
+
+pub fn create_manager() -> WmDialog {
+    new_manager()
+}
+
+pub fn new_manager_version(version: u32) -> WmDialog {
+    let v = if version > VERSION { VERSION } else { version }
+    WmDialog { valid: true, version: v, next_id: 1, dialogs: std.Vec.new(), events: std.Vec.new() }
+}
+
+pub fn find(mgr: WmDialog, toplevel_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.dialogs.len() {
+        if mgr.dialogs[i].toplevel_id == toplevel_id && !mgr.dialogs[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn dialog_for_toplevel(mgr: WmDialog, toplevel_id: u64) -> i64 {
+    find(mgr, toplevel_id)
+}
+
+/// wm_get_xdg_dialog. Returns (error_code, dialog_index):
+/// ERR_ALREADY_USED when the toplevel already has a dialog.
+pub fn get_xdg_dialog(mut mgr: WmDialog, toplevel_id: u64, surface_id: u64) -> (i64, u64) {
+    if !mgr.valid {
+        return (ERR_ALREADY_USED, 0)
+    }
+    if find(mgr, toplevel_id) >= 0 {
+        return (ERR_ALREADY_USED, 0)
+    }
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    let at = mgr.dialogs.len()
+    mgr.dialogs.push(Dialog { id, toplevel_id, surface_id, modal: false, inert: false, destroyed: false })
+    mgr.events.push(blank(EV_NEW_DIALOG, id, toplevel_id))
+    (0, at)
+}
+
+fn set_modal_inner(mut mgr: WmDialog, idx: u64, modal: bool) -> bool {
+    if mgr.dialogs[idx].destroyed || mgr.dialogs[idx].inert {
+        return false
+    }
+    if mgr.dialogs[idx].modal == modal {
+        return true
+    }
+    mgr.dialogs[idx].modal = modal
+    let ev = blank(EV_SET_MODAL, mgr.dialogs[idx].id, mgr.dialogs[idx].toplevel_id)
+    ev.modal = modal
+    mgr.events.push(ev)
+    true
+}
+
+pub fn handle_set_modal(mut mgr: WmDialog, idx: u64) -> bool {
+    set_modal_inner(mut mgr, idx, true)
+}
+
+pub fn handle_unset_modal(mut mgr: WmDialog, idx: u64) -> bool {
+    set_modal_inner(mut mgr, idx, false)
+}
+
+/// wlr_xdg_dialog_v1_try_from_wlr_xdg_toplevel.
+pub fn try_from_toplevel(mgr: WmDialog, toplevel_id: u64) -> Option<Dialog> {
+    let idx = find(mgr, toplevel_id)
+    if idx < 0 {
+        return Option.None
+    }
+    let d = mgr.dialogs[idx.to_u64()]
+    Option.Some(Dialog { id: d.id, toplevel_id: d.toplevel_id, surface_id: d.surface_id, modal: d.modal, inert: d.inert, destroyed: d.destroyed })
+}
+
+/// Toplevel destroyed: dialog destroyed (inert; modal requests
+/// become no-ops) and a destroy event is emitted.
+pub fn on_toplevel_destroyed(mut mgr: WmDialog, toplevel_id: u64) {
+    let idx = find(mgr, toplevel_id)
+    if idx < 0 {
+        return
+    }
+    let u = idx.to_u64()
+    mgr.dialogs[u].destroyed = true
+    mgr.dialogs[u].inert = true
+    let id = mgr.dialogs[u].id
+    mgr.events.push(blank(EV_DESTROY, id, toplevel_id))
+}
+
+pub fn destroy_dialog(mut mgr: WmDialog, idx: u64) {
+    if mgr.dialogs[idx].destroyed {
+        return
+    }
+    mgr.dialogs[idx].destroyed = true
+    mgr.dialogs[idx].inert = true
+    let id = mgr.dialogs[idx].id
+    let top = mgr.dialogs[idx].toplevel_id
+    mgr.events.push(blank(EV_DESTROY, id, top))
+}
+
+pub fn drain_events(mut mgr: WmDialog) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    for e in mgr.events.view_of() {
+        out.push(Event { kind: e.kind, dialog_id: e.dialog_id, toplevel_id: e.toplevel_id, modal: e.modal })
+    }
+    mgr.events = std.Vec.new()
+    out
+}
+
+/// display destroy: WmDialog destroyed event, all dialogs gone.
+pub fn destroy_manager(mut mgr: WmDialog) {
+    if !mgr.valid {
+        return
+    }
+    mgr.valid = false
+    let i = 0u64
+    let n = mgr.dialogs.len()
+    while i < n {
+        mgr.dialogs[i].destroyed = true
+        mgr.dialogs[i].inert = true
+        i = i + 1
+    }
+    mgr.events.push(blank(EV_WM_DESTROY, 0, 0))
+}
+
+test "xdg dialog: one per toplevel, modal change-only, inert on destroy" {
+    let mgr = new_manager()
+    let (e0, d) = get_xdg_dialog(mut mgr, 10, 100)
+    assert e0 == 0
+    let (err, _) = get_xdg_dialog(mut mgr, 10, 100)
+    assert err == ERR_ALREADY_USED
+    let (_, d2) = get_xdg_dialog(mut mgr, 11, 101)
+    assert d2 == 1 && mgr.dialogs.len() == 2
+    assert handle_set_modal(mut mgr, d)
+    assert mgr.dialogs[d].modal
+    let evs = drain_events(mut mgr)
+    assert evs.len() == 3 && evs[2].kind == EV_SET_MODAL && evs[2].modal
+    // no change -> no new event
+    assert handle_set_modal(mut mgr, d)
+    assert drain_events(mut mgr).len() == 0
+    assert handle_unset_modal(mut mgr, d)
+    assert !mgr.dialogs[d].modal
+    assert drain_events(mut mgr).len() == 1
+    let got = try_from_toplevel(mgr, 10)
+    assert got.is_some()
+    on_toplevel_destroyed(mut mgr, 10)
+    assert mgr.dialogs[d].destroyed && mgr.dialogs[d].inert
+    assert !handle_set_modal(mut mgr, d)
+    assert !mgr.dialogs[d].modal
+    assert try_from_toplevel(mgr, 10).is_none()
+    // a fresh dialog may be created for a new toplevel meanwhile
+    assert find(mgr, 11) == d2.to_i64()
+    destroy_dialog(mut mgr, d2)
+    assert mgr.dialogs[d2].destroyed
+    destroy_manager(mut mgr)
+    assert !mgr.valid
+}

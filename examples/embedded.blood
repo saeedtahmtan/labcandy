@@ -1,0 +1,181 @@
+/// Converted from wlroots `examples/embedded.c`: a
+/// compositor embedded in a client of a remote compositor.
+/// Modelled: registry global binding (wl_compositor v4,
+/// wl_subcompositor v1, xdg_wm_base v1), the main-surface
+/// frame-callback draw loop (draw only when no frame callback
+/// pending; xdg configure acks serial and draws if idle),
+/// toplevel configure size adoption (500x500 default, ignore
+/// 0 sizes), initial-commit toplevel size 0,0, the child
+/// subsurface output position (20,20), and EGL config/context
+/// attribute lists.
+namespace wlood.examples.embedded
+
+pub const DEFAULT_WIDTH: i64 = 500
+pub const DEFAULT_HEIGHT: i64 = 500
+pub const CHILD_X: i64 = 20
+pub const CHILD_Y: i64 = 20
+
+@derive(Copy)
+pub struct Surface {
+    pub id: u64,
+    pub is_toplevel: bool,
+    pub size_zero_requested: bool,
+}
+
+pub struct Embedded {
+    pub width: i64,
+    pub height: i64,
+    pub has_compositor: bool,
+    pub has_subcompositor: bool,
+    pub has_wm_base: bool,
+    pub frame_pending: bool,
+    pub frames_drawn: u64,
+    pub last_acked_serial: u32,
+    pub surfaces: Vec<Surface>,
+    pub next_surface: u64,
+}
+
+pub fn new_embedded() -> Embedded {
+    Embedded {
+        width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT,
+        has_compositor: false, has_subcompositor: false, has_wm_base: false,
+        frame_pending: false, frames_drawn: 0, last_acked_serial: 0,
+        surfaces: std.Vec.new(), next_surface: 1,
+    }
+}
+
+/// registry handle_global.
+pub fn handle_global(mut e: Embedded, iface: str) -> bool {
+    if iface == "wl_compositor" {
+        e.has_compositor = true
+        return true
+    }
+    if iface == "wl_subcompositor" {
+        e.has_subcompositor = true
+        return true
+    }
+    if iface == "xdg_wm_base" {
+        e.has_wm_base = true
+        return true
+    }
+    false
+}
+
+pub fn globals_ready(e: Embedded) -> bool {
+    e.has_compositor && e.has_subcompositor && e.has_wm_base
+}
+
+/// draw_main_surface: request frame callback, clear red, swap.
+pub fn draw_main_surface(mut e: Embedded) -> bool {
+    if e.frame_pending {
+        return false
+    }
+    e.frame_pending = true
+    e.frames_drawn = e.frames_drawn + 1
+    true
+}
+
+/// frame_handle_done: callback destroyed, redraw.
+pub fn frame_done(mut e: Embedded) -> bool {
+    e.frame_pending = false
+    draw_main_surface(mut e)
+}
+
+/// xdg_surface configure: ack serial; draw when idle.
+pub fn surface_configure(mut e: Embedded, serial: u32) -> bool {
+    e.last_acked_serial = serial
+    if !e.frame_pending {
+        return draw_main_surface(mut e)
+    }
+    false
+}
+
+/// xdg_toplevel configure: adopt nonzero size.
+pub fn toplevel_configure(mut e: Embedded, w: i64, h: i64) {
+    if w != 0 && h != 0 {
+        e.width = w
+        e.height = h
+    }
+}
+
+pub fn handle_new_surface(mut e: Embedded, is_toplevel: bool) -> u64 {
+    let id = e.next_surface
+    e.next_surface = id + 1
+    e.surfaces.push(Surface { id, is_toplevel, size_zero_requested: false })
+    id
+}
+
+/// surface commit: initial toplevel commit gets size (0,0).
+pub fn surface_commit(mut e: Embedded, id: u64) {
+    let i = 0u64
+    while i < e.surfaces.len() {
+        if e.surfaces[i].id == id && e.surfaces[i].is_toplevel {
+            e.surfaces[i].size_zero_requested = true
+        }
+        i = i + 1
+    }
+}
+
+/// EGL config attribs from init_egl (key,value pairs, EGL_NONE=0x3038).
+pub fn egl_config_attribs() -> Vec<i64> {
+    let v: Vec<i64> = std.Vec.new()
+    v.push(0x3040)
+    v.push(4)
+    v.push(0x3024)
+    v.push(8)
+    v.push(0x3023)
+    v.push(8)
+    v.push(0x3022)
+    v.push(8)
+    v.push(0x3021)
+    v.push(8)
+    v.push(0x3033)
+    v.push(0x40)
+    v.push(0x3038)
+    v
+}
+
+pub fn egl_context_attribs() -> Vec<i64> {
+    let v: Vec<i64> = std.Vec.new()
+    v.push(0x3098)
+    v.push(2)
+    v.push(0x3038)
+    v
+}
+
+pub fn child_output_pos() -> (i64, i64) {
+    (CHILD_X, CHILD_Y)
+}
+
+test "embedded: globals, frame loop, configure sizes" {
+    provide { std.os.Libc } {
+        let e = new_embedded()
+        assert e.width == 500 && e.height == 500
+        assert !globals_ready(e)
+        assert !handle_global(mut e, "wl_output")
+        assert handle_global(mut e, "wl_compositor")
+        assert handle_global(mut e, "wl_subcompositor")
+        assert handle_global(mut e, "xdg_wm_base")
+        assert globals_ready(e)
+        toplevel_configure(mut e, 0, 300)
+        assert e.width == 500 && e.height == 500
+        toplevel_configure(mut e, 800, 600)
+        assert e.width == 800 && e.height == 600
+        // first draw only; configure acks but does not double-draw
+        assert surface_configure(mut e, 7) && e.last_acked_serial == 7
+        assert e.frame_pending && e.frames_drawn == 1
+        assert !surface_configure(mut e, 8) && e.frames_drawn == 1
+        assert !draw_main_surface(mut e)
+        assert frame_done(mut e) && e.frames_drawn == 2 && e.frame_pending
+        let s1 = handle_new_surface(mut e, true)
+        let s2 = handle_new_surface(mut e, false)
+        surface_commit(mut e, s1)
+        surface_commit(mut e, s2)
+        assert e.surfaces[0].size_zero_requested && !e.surfaces[1].size_zero_requested
+        let cfg = egl_config_attribs()
+        assert cfg.len() == 13 && cfg[12] == 0x3038
+        assert egl_context_attribs()[1] == 2
+        let (cx, cy) = child_output_pos()
+        assert cx == 20 && cy == 20
+    }
+}

@@ -1,0 +1,125 @@
+/// Converted from wlroots `examples/simple.c`: minimal
+/// compositor cycling the clear color (inc = (dec+1)%3,
+/// color[inc] += ms/2000, color[dec] -= ms/2000, wrap at <0),
+/// Escape terminates. Outputs/keyboards are value records;
+/// frame() is output_frame_notify's color math.
+namespace wlood.examples.simple
+
+pub const KEY_ESCAPE: i64 = 0xff1b
+
+@derive(Copy)
+pub struct SampleOutput {
+    pub id: u64,
+    pub width: i64,
+    pub height: i64,
+}
+
+pub struct SampleState {
+    pub outputs: Vec<SampleOutput>,
+    pub next_output: u64,
+    pub last_frame_ms: i64,
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+    pub dec: i64,
+    pub terminated: bool,
+}
+
+pub fn new_state() -> SampleState {
+    SampleState {
+        outputs: std.Vec.new(), next_output: 1, last_frame_ms: 0,
+        r: 1.0, g: 0.0, b: 0.0, a: 1.0, dec: 0, terminated: false,
+    }
+}
+
+fn color_at(s: SampleState, idx: i64) -> f64 {
+    if idx == 0 {
+        s.r
+    } else if idx == 1 {
+        s.g
+    } else if idx == 2 {
+        s.b
+    } else {
+        s.a
+    }
+}
+
+fn set_color(mut s: SampleState, idx: i64, v: f64) {
+    if idx == 0 {
+        s.r = v
+    } else if idx == 1 {
+        s.g = v
+    } else if idx == 2 {
+        s.b = v
+    } else {
+        s.a = v
+    }
+}
+
+/// output_frame_notify color step for frame at now_ms.
+pub fn frame_step(mut s: SampleState, now_ms: i64) -> (f64, f64, f64, f64) {
+    let ms = (now_ms - s.last_frame_ms).to_f64()
+    let inc = (s.dec + 1) % 3
+    set_color(mut s, inc, color_at(s, inc) + ms / 2000.0)
+    set_color(mut s, s.dec, color_at(s, s.dec) - ms / 2000.0)
+    if color_at(s, s.dec) < 0.0 {
+        set_color(mut s, inc, 1.0)
+        set_color(mut s, s.dec, 0.0)
+        s.dec = inc
+    }
+    s.last_frame_ms = now_ms
+    (s.r, s.g, s.b, s.a)
+}
+
+pub fn new_output(mut s: SampleState, width: i64, height: i64) -> u64 {
+    let id = s.next_output
+    s.next_output = id + 1
+    s.outputs.push(SampleOutput { id, width, height })
+    id
+}
+
+pub fn remove_output(mut s: SampleState, id: u64) {
+    let kept: Vec<SampleOutput> = std.Vec.new()
+    for o in s.outputs.view_of() {
+        if o.id != id {
+            kept.push(o)
+        }
+    }
+    s.outputs = kept
+}
+
+/// keyboard_key_notify: Escape terminates the display.
+pub fn key_event(mut s: SampleState, keysym: i64) -> bool {
+    if keysym == KEY_ESCAPE {
+        s.terminated = true
+        return true
+    }
+    false
+}
+
+test "simple: color cycling wraps dec channel" {
+    provide { std.os.Libc } {
+        let s = new_state()
+        let oid = new_output(mut s, 1920, 1080)
+        assert s.outputs.len() == 1 && oid == 1
+        // 100ms: g += 0.05, r -= 0.05 (inc=1, dec=0)
+        let (r, g, b, a) = frame_step(mut s, 100)
+        assert r > 0.94 && r < 0.96 && g > 0.04 && g < 0.06 && b == 0.0 && a == 1.0
+        assert s.dec == 0
+        // keep stepping 100ms frames; eventually dec wraps 0->1 with r reset
+        let t = 100i64
+        let steps = 0u64
+        while s.dec == 0 && steps < 100 {
+            frame_step(mut s, t + 100)
+            t = t + 100
+            steps = steps + 1
+        }
+        assert s.dec == 1 && s.r < 0.0 + 0.001 && s.g > 0.9
+        assert key_event(mut s, KEY_ESCAPE) && s.terminated
+        let s2 = new_state()
+        assert !key_event(mut s2, 65) && !s2.terminated
+        remove_output(mut s, oid)
+        assert s.outputs.len() == 0
+    }
+}

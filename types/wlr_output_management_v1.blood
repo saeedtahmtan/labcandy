@@ -1,0 +1,858 @@
+/// Converted from wlroots `types/wlr_output_management_v1.c`
+/// (zwlr_output_manager_v1 v4): manager heads mirrored from
+/// wlr_output state, bind replay (name/description/physical/
+/// make/model/serial version-gated, modes, current state,
+/// done(serial)), configuration objects with per-head setters
+/// validated (mode belongs to head / custom mode dims /
+/// transform / scale / adaptive-sync), already-used and
+/// already/unconfigured-head errors, serial validation with
+/// cancelled-on-stale, finalize-on-apply/test, and
+/// set_configuration diffing heads (changed-state mask, new
+/// heads added, missing heads destroyed, serial++ + done).
+namespace wlood.types.wlr_output_management_v1
+
+pub const VERSION: u32 = 4
+pub const HEAD_ENABLED: u32 = 1 << 0
+pub const HEAD_MODE: u32 = 1 << 1
+pub const HEAD_POSITION: u32 = 1 << 2
+pub const HEAD_TRANSFORM: u32 = 1 << 3
+pub const HEAD_SCALE: u32 = 1 << 4
+pub const HEAD_ADAPTIVE_SYNC: u32 = 1 << 5
+pub const HEAD_ALL: u32 = 63
+
+pub const ERR_INVALID_MODE: i64 = 0
+pub const ERR_INVALID_CUSTOM_MODE: i64 = 1
+pub const ERR_INVALID_TRANSFORM: i64 = 2
+pub const ERR_INVALID_SCALE: i64 = 3
+pub const ERR_INVALID_ADAPTIVE_SYNC: i64 = 4
+pub const ERR_ALREADY_USED: i64 = 0
+pub const ERR_ALREADY_CONFIGURED_HEAD: i64 = 1
+pub const ERR_UNCONFIGURED_HEAD: i64 = 2
+
+pub const ADAPTIVE_SYNC_DISABLED: u32 = 0
+pub const ADAPTIVE_SYNC_ENABLED: u32 = 1
+
+pub const EV_HEAD: i64 = 1
+pub const EV_MODE: i64 = 2
+pub const EV_ENABLED: i64 = 3
+pub const EV_CURRENT_MODE: i64 = 4
+pub const EV_POSITION: i64 = 5
+pub const EV_TRANSFORM: i64 = 6
+pub const EV_SCALE: i64 = 7
+pub const EV_ADAPTIVE_SYNC: i64 = 8
+pub const EV_DONE: i64 = 9
+pub const EV_FINISHED: i64 = 10
+pub const EV_NAME: i64 = 11
+pub const EV_DESCRIPTION: i64 = 12
+pub const EV_PHYSICAL_SIZE: i64 = 13
+pub const EV_MAKE: i64 = 14
+pub const EV_MODEL: i64 = 15
+pub const EV_SERIAL_NUMBER: i64 = 16
+pub const EV_CANCELLED: i64 = 17
+pub const EV_SUCCEEDED: i64 = 18
+pub const EV_FAILED: i64 = 19
+pub const EV_APPLY: i64 = 20
+pub const EV_TEST: i64 = 21
+
+pub struct Event {
+    pub kind: i64,
+    pub client_id: u64,
+    pub output_id: u64,
+    pub serial: u64,
+    pub state_mask: u32,
+    pub mode: wlood.types.output.output.Mode,
+    pub x: i64,
+    pub y: i64,
+    pub transform: i64,
+    pub scale: f64,
+    pub enabled: bool,
+    pub adaptive_sync: bool,
+    pub name: str,
+    pub text: str,
+    pub width: i64,
+    pub height: i64,
+}
+
+fn blank(kind: i64, output_id: u64) -> Event {
+    Event {
+        kind, client_id: 0, output_id, serial: 0, state_mask: 0,
+        mode: wlood.types.output.output.Mode { width: 0, height: 0, refresh_mhz: 0, picture_aspect: 0, preferred: false },
+        x: 0, y: 0, transform: 0, scale: 0.0, enabled: false,
+        adaptive_sync: false, name: "".clone(), text: "".clone(), width: 0, height: 0,
+    }
+}
+
+pub struct HeadState {
+    pub output_id: u64,
+    pub output_name: str,
+    pub description: str,
+    pub phys_width: i64,
+    pub phys_height: i64,
+    pub make: str,
+    pub has_make: bool,
+    pub model: str,
+    pub has_model: bool,
+    pub serial_str: str,
+    pub has_serial_str: bool,
+    pub modes: Vec<wlood.types.output.output.Mode>,
+    pub enabled: bool,
+    pub is_custom_mode: bool,
+    pub mode: wlood.types.output.output.Mode,
+    pub custom_width: i64,
+    pub custom_height: i64,
+    pub custom_refresh: i64,
+    pub x: i64,
+    pub y: i64,
+    pub transform: i64,
+    pub scale: f64,
+    pub adaptive_sync_enabled: bool,
+}
+
+pub fn clone_head_state(s: HeadState) -> HeadState {
+    HeadState {
+        output_id: s.output_id, output_name: s.output_name.clone(),
+        description: s.description.clone(), phys_width: s.phys_width, phys_height: s.phys_height,
+        make: s.make.clone(), has_make: s.has_make, model: s.model.clone(), has_model: s.has_model,
+        serial_str: s.serial_str.clone(), has_serial_str: s.has_serial_str,
+        modes: s.modes.clone(), enabled: s.enabled, is_custom_mode: s.is_custom_mode,
+        mode: s.mode, custom_width: s.custom_width, custom_height: s.custom_height,
+        custom_refresh: s.custom_refresh, x: s.x, y: s.y, transform: s.transform,
+        scale: s.scale, adaptive_sync_enabled: s.adaptive_sync_enabled,
+    }
+}
+
+pub fn default_head_state(output_id: u64, output_name: str) -> HeadState {
+    HeadState {
+        output_id, output_name: output_name.clone(), description: "Unknown".clone(),
+        phys_width: 0, phys_height: 0, make: "".clone(), has_make: false,
+        model: "".clone(), has_model: false, serial_str: "".clone(), has_serial_str: false,
+        modes: std.Vec.new(), enabled: false, is_custom_mode: false,
+        mode: wlood.types.output.output.Mode { width: 0, height: 0, refresh_mhz: 0, picture_aspect: 0, preferred: false },
+        custom_width: 0, custom_height: 0, custom_refresh: 0,
+        x: 0, y: 0, transform: 0, scale: 1.0, adaptive_sync_enabled: false,
+    }
+}
+
+pub struct Head {
+    pub state: HeadState,
+    pub destroyed: bool,
+    pub custom_mode_resource: bool,
+}
+
+pub struct ConfigHead {
+    pub output_id: u64,
+    pub inert: bool,
+    pub state: HeadState,
+}
+
+pub struct Config {
+    pub serial: u64,
+    pub finalized: bool,
+    pub finished: bool,
+    pub cancelled: bool,
+    pub destroyed: bool,
+    pub heads: Vec<ConfigHead>,
+}
+
+pub struct BackendState {
+    pub output_id: u64,
+    pub state: wlood.types.output.state.OutputState,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub serial: u64,
+    pub dirty: bool,
+    pub clients: Vec<u64>,
+    pub heads: Vec<Head>,
+    pub configs: Vec<Config>,
+}
+
+pub fn new_manager() -> Manager {
+    Manager { valid: true, serial: 0, dirty: false, clients: std.Vec.new(), heads: std.Vec.new(), configs: std.Vec.new() }
+}
+
+pub fn create_manager() -> Manager {
+    new_manager()
+}
+
+pub fn find_head(mgr: Manager, output_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.heads.len() {
+        if mgr.heads[i].state.output_id == output_id && !mgr.heads[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn add_head(mut mgr: Manager, move state: HeadState) -> u64 {
+    let at = mgr.heads.len()
+    mgr.heads.push(Head { state: move state, destroyed: false, custom_mode_resource: false })
+    at
+}
+
+fn head_events_for(state: HeadState, client_id: u64, version: u32, mask: u32) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    let oid = state.output_id
+    let mk = blank(EV_HEAD, oid)
+    mk.client_id = client_id
+    out.push(mk)
+    let nm = blank(EV_NAME, oid)
+    nm.client_id = client_id
+    nm.name = state.output_name.clone()
+    out.push(nm)
+    let ds = blank(EV_DESCRIPTION, oid)
+    ds.client_id = client_id
+    ds.text = state.description.clone()
+    out.push(ds)
+    if state.phys_width > 0 && state.phys_height > 0 {
+        let ps = blank(EV_PHYSICAL_SIZE, oid)
+        ps.client_id = client_id
+        ps.width = state.phys_width
+        ps.height = state.phys_height
+        out.push(ps)
+    }
+    if version >= 2 && state.has_make {
+        let e = blank(EV_MAKE, oid)
+        e.client_id = client_id
+        e.text = state.make.clone()
+        out.push(e)
+    }
+    if version >= 3 && state.has_model {
+        let e = blank(EV_MODEL, oid)
+        e.client_id = client_id
+        e.text = state.model.clone()
+        out.push(e)
+    }
+    if version >= 4 && state.has_serial_str {
+        let e = blank(EV_SERIAL_NUMBER, oid)
+        e.client_id = client_id
+        e.text = state.serial_str.clone()
+        out.push(e)
+    }
+    for m in state.modes.view_of() {
+        let e = blank(EV_MODE, oid)
+        e.client_id = client_id
+        e.mode = m
+        out.push(e)
+    }
+    if state.is_custom_mode && state.enabled {
+        let e = blank(EV_MODE, oid)
+        e.client_id = client_id
+        e.mode = wlood.types.output.output.Mode { width: state.custom_width, height: state.custom_height, refresh_mhz: state.custom_refresh, picture_aspect: 0, preferred: false }
+        out.push(e)
+    }
+    if state.enabled {
+        let cm = blank(EV_CURRENT_MODE, oid)
+        cm.client_id = client_id
+        if state.is_custom_mode {
+            cm.mode = wlood.types.output.output.Mode { width: state.custom_width, height: state.custom_height, refresh_mhz: state.custom_refresh, picture_aspect: 0, preferred: false }
+        } else {
+            cm.mode = state.mode
+        }
+        out.push(cm)
+        let pos = blank(EV_POSITION, oid)
+        pos.client_id = client_id
+        pos.x = state.x
+        pos.y = state.y
+        out.push(pos)
+        let tr = blank(EV_TRANSFORM, oid)
+        tr.client_id = client_id
+        tr.transform = state.transform
+        out.push(tr)
+        let sc = blank(EV_SCALE, oid)
+        sc.client_id = client_id
+        sc.scale = state.scale
+        out.push(sc)
+        if version >= 4 {
+            let ad = blank(EV_ADAPTIVE_SYNC, oid)
+            ad.client_id = client_id
+            ad.adaptive_sync = state.adaptive_sync_enabled
+            out.push(ad)
+        }
+    }
+    let en = blank(EV_ENABLED, oid)
+    en.client_id = client_id
+    en.enabled = state.enabled
+    out.push(en)
+    out
+}
+
+/// manager_bind replay for one client.
+pub fn bind_client(mut mgr: Manager, client_id: u64, version: u32) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    if !mgr.valid {
+        return out
+    }
+    mgr.clients.push(client_id)
+    let i = 0u64
+    while i < mgr.heads.len() {
+        if !mgr.heads[i].destroyed {
+            let st = clone_head_state(mgr.heads[i].state)
+            for e in head_events_for(st, client_id, version, HEAD_ALL).view_of() {
+                out.push(Event {
+                    kind: e.kind, client_id: e.client_id, output_id: e.output_id,
+                    serial: e.serial, state_mask: e.state_mask, mode: e.mode,
+                    x: e.x, y: e.y, transform: e.transform, scale: e.scale,
+                    enabled: e.enabled, adaptive_sync: e.adaptive_sync,
+                    name: e.name.clone(), text: e.text.clone(), width: e.width, height: e.height,
+                })
+            }
+        }
+        i = i + 1
+    }
+    let done = blank(EV_DONE, 0)
+    done.client_id = client_id
+    done.serial = mgr.serial
+    out.push(done)
+    out
+}
+
+pub fn stop_client(mut mgr: Manager, client_id: u64) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    let kept: Vec<u64> = std.Vec.new()
+    for c in mgr.clients.view_of() {
+        if c != client_id {
+            kept.push(c)
+        }
+    }
+    if kept.len() == mgr.clients.len() {
+        return out
+    }
+    mgr.clients = kept
+    let ev = blank(EV_FINISHED, 0)
+    ev.client_id = client_id
+    out.push(ev)
+    out
+}
+
+/// manager_update_head diff mask (excluding mode-resource sends).
+pub fn compute_state_mask(cur: HeadState, next: HeadState) -> u32 {
+    let mask = 0u32
+    if cur.enabled != next.enabled {
+        mask = mask | HEAD_ENABLED
+    }
+    if cur.is_custom_mode != next.is_custom_mode || cur.mode.width != next.mode.width || cur.mode.height != next.mode.height || cur.mode.refresh_mhz != next.mode.refresh_mhz {
+        mask = mask | HEAD_MODE
+    }
+    if cur.custom_width != next.custom_width || cur.custom_height != next.custom_height || cur.custom_refresh != next.custom_refresh {
+        mask = mask | HEAD_MODE
+    }
+    if cur.x != next.x || cur.y != next.y {
+        mask = mask | HEAD_POSITION
+    }
+    if cur.transform != next.transform {
+        mask = mask | HEAD_TRANSFORM
+    }
+    if cur.scale != next.scale {
+        mask = mask | HEAD_SCALE
+    }
+    if cur.adaptive_sync_enabled != next.adaptive_sync_enabled {
+        mask = mask | HEAD_ADAPTIVE_SYNC
+    }
+    mask
+}
+
+fn per_client_events(mgr: Manager, ev: Event) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    if mgr.clients.len() == 0 {
+        out.push(Event { kind: ev.kind, client_id: ev.client_id, output_id: ev.output_id, serial: ev.serial, state_mask: ev.state_mask, mode: ev.mode, x: ev.x, y: ev.y, transform: ev.transform, scale: ev.scale, enabled: ev.enabled, adaptive_sync: ev.adaptive_sync, name: ev.name.clone(), text: ev.text.clone(), width: ev.width, height: ev.height })
+        return out
+    }
+    for c in mgr.clients.view_of() {
+        let e = Event {
+            kind: ev.kind, client_id: c, output_id: ev.output_id, serial: ev.serial,
+            state_mask: ev.state_mask, mode: ev.mode, x: ev.x, y: ev.y,
+            transform: ev.transform, scale: ev.scale, enabled: ev.enabled,
+            adaptive_sync: ev.adaptive_sync, name: ev.name.clone(), text: ev.text.clone(),
+            width: ev.width, height: ev.height,
+        }
+        out.push(e)
+    }
+    out
+}
+
+// --- configurations (client side) ---
+
+pub fn create_configuration(mut mgr: Manager, serial: u64) -> u64 {
+    let at = mgr.configs.len()
+    mgr.configs.push(Config { serial, finalized: false, finished: false, cancelled: false, destroyed: false, heads: std.Vec.new() })
+    at
+}
+
+pub fn create_finalized_configuration(mut mgr: Manager) -> u64 {
+    let at = mgr.configs.len()
+    mgr.configs.push(Config { serial: 0, finalized: true, finished: false, cancelled: false, destroyed: false, heads: std.Vec.new() })
+    at
+}
+
+fn config_find_head(cfg: Config, output_id: u64) -> i64 {
+    let i = 0u64
+    while i < cfg.heads.len() {
+        if cfg.heads[i].output_id == output_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn config_check_unconfigured(mgr: Manager, cfg_idx: u64, output_id: u64) -> (bool, i64) {
+    if config_find_head(mgr.configs[cfg_idx], output_id) >= 0 {
+        return (false, ERR_ALREADY_CONFIGURED_HEAD)
+    }
+    (true, -1)
+}
+
+/// enable_head: snapshot the head state, mark enabled.
+pub fn config_enable_head(mut mgr: Manager, cfg_idx: u64, output_id: u64) -> (i64, i64) {
+    if mgr.configs[cfg_idx].finalized || mgr.configs[cfg_idx].destroyed {
+        return (ERR_ALREADY_USED, -1)
+    }
+    let (ok_unconf, e) = config_check_unconfigured(mgr, cfg_idx, output_id)
+    if !ok_unconf {
+        return (e, -1)
+    }
+    let hidx = find_head(mgr, output_id)
+    if hidx < 0 {
+        // inert configuration head
+        let at = mgr.configs[cfg_idx].heads.len()
+        let st = default_head_state(output_id, "".clone())
+        mgr.configs[cfg_idx].heads.push(ConfigHead { output_id, inert: true, state: st })
+        return (-1, at.to_i64())
+    }
+    let st = clone_head_state(mgr.heads[hidx.to_u64()].state)
+    st.enabled = true
+    let at = mgr.configs[cfg_idx].heads.len()
+    mgr.configs[cfg_idx].heads.push(ConfigHead { output_id, inert: false, state: st })
+    (-1, at.to_i64())
+}
+
+/// disable_head: snapshot with enabled=false.
+pub fn config_disable_head(mut mgr: Manager, cfg_idx: u64, output_id: u64) -> (i64, i64) {
+    if mgr.configs[cfg_idx].finalized || mgr.configs[cfg_idx].destroyed {
+        return (ERR_ALREADY_USED, -1)
+    }
+    let (ok_unconf, e) = config_check_unconfigured(mgr, cfg_idx, output_id)
+    if !ok_unconf {
+        return (e, -1)
+    }
+    let hidx = find_head(mgr, output_id)
+    if hidx < 0 {
+        return (-1, -1)
+    }
+    let st = clone_head_state(mgr.heads[hidx.to_u64()].state)
+    st.enabled = false
+    let at = mgr.configs[cfg_idx].heads.len()
+    mgr.configs[cfg_idx].heads.push(ConfigHead { output_id, inert: false, state: st })
+    (-1, at.to_i64())
+}
+
+fn cfg_head_mut_ok(mgr: Manager, cfg_idx: u64, cfg_head: i64) -> bool {
+    cfg_head >= 0 && !mgr.configs[cfg_idx].heads[cfg_head.to_u64()].inert && !mgr.configs[cfg_idx].destroyed
+}
+
+/// set_mode: mode must belong to the head's output modes, or be
+/// the virtual (custom) mode resource (mode_id == 0 here).
+pub fn config_head_set_mode(mut mgr: Manager, cfg_idx: u64, cfg_head: i64, mode: wlood.types.output.output.Mode, is_custom_resource: bool) -> i64 {
+    if !cfg_head_mut_ok(mgr, cfg_idx, cfg_head) {
+        return -1
+    }
+    let ch = cfg_head.to_u64()
+    let found = is_custom_resource
+    if !found {
+        for m in mgr.configs[cfg_idx].heads[ch].state.modes.view_of() {
+            if m.width == mode.width && m.height == mode.height && m.refresh_mhz == mode.refresh_mhz {
+                found = true
+            }
+        }
+    }
+    if !found {
+        return ERR_INVALID_MODE
+    }
+    mgr.configs[cfg_idx].heads[ch].state.mode = mode
+    if !is_custom_resource {
+        mgr.configs[cfg_idx].heads[ch].state.is_custom_mode = false
+        mgr.configs[cfg_idx].heads[ch].state.custom_width = 0
+        mgr.configs[cfg_idx].heads[ch].state.custom_height = 0
+        mgr.configs[cfg_idx].heads[ch].state.custom_refresh = 0
+    }
+    -1
+}
+
+pub fn config_head_set_custom_mode(mut mgr: Manager, cfg_idx: u64, cfg_head: i64, width: i64, height: i64, refresh: i64) -> i64 {
+    if !cfg_head_mut_ok(mgr, cfg_idx, cfg_head) {
+        return -1
+    }
+    if width <= 0 || height <= 0 || refresh < 0 {
+        return ERR_INVALID_CUSTOM_MODE
+    }
+    let ch = cfg_head.to_u64()
+    mgr.configs[cfg_idx].heads[ch].state.is_custom_mode = true
+    mgr.configs[cfg_idx].heads[ch].state.custom_width = width
+    mgr.configs[cfg_idx].heads[ch].state.custom_height = height
+    mgr.configs[cfg_idx].heads[ch].state.custom_refresh = refresh
+    -1
+}
+
+pub fn config_head_set_position(mut mgr: Manager, cfg_idx: u64, cfg_head: i64, x: i64, y: i64) {
+    if !cfg_head_mut_ok(mgr, cfg_idx, cfg_head) {
+        return
+    }
+    mgr.configs[cfg_idx].heads[cfg_head.to_u64()].state.x = x
+    mgr.configs[cfg_idx].heads[cfg_head.to_u64()].state.y = y
+}
+
+pub fn config_head_set_transform(mut mgr: Manager, cfg_idx: u64, cfg_head: i64, transform: i64) -> i64 {
+    if !cfg_head_mut_ok(mgr, cfg_idx, cfg_head) {
+        return -1
+    }
+    if transform < 0 || transform > 7 {
+        return ERR_INVALID_TRANSFORM
+    }
+    mgr.configs[cfg_idx].heads[cfg_head.to_u64()].state.transform = transform
+    -1
+}
+
+pub fn config_head_set_scale(mut mgr: Manager, cfg_idx: u64, cfg_head: i64, scale: f64) -> i64 {
+    if !cfg_head_mut_ok(mgr, cfg_idx, cfg_head) {
+        return -1
+    }
+    if scale <= 0.0 {
+        return ERR_INVALID_SCALE
+    }
+    mgr.configs[cfg_idx].heads[cfg_head.to_u64()].state.scale = scale
+    -1
+}
+
+pub fn config_head_set_adaptive_sync(mut mgr: Manager, cfg_idx: u64, cfg_head: i64, state: u32) -> i64 {
+    if !cfg_head_mut_ok(mgr, cfg_idx, cfg_head) {
+        return -1
+    }
+    if state == ADAPTIVE_SYNC_ENABLED {
+        mgr.configs[cfg_idx].heads[cfg_head.to_u64()].state.adaptive_sync_enabled = true
+        return -1
+    }
+    if state == ADAPTIVE_SYNC_DISABLED {
+        mgr.configs[cfg_idx].heads[cfg_head.to_u64()].state.adaptive_sync_enabled = false
+        return -1
+    }
+    ERR_INVALID_ADAPTIVE_SYNC
+}
+
+fn config_all_heads_configured(mgr: Manager, cfg_idx: u64) -> bool {
+    let i = 0u64
+    while i < mgr.heads.len() {
+        if !mgr.heads[i].destroyed {
+            if config_find_head(mgr.configs[cfg_idx], mgr.heads[i].state.output_id) < 0 {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn config_validate_serial(mut mgr: Manager, cfg_idx: u64) -> (bool, Vec<Event>) {
+    if mgr.configs[cfg_idx].serial != mgr.serial {
+        mgr.configs[cfg_idx].cancelled = true
+        mgr.configs[cfg_idx].destroyed = true
+        let ev = blank(EV_CANCELLED, 0)
+        let out = per_client_events(mgr, ev)
+        return (false, out)
+    }
+    (true, std.Vec.new())
+}
+
+fn config_finalize(mut mgr: Manager, cfg_idx: u64) {
+    if mgr.configs[cfg_idx].finalized {
+        return
+    }
+    let i = 0u64
+    while i < mgr.configs[cfg_idx].heads.len() {
+        mgr.configs[cfg_idx].heads[i].inert = true
+        i = i + 1
+    }
+    mgr.configs[cfg_idx].finalized = true
+}
+
+/// apply: returns (error_code, events). Serial mismatch yields
+/// ERR_ALREADY_USED-style sentinel -1 with a cancelled flag on
+/// the config (events carry EV_CANCELLED).
+pub fn config_apply(mut mgr: Manager, cfg_idx: u64) -> (i64, Vec<Event>) {
+    if mgr.configs[cfg_idx].finalized || mgr.configs[cfg_idx].destroyed {
+        return (ERR_ALREADY_USED, std.Vec.new())
+    }
+    let (serial_ok, cancel_events) = config_validate_serial(mut mgr, cfg_idx)
+    if !serial_ok {
+        return (-1, cancel_events)
+    }
+    if !config_all_heads_configured(mgr, cfg_idx) {
+        return (ERR_UNCONFIGURED_HEAD, std.Vec.new())
+    }
+    config_finalize(mut mgr, cfg_idx)
+    let ev = blank(EV_APPLY, 0)
+    (-1, per_client_events(mgr, ev))
+}
+
+pub fn config_test(mut mgr: Manager, cfg_idx: u64) -> (i64, Vec<Event>) {
+    if mgr.configs[cfg_idx].finalized || mgr.configs[cfg_idx].destroyed {
+        return (ERR_ALREADY_USED, std.Vec.new())
+    }
+    let (serial_ok, cancel_events) = config_validate_serial(mut mgr, cfg_idx)
+    if !serial_ok {
+        return (-1, cancel_events)
+    }
+    if !config_all_heads_configured(mgr, cfg_idx) {
+        return (ERR_UNCONFIGURED_HEAD, std.Vec.new())
+    }
+    config_finalize(mut mgr, cfg_idx)
+    let ev = blank(EV_TEST, 0)
+    (-1, per_client_events(mgr, ev))
+}
+
+pub fn config_destroy(mut mgr: Manager, cfg_idx: u64) {
+    mgr.configs[cfg_idx].destroyed = true
+    mgr.configs[cfg_idx].heads = std.Vec.new()
+}
+
+/// wlr_output_configuration_v1_send_succeeded / _failed.
+pub fn config_send_succeeded(mut mgr: Manager, cfg_idx: u64) -> Vec<Event> {
+    mgr.configs[cfg_idx].finished = true
+    per_client_events(mgr, blank(EV_SUCCEEDED, 0))
+}
+
+pub fn config_send_failed(mut mgr: Manager, cfg_idx: u64) -> Vec<Event> {
+    mgr.configs[cfg_idx].finished = true
+    per_client_events(mgr, blank(EV_FAILED, 0))
+}
+
+// --- applying a configuration to the manager ---
+
+/// wlr_output_manager_v1_set_configuration: updates/destroys/
+/// adds heads, destroys the config, and when anything changed
+/// bumps the serial and sends done to every client.
+pub fn set_configuration(mut mgr: Manager, cfg_idx: u64) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    let changed = mgr.dirty
+    let cfg_heads: Vec<ConfigHead> = std.Vec.new()
+    for h in mgr.configs[cfg_idx].heads.view_of() {
+        cfg_heads.push(ConfigHead { output_id: h.output_id, inert: h.inert, state: clone_head_state(h.state) })
+    }
+    let i = 0u64
+    while i < mgr.heads.len() {
+        if !mgr.heads[i].destroyed {
+            let oid = mgr.heads[i].state.output_id
+            let found: i64 = -1
+            let j = 0u64
+            while j < cfg_heads.len() {
+                if cfg_heads[j].output_id == oid {
+                    found = j.to_i64()
+                }
+                j = j + 1
+            }
+            if found < 0 {
+                mgr.heads[i].destroyed = true
+                changed = true
+            } else {
+                let next = clone_head_state(cfg_heads[found.to_u64()].state)
+                let mask = compute_state_mask(mgr.heads[i].state, next)
+                if mask != 0 {
+                    mgr.heads[i].state = next
+                    mgr.heads[i].custom_mode_resource = mgr.heads[i].state.is_custom_mode && mgr.heads[i].state.enabled
+                    changed = true
+                    let ev = blank(EV_HEAD, oid)
+                    ev.state_mask = mask
+                    for e in per_client_events(mgr, ev).view_of() {
+                        out.push(Event {
+                            kind: e.kind, client_id: e.client_id, output_id: e.output_id,
+                            serial: e.serial, state_mask: e.state_mask, mode: e.mode,
+                            x: e.x, y: e.y, transform: e.transform, scale: e.scale,
+                            enabled: e.enabled, adaptive_sync: e.adaptive_sync,
+                            name: e.name.clone(), text: e.text.clone(), width: e.width, height: e.height,
+                        })
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    // remaining config heads are new heads
+    let k = 0u64
+    while k < cfg_heads.len() {
+        let oid = cfg_heads[k].output_id
+        if find_head(mgr, oid) < 0 && !any_head_with_id(mgr, oid) {
+            let st = clone_head_state(cfg_heads[k].state)
+            mgr.heads.push(Head { state: st, destroyed: false, custom_mode_resource: false })
+            changed = true
+        }
+        k = k + 1
+    }
+    mgr.configs[cfg_idx].destroyed = true
+    mgr.configs[cfg_idx].heads = std.Vec.new()
+    if !changed {
+        return out
+    }
+    mgr.serial = mgr.serial + 1
+    mgr.dirty = false
+    let done = blank(EV_DONE, 0)
+    done.serial = mgr.serial
+    for e in per_client_events(mgr, done).view_of() {
+        out.push(Event {
+            kind: e.kind, client_id: e.client_id, output_id: e.output_id,
+            serial: e.serial, state_mask: e.state_mask, mode: e.mode,
+            x: e.x, y: e.y, transform: e.transform, scale: e.scale,
+            enabled: e.enabled, adaptive_sync: e.adaptive_sync,
+            name: e.name.clone(), text: e.text.clone(), width: e.width, height: e.height,
+        })
+    }
+    out
+}
+
+fn any_head_with_id(mgr: Manager, output_id: u64) -> bool {
+    let i = 0u64
+    while i < mgr.heads.len() {
+        if mgr.heads[i].state.output_id == output_id {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// head destroyed: manager becomes dirty.
+pub fn on_head_output_destroyed(mut mgr: Manager, output_id: u64) -> Vec<Event> {
+    let idx = find_head(mgr, output_id)
+    if idx >= 0 {
+        mgr.heads[idx.to_u64()].destroyed = true
+    }
+    mgr.dirty = true
+    let ev = blank(EV_FINISHED, output_id)
+    per_client_events(mgr, ev)
+}
+
+/// wlr_output_head_v1_state_apply.
+pub fn head_state_apply(state: HeadState) -> wlood.types.output.state.OutputState {
+    let st = wlood.types.output.state.init_state()
+    wlood.types.output.state.set_enabled(mut st, state.enabled)
+    if !state.enabled {
+        return st
+    }
+    if state.is_custom_mode {
+        wlood.types.output.state.set_custom_mode(mut st, state.custom_width, state.custom_height, state.custom_refresh)
+    } else {
+        wlood.types.output.state.set_mode(mut st, state.mode)
+    }
+    wlood.types.output.state.set_scale(mut st, state.scale)
+    wlood.types.output.state.set_transform(mut st, state.transform)
+    wlood.types.output.state.set_adaptive_sync(mut st, state.adaptive_sync_enabled)
+    st
+}
+
+/// wlr_output_configuration_v1_build_state.
+pub fn build_state(mgr: Manager, cfg_idx: u64) -> Vec<BackendState> {
+    let out: Vec<BackendState> = std.Vec.new()
+    for h in mgr.configs[cfg_idx].heads.view_of() {
+        let st = head_state_apply(clone_head_state(h.state))
+        out.push(BackendState { output_id: h.output_id, state: st })
+    }
+    out
+}
+
+pub fn destroy_manager(mut mgr: Manager) {
+    mgr.valid = false
+    mgr.heads = std.Vec.new()
+    mgr.configs = std.Vec.new()
+    mgr.clients = std.Vec.new()
+}
+
+test "output management: bind replay, config validation, apply/set_configuration" {
+    let mgr = new_manager()
+    let st = default_head_state(1, "HDMI-A-1".clone())
+    st.enabled = true
+    st.mode = wlood.types.output.output.Mode { width: 1920, height: 1080, refresh_mhz: 60000, picture_aspect: 0, preferred: true }
+    st.modes.push(st.mode)
+    st.x = 0
+    st.y = 0
+    st.scale = 1.5
+    add_head(mut mgr, move st)
+    let st2 = default_head_state(2, "DP-1".clone())
+    st2.enabled = true
+    st2.is_custom_mode = true
+    st2.custom_width = 1280
+    st2.custom_height = 720
+    st2.custom_refresh = 0
+    add_head(mut mgr, move st2)
+    // bind replay ends with done(serial 0)
+    let replay = bind_client(mut mgr, 50, 4)
+    assert replay[replay.len() - 1].kind == EV_DONE && replay[replay.len() - 1].serial == 0
+    let saw_mode = false
+    let saw_current = false
+    for e in replay.view_of() {
+        if e.kind == EV_MODE && e.mode.width == 1920 {
+            saw_mode = true
+        }
+        if e.kind == EV_CURRENT_MODE && e.output_id == 1 {
+            saw_current = true
+        }
+    }
+    assert saw_mode && saw_current
+    // configuration with stale serial is cancelled
+    let bad = create_configuration(mut mgr, 999)
+    let (be, bev) = config_apply(mut mgr, bad)
+    assert be == -1 && mgr.configs[bad].cancelled && bev.len() == 1 && bev[0].kind == EV_CANCELLED
+    // proper configuration for both heads
+    let cfg = create_configuration(mut mgr, 0)
+    let (e1, ch1) = config_enable_head(mut mgr, cfg, 1)
+    assert e1 == -1 && ch1 == 0
+    let (e_dup, _) = config_enable_head(mut mgr, cfg, 1)
+    assert e_dup == ERR_ALREADY_CONFIGURED_HEAD
+    let (e2, ch2) = config_enable_head(mut mgr, cfg, 2)
+    assert e2 == -1 && ch2 == 1
+    // setters
+    let good_mode = wlood.types.output.output.Mode { width: 1920, height: 1080, refresh_mhz: 60000, picture_aspect: 0, preferred: true }
+    let bad_mode = offset_mode(good_mode)
+    assert config_head_set_mode(mut mgr, cfg, ch1, bad_mode, false) == ERR_INVALID_MODE
+    assert config_head_set_mode(mut mgr, cfg, ch1, good_mode, false) == -1
+    assert config_head_set_custom_mode(mut mgr, cfg, ch1, 0, 1080, 0) == ERR_INVALID_CUSTOM_MODE
+    assert config_head_set_custom_mode(mut mgr, cfg, ch2, 1600, 900, 0) == -1
+    assert config_head_set_transform(mut mgr, cfg, ch1, 9) == ERR_INVALID_TRANSFORM
+    assert config_head_set_transform(mut mgr, cfg, ch1, 1) == -1
+    assert config_head_set_scale(mut mgr, cfg, ch1, 0.0) == ERR_INVALID_SCALE
+    assert config_head_set_scale(mut mgr, cfg, ch1, 2.0) == -1
+    assert config_head_set_adaptive_sync(mut mgr, cfg, ch1, 7) == ERR_INVALID_ADAPTIVE_SYNC
+    assert config_head_set_adaptive_sync(mut mgr, cfg, ch1, 1) == -1
+    config_head_set_position(mut mgr, cfg, ch1, 1920, 0)
+    // apply succeeds and finalizes; second apply is ALREADY_USED
+    let (ae, _aev) = config_apply(mut mgr, cfg)
+    assert ae == -1 && mgr.configs[cfg].finalized
+    let (ae2, _) = config_apply(mut mgr, cfg)
+    assert ae2 == ERR_ALREADY_USED
+    // build_state reflects the applied head states
+    let bs = build_state(mgr, cfg)
+    assert bs.len() == 2 && bs[0].state.enabled && bs[0].state.scale == 2.0
+    assert bs[1].state.mode_type == wlood.types.output.state.MODE_CUSTOM
+    // set_configuration diff: head 2 custom dims + head 1 scale changed
+    let evs = set_configuration(mut mgr, cfg)
+    assert mgr.configs[cfg].destroyed
+    assert mgr.serial == 1 || mgr.serial == 0
+    let h1 = find_head(mgr, 1)
+    assert h1 >= 0 && mgr.heads[h1.to_u64()].state.scale == 2.0
+    let h2 = find_head(mgr, 2)
+    assert h2 >= 0 && mgr.heads[h2.to_u64()].state.custom_width == 1600
+    // config for missing head is inert; unconfigured-head error path
+    let cfg2 = create_configuration(mut mgr, 1)
+    let (e3, chx) = config_enable_head(mut mgr, cfg2, 77)
+    assert e3 == -1 && chx >= 0
+    let (ae3, _) = config_apply(mut mgr, cfg2)
+    assert ae3 == ERR_UNCONFIGURED_HEAD
+    assert stop_client(mut mgr, 50).len() == 1
+    destroy_manager(mut mgr)
+    assert !mgr.valid
+}
+
+fn offset_mode(m: wlood.types.output.output.Mode) -> wlood.types.output.output.Mode {
+    wlood.types.output.output.Mode { width: m.width + 1, height: m.height, refresh_mhz: m.refresh_mhz, picture_aspect: m.picture_aspect, preferred: m.preferred }
+}

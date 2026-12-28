@@ -1,0 +1,72 @@
+/// Converted from wlroots `render/dmabuf.c`:
+/// wlr_dmabuf_attributes_finish closes every plane fd and
+/// zeroes n_planes; wlr_dmabuf_attributes_copy duplicates
+/// each plane fd with F_DUPFD_CLOEXEC (103 on Linux) and on
+/// failure closes already-duped dst fds, zeroes n_planes.
+namespace wlood.render.dmabuf
+
+/// F_DUPFD_CLOEXEC.
+pub const F_DUPFD_CLOEXEC: i32 = 103
+
+/// dmabuf_attributes_finish: close all plane fds.
+pub fn attributes_finish(mut a: wlood.types.buffer.buffer.DmabufAttrs) needs { std.os.Libc } {
+    let i = 0u64
+    while i < a.planes.len() {
+        let fd = a.planes[i].fd
+        if fd >= 0 {
+            std.os.close_quiet(std.os.from_raw(fd))
+        }
+        a.planes[i].fd = -1
+        i = i + 1
+    }
+    a.planes = std.Vec.new()
+}
+
+/// dmabuf_attributes_copy: dup each plane fd; on any failure
+/// close duped dst fds, clear planes, return false.
+pub fn attributes_copy(src: wlood.types.buffer.buffer.DmabufAttrs) -> (bool, wlood.types.buffer.buffer.DmabufAttrs) needs { std.os.Libc } {
+    let out = wlood.types.buffer.buffer.DmabufAttrs { width: src.width, height: src.height, format: src.format, modifier: src.modifier, planes: std.Vec.new() }
+    let i = 0u64
+    while i < src.planes.len() {
+        let dup_fd = try { std.os.Libc.fcntl(src.planes[i].fd, F_DUPFD_CLOEXEC, 0)? } catch { _ => -1 }
+        if dup_fd < 0 {
+            // close already-duped dst fds (C error path)
+            let j = 0u64
+            let failed = out
+            while j < failed.planes.len() {
+                let fd = failed.planes[j].fd
+                if fd >= 0 {
+                    std.os.close_quiet(std.os.from_raw(fd))
+                }
+                failed.planes[j].fd = -1
+                j = j + 1
+            }
+            failed.planes = std.Vec.new()
+            return (false, failed)
+        }
+        out.planes.push(wlood.types.buffer.buffer.DmabufPlane { fd: dup_fd, offset: src.planes[i].offset, stride: src.planes[i].stride })
+        i = i + 1
+    }
+    (true, out)
+}
+
+test "dmabuf attrs: finish clears planes, copy of empty is empty, copy with bad fd fails and clears" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        let a = wlood.types.buffer.buffer.empty_dmabuf()
+        a.width = 4
+        a.height = 2
+        a.format = wlood.render.drm_fourcc.ARGB8888
+        a.planes.push(wlood.types.buffer.buffer.DmabufPlane { fd: -1, offset: 0, stride: 16 })
+        a.planes.push(wlood.types.buffer.buffer.DmabufPlane { fd: -2, offset: 16, stride: 16 })
+        attributes_finish(mut a)
+        assert a.planes.len() == 0
+        // copy with invalid source fd fails, dst cleared
+        let bad = wlood.types.buffer.buffer.empty_dmabuf()
+        bad.planes.push(wlood.types.buffer.buffer.DmabufPlane { fd: -1, offset: 0, stride: 16 })
+        let (ok, dst) = attributes_copy(bad)
+        assert !ok && dst.planes.len() == 0
+        // copy empty succeeds empty
+        let (ok2, dst2) = attributes_copy(wlood.types.buffer.buffer.empty_dmabuf())
+        assert ok2 && dst2.planes.len() == 0
+    }
+}

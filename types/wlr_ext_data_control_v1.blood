@@ -1,0 +1,402 @@
+/// Converted from wlroots `types/wlr_ext_data_control_v1.c`
+/// (ext_data_control_manager_v1 v1): data-control sources that
+/// wrap exactly one wlr_data_source or primary-selection source
+/// (reusing a source is USED_SOURCE; offering after finalize is
+/// INVALID_OFFER; duplicate MIME offers are ignored), devices
+/// per seat+client receiving selection/primary offers (mime
+/// lists replaced wholesale, primary gated on version >= 2),
+/// offer receive forwarding to the seat's current source, and
+/// cancellation + offer clearing when a wrapped source dies.
+namespace wlood.types.wlr_ext_data_control_v1
+
+pub const VERSION: u32 = 1
+pub const PRIMARY_SELECTION_SINCE_VERSION: u32 = 2
+
+pub const ERR_INVALID_OFFER: i64 = 0
+pub const ERR_USED_SOURCE: i64 = 0
+
+pub const KIND_NONE: i64 = 0
+pub const KIND_NORMAL: i64 = 1
+pub const KIND_PRIMARY: i64 = 2
+
+pub const EV_DATA_OFFER: i64 = 1
+pub const EV_OFFER: i64 = 2
+pub const EV_SELECTION: i64 = 3
+pub const EV_PRIMARY_SELECTION: i64 = 4
+pub const EV_FINISHED: i64 = 5
+pub const EV_NEW_DEVICE: i64 = 6
+pub const EV_CANCELLED: i64 = 7
+
+pub struct Event {
+    pub kind: i64,
+    pub device_idx: u64,
+    pub source_idx: i64,
+    pub is_primary: bool,
+    pub has_offer: bool,
+    pub mime_type: str,
+}
+
+fn blank(kind: i64) -> Event {
+    Event { kind, device_idx: 0, source_idx: -1, is_primary: false, has_offer: false, mime_type: "".clone() }
+}
+
+pub struct ExtSource {
+    pub mime_types: Vec<str>,
+    pub finalized: bool,
+    pub kind: i64,
+    pub wrapped_idx: i64,
+    pub seat_id: u64,
+    pub destroyed: bool,
+    pub cancelled: bool,
+}
+
+pub struct Device {
+    pub seat_id: u64,
+    pub client_id: u64,
+    pub version: u32,
+    pub inert: bool,
+    pub destroyed: bool,
+    pub selection_mimes: Vec<str>,
+    pub selection_valid: bool,
+    pub primary_mimes: Vec<str>,
+    pub primary_valid: bool,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub sources: Vec<ExtSource>,
+    pub devices: Vec<Device>,
+    pub events: Vec<Event>,
+}
+
+pub fn new_manager() -> Manager {
+    Manager { valid: true, sources: std.Vec.new(), devices: std.Vec.new(), events: std.Vec.new() }
+}
+
+pub fn create_manager() -> Manager {
+    new_manager()
+}
+
+pub fn create_source(mut mgr: Manager) -> u64 {
+    let at = mgr.sources.len()
+    mgr.sources.push(ExtSource {
+        mime_types: std.Vec.new(), finalized: false, kind: KIND_NONE,
+        wrapped_idx: -1, seat_id: 0, destroyed: false, cancelled: false,
+    })
+    at
+}
+
+/// source_handle_offer.
+pub fn offer(mut mgr: Manager, idx: u64, mime_type: str) -> (bool, i64) {
+    if mgr.sources[idx].destroyed {
+        return (false, -1)
+    }
+    if mgr.sources[idx].finalized {
+        return (false, ERR_INVALID_OFFER)
+    }
+    for m in mgr.sources[idx].mime_types.view_of() {
+        if m == mime_type {
+            return (true, -1)
+        }
+    }
+    mgr.sources[idx].mime_types.push(mime_type.clone())
+    (true, -1)
+}
+
+/// manager_handle_get_data_device: inert when the seat is gone.
+pub fn get_data_device(mut mgr: Manager, seat_id: u64, client_id: u64, seat_valid: bool, version: u32) -> u64 {
+    let at = mgr.devices.len()
+    mgr.devices.push(Device {
+        seat_id, client_id, version, inert: !seat_valid, destroyed: false,
+        selection_mimes: std.Vec.new(), selection_valid: false,
+        primary_mimes: std.Vec.new(), primary_valid: false,
+    })
+    if seat_valid {
+        let ev = blank(EV_NEW_DEVICE)
+        ev.device_idx = at
+        mgr.events.push(ev)
+    }
+    at
+}
+
+fn sync_device(mut mgr: Manager, dev_idx: u64, mimes: Vec<str>, has_source: bool, source_idx: i64, is_primary: bool) {
+    if mgr.devices[dev_idx].inert || mgr.devices[dev_idx].destroyed {
+        return
+    }
+    if is_primary && mgr.devices[dev_idx].version < PRIMARY_SELECTION_SINCE_VERSION {
+        return
+    }
+    if is_primary {
+        mgr.devices[dev_idx].primary_mimes = mimes.clone()
+        mgr.devices[dev_idx].primary_valid = has_source
+    } else {
+        mgr.devices[dev_idx].selection_mimes = mimes.clone()
+        mgr.devices[dev_idx].selection_valid = has_source
+    }
+    if has_source {
+        let ev = blank(EV_DATA_OFFER)
+        ev.device_idx = dev_idx
+        ev.source_idx = source_idx
+        ev.is_primary = is_primary
+        ev.has_offer = true
+        mgr.events.push(ev)
+        for m in mimes.view_of() {
+            let e2 = blank(EV_OFFER)
+            e2.device_idx = dev_idx
+            e2.source_idx = source_idx
+            e2.is_primary = is_primary
+            e2.mime_type = m.clone()
+            mgr.events.push(e2)
+        }
+    }
+    let ev3 = blank(if is_primary { EV_PRIMARY_SELECTION } else { EV_SELECTION })
+    ev3.device_idx = dev_idx
+    ev3.source_idx = source_idx
+    ev3.is_primary = is_primary
+    ev3.has_offer = has_source
+    mgr.events.push(ev3)
+}
+
+/// control_send_selection / _primary_selection for every device
+/// bound to a seat, from the seat's current wrapped source.
+pub fn sync_seat(mut mgr: Manager, seat_id: u64, mimes: Vec<str>, has_source: bool, source_idx: i64, is_primary: bool) {
+    let i = 0u64
+    while i < mgr.devices.len() {
+        if mgr.devices[i].seat_id == seat_id {
+            sync_device(mut mgr, i, mimes.clone(), has_source, source_idx, is_primary)
+        }
+        i = i + 1
+    }
+}
+
+/// set_selection (source_idx < 0 models a NULL source: clears).
+pub fn set_selection(mut mgr: Manager, mut dd: wlood.types.data_device.wlr_data_device.DataDeviceManager, device_idx: u64, source_idx: i64, serial: u32, serial_valid: bool) -> (bool, i64) {
+    if mgr.devices[device_idx].inert || mgr.devices[device_idx].destroyed {
+        return (false, -1)
+    }
+    let seat_id = mgr.devices[device_idx].seat_id
+    let seat_idx = wlood.types.data_device.wlr_data_device.seat_index(mut dd, seat_id)
+    if source_idx < 0 {
+        wlood.types.data_device.wlr_data_device.apply_selection(mut dd, seat_idx, -1, serial)
+        sync_seat(mut mgr, seat_id, std.Vec.new(), false, -1, false)
+        return (true, -1)
+    }
+    let sidx = source_idx.to_u64()
+    if mgr.sources[sidx].destroyed {
+        return (false, -1)
+    }
+    if mgr.sources[sidx].kind != KIND_NONE {
+        return (false, ERR_USED_SOURCE)
+    }
+    if !wlood.types.data_device.wlr_data_device.request_set_selection(dd, seat_idx, -1, serial, serial_valid, false) {
+        return (false, -1)
+    }
+    let widx = wlood.types.data_device.wlr_data_device.create_data_source(mut dd)
+    for m in mgr.sources[sidx].mime_types.view_of() {
+        wlood.types.data_device.wlr_data_source.offer_mime(mut dd.sources[widx], m.clone())
+    }
+    mgr.sources[sidx].mime_types = std.Vec.new()
+    mgr.sources[sidx].finalized = true
+    mgr.sources[sidx].kind = KIND_NORMAL
+    mgr.sources[sidx].wrapped_idx = widx.to_i64()
+    mgr.sources[sidx].seat_id = seat_id
+    wlood.types.data_device.wlr_data_device.apply_selection(mut dd, seat_idx, widx.to_i64(), serial)
+    sync_seat(mut mgr, seat_id, dd.sources[widx].mime_types.clone(), true, source_idx, false)
+    (true, -1)
+}
+
+/// set_primary_selection (source_idx < 0 models NULL: clears).
+pub fn set_primary_selection(mut mgr: Manager, mut prim: wlood.types.wlr_primary_selection.PrimarySelectionManager, device_idx: u64, source_idx: i64, serial: u32, serial_valid: bool) -> (bool, i64) {
+    if mgr.devices[device_idx].inert || mgr.devices[device_idx].destroyed {
+        return (false, -1)
+    }
+    let seat_id = mgr.devices[device_idx].seat_id
+    let seat_idx = wlood.types.wlr_primary_selection.seat_index(mut prim, seat_id)
+    if source_idx < 0 {
+        wlood.types.wlr_primary_selection.set_primary(mut prim, seat_idx, -1, serial)
+        sync_seat(mut mgr, seat_id, std.Vec.new(), false, -1, true)
+        return (true, -1)
+    }
+    let sidx = source_idx.to_u64()
+    if mgr.sources[sidx].destroyed {
+        return (false, -1)
+    }
+    if mgr.sources[sidx].kind != KIND_NONE {
+        return (false, ERR_USED_SOURCE)
+    }
+    if !wlood.types.wlr_primary_selection.request_set_primary(prim, seat_idx, serial, serial_valid) {
+        return (false, -1)
+    }
+    let mimes: Vec<str> = mgr.sources[sidx].mime_types.clone()
+    let widx = wlood.types.wlr_primary_selection.create_source(mut prim, move mimes)
+    mgr.sources[sidx].mime_types = std.Vec.new()
+    mgr.sources[sidx].finalized = true
+    mgr.sources[sidx].kind = KIND_PRIMARY
+    mgr.sources[sidx].wrapped_idx = widx.to_i64()
+    mgr.sources[sidx].seat_id = seat_id
+    wlood.types.wlr_primary_selection.set_primary(mut prim, seat_idx, widx.to_i64(), serial)
+    sync_seat(mut mgr, seat_id, prim.sources[widx].mime_types.clone(), true, source_idx, true)
+    (true, -1)
+}
+
+/// offer_handle_receive: forward to the seat's current source.
+pub fn offer_receive(mut mgr: Manager, mut dd: wlood.types.data_device.wlr_data_device.DataDeviceManager, mut prim: wlood.types.wlr_primary_selection.PrimarySelectionManager, device_idx: u64, is_primary: bool, mime_type: str, fd_id: u64) -> bool {
+    if mgr.devices[device_idx].inert || mgr.devices[device_idx].destroyed {
+        return false
+    }
+    let seat_id = mgr.devices[device_idx].seat_id
+    if is_primary {
+        let seat_idx = wlood.types.wlr_primary_selection.seat_index(mut prim, seat_id)
+        let cur = prim.seats[seat_idx].source_idx
+        if cur < 0 {
+            return false
+        }
+        wlood.types.wlr_primary_selection.source_send(mut prim, cur.to_u64(), mime_type, fd_id)
+        return true
+    }
+    let seat_idx = wlood.types.data_device.wlr_data_device.seat_index(mut dd, seat_id)
+    let cur = dd.seats[seat_idx].source_idx
+    if cur < 0 {
+        return false
+    }
+    wlood.types.data_device.wlr_data_source.send(mut dd.sources[cur.to_u64()], mime_type, fd_id)
+    true
+}
+
+/// client source destroy impl: cancelled, wrapped source
+/// destroyed, seat offers cleared via sync.
+pub fn destroy_source(mut mgr: Manager, mut dd: wlood.types.data_device.wlr_data_device.DataDeviceManager, mut prim: wlood.types.wlr_primary_selection.PrimarySelectionManager, idx: u64) {
+    if mgr.sources[idx].destroyed {
+        return
+    }
+    let kind = mgr.sources[idx].kind
+    let seat_id = mgr.sources[idx].seat_id
+    let wrapped = mgr.sources[idx].wrapped_idx
+    mgr.sources[idx].destroyed = true
+    mgr.sources[idx].cancelled = true
+    let ev = blank(EV_CANCELLED)
+    ev.source_idx = idx.to_i64()
+    mgr.events.push(ev)
+    if kind == KIND_NORMAL && wrapped >= 0 {
+        let wi = wrapped.to_u64()
+        wlood.types.data_device.wlr_data_source.destroy_source(mut dd.sources[wi])
+        let seat_idx = wlood.types.data_device.wlr_data_device.seat_index(mut dd, seat_id)
+        wlood.types.data_device.wlr_data_device.on_source_destroyed(mut dd, seat_idx, wrapped)
+        sync_seat(mut mgr, seat_id, std.Vec.new(), false, -1, false)
+    }
+    if kind == KIND_PRIMARY && wrapped >= 0 {
+        let wi = wrapped.to_u64()
+        prim.sources[wi].destroyed = true
+        let seat_idx = wlood.types.wlr_primary_selection.seat_index(mut prim, seat_id)
+        wlood.types.wlr_primary_selection.on_source_destroyed(mut prim, seat_idx, wrapped)
+        sync_seat(mut mgr, seat_id, std.Vec.new(), false, -1, true)
+    }
+}
+
+/// seat destroyed: devices finished.
+pub fn on_seat_destroyed(mut mgr: Manager, seat_id: u64) {
+    let i = 0u64
+    while i < mgr.devices.len() {
+        if mgr.devices[i].seat_id == seat_id && !mgr.devices[i].destroyed {
+            mgr.devices[i].destroyed = true
+            let ev = blank(EV_FINISHED)
+            ev.device_idx = i
+            mgr.events.push(ev)
+        }
+        i = i + 1
+    }
+}
+
+pub fn destroy_device(mut mgr: Manager, idx: u64) {
+    if mgr.devices[idx].destroyed {
+        return
+    }
+    mgr.devices[idx].destroyed = true
+    mgr.devices[idx].selection_valid = false
+    mgr.devices[idx].primary_valid = false
+    mgr.devices[idx].selection_mimes = std.Vec.new()
+    mgr.devices[idx].primary_mimes = std.Vec.new()
+    let ev = blank(EV_FINISHED)
+    ev.device_idx = idx
+    mgr.events.push(ev)
+}
+
+pub fn drain_events(mut mgr: Manager) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    for e in mgr.events.view_of() {
+        out.push(Event { kind: e.kind, device_idx: e.device_idx, source_idx: e.source_idx, is_primary: e.is_primary, has_offer: e.has_offer, mime_type: e.mime_type.clone() })
+    }
+    mgr.events = std.Vec.new()
+    out
+}
+
+pub fn destroy_manager(mut mgr: Manager) {
+    let i = 0u64
+    while i < mgr.devices.len() {
+        if !mgr.devices[i].destroyed {
+            destroy_device(mut mgr, i)
+        }
+        i = i + 1
+    }
+    mgr.valid = false
+}
+
+test "ext data control: offer/finalize, used-source, sync, receive, destroy" {
+    let mgr = new_manager()
+    let dd = wlood.types.data_device.wlr_data_device.new_manager()
+    let prim = wlood.types.wlr_primary_selection.new_manager()
+    let dev = get_data_device(mut mgr, 5, 77, true, 2)
+    let dev1 = get_data_device(mut mgr, 5, 78, true, 1)
+    let inert = get_data_device(mut mgr, 9, 79, false, 2)
+    assert mgr.devices[inert].inert
+    let s = create_source(mut mgr)
+    assert offer(mut mgr, s, "text/plain").0
+    assert offer(mut mgr, s, "text/plain").0 && mgr.sources[s].mime_types.len() == 1
+    assert offer(mut mgr, s, "text/html").0
+    assert set_selection(mut mgr, mut dd, dev, s.to_i64(), 10, true).0
+    assert mgr.sources[s].kind == KIND_NORMAL && mgr.sources[s].mime_types.len() == 0
+    assert !offer(mut mgr, s, "image/png").0
+    assert mgr.devices[dev].selection_valid && mgr.devices[dev].selection_mimes.len() == 2
+    assert mgr.devices[dev1].selection_valid
+    // reusing the same source anywhere is USED_SOURCE
+    let (ok_used, err_used) = set_selection(mut mgr, mut dd, dev, s.to_i64(), 20, true)
+    assert !ok_used && err_used == ERR_USED_SOURCE
+    assert !set_primary_selection(mut mgr, mut prim, dev, s.to_i64(), 20, true).0
+    // events: data_offer + 2 offer + selection for both devices
+    let evs = drain_events(mut mgr)
+    let n_offer = 0u64
+    for e in evs.view_of() {
+        if e.kind == EV_OFFER {
+            n_offer = n_offer + 1
+        }
+    }
+    assert n_offer == 4
+    // receive forwards to the wrapped source
+    assert offer_receive(mut mgr, mut dd, mut prim, dev, false, "text/plain", 42)
+    let widx = mgr.sources[s].wrapped_idx.to_u64()
+    assert dd.sources[widx].send_requests.len() == 1 && dd.sources[widx].send_requests[0].fd_id == 42
+    assert !offer_receive(mut mgr, mut dd, mut prim, dev, true, "text/plain", 43)
+    // primary path: v2 device gets it, v1 device does not
+    let ps = create_source(mut mgr)
+    assert offer(mut mgr, ps, "text/plain").0
+    assert set_primary_selection(mut mgr, mut prim, dev, ps.to_i64(), 30, true).0
+    assert mgr.devices[dev].primary_valid && mgr.devices[dev].primary_mimes.len() == 1
+    assert !mgr.devices[dev1].primary_valid
+    assert offer_receive(mut mgr, mut dd, mut prim, dev, true, "text/plain", 44)
+    // NULL clears the normal selection
+    assert set_selection(mut mgr, mut dd, dev, -1, 40, true).0
+    assert !mgr.devices[dev].selection_valid
+    assert !offer_receive(mut mgr, mut dd, mut prim, dev, false, "text/plain", 45)
+    // destroying the primary source cancels + clears primary offers
+    destroy_source(mut mgr, mut dd, mut prim, ps)
+    assert mgr.sources[ps].destroyed && mgr.sources[ps].cancelled
+    assert !mgr.devices[dev].primary_valid
+    // inert device rejects everything
+    assert !set_selection(mut mgr, mut dd, inert, -1, 1, true).0
+    assert !offer_receive(mut mgr, mut dd, mut prim, inert, false, "x", 1)
+    // seat destroy finishes devices
+    on_seat_destroyed(mut mgr, 5)
+    assert mgr.devices[dev].destroyed && mgr.devices[dev1].destroyed
+    destroy_manager(mut mgr)
+    assert !mgr.valid
+}

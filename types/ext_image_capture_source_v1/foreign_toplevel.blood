@@ -1,0 +1,117 @@
+/// Converted from wlroots `types/ext_image_capture_source_v1/foreign_toplevel.c`:
+/// ext_foreign_toplevel_image_capture_source_manager_v1: a
+/// create_source request for a foreign toplevel handle becomes a
+/// pending capture_request (compositor decides); request_accept
+/// creates the source resource on the supplied base source. An
+/// invalid/destroyed toplevel handle yields an inert resource.
+namespace wlood.types.ext_image_capture_source_v1.foreign_toplevel
+
+pub const MANAGER_VERSION: u32 = 1
+
+pub struct Request {
+    pub toplevel_id: u64,
+    pub client_id: u64,
+    pub accepted: bool,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub version: u32,
+    pub requests: Vec<Request>,
+}
+
+fn clone_request(r: Request) -> Request {
+    Request { toplevel_id: r.toplevel_id, client_id: r.client_id, accepted: r.accepted }
+}
+
+pub fn new_manager() -> Manager {
+    new_manager_version(MANAGER_VERSION)
+}
+
+pub fn create_manager() -> Manager {
+    new_manager()
+}
+
+pub fn new_manager_version(version: u32) -> Manager {
+    let v = if version > MANAGER_VERSION { MANAGER_VERSION } else { version }
+    Manager { valid: true, version: v, requests: std.Vec.new() }
+}
+
+/// foreign_toplevel_manager_handle_create_source. Returns the
+/// pending-request index, or -1 when the toplevel handle is gone
+/// (C creates an inert source resource instead).
+pub fn create_source(mut mgr: Manager, toplevel_id: u64, toplevel_valid: bool, client_id: u64) -> i64 {
+    if !mgr.valid || !toplevel_valid {
+        return -1
+    }
+    let at = mgr.requests.len()
+    mgr.requests.push(Request { toplevel_id, client_id, accepted: false })
+    at.to_i64()
+}
+
+pub fn num_requests(mgr: Manager) -> u64 {
+    mgr.requests.len()
+}
+
+/// Pending (not yet accepted) requests, in order.
+pub fn pending_requests(mgr: Manager) -> Vec<Request> {
+    let out: Vec<Request> = std.Vec.new()
+    for r in mgr.requests.view_of() {
+        if !r.accepted {
+            out.push(clone_request(r))
+        }
+    }
+    out
+}
+
+/// wlr_ext_..._request_accept: bind the resource to `source`.
+/// Returns false for an unknown/already-accepted request.
+pub fn request_accept(mut mgr: Manager, idx: u64, mut source: wlood.types.ext_image_capture_source_v1.base.Source) -> bool {
+    if idx >= mgr.requests.len() || mgr.requests[idx].accepted {
+        return false
+    }
+    let client_id = mgr.requests[idx].client_id
+    if !wlood.types.ext_image_capture_source_v1.base.create_resource(mut source, client_id, true) {
+        return false
+    }
+    mgr.requests[idx].accepted = true
+    true
+}
+
+/// Accept with a source built by the compositor (compositor flow:
+/// it registers its own source and accepts the request with it).
+pub fn register_source(mut mgr: Manager, idx: u64, move source: wlood.types.ext_image_capture_source_v1.base.Source) -> u64 {
+    let client_id = if idx < mgr.requests.len() { mgr.requests[idx].client_id } else { 0 }
+    let src = source
+    let ok = wlood.types.ext_image_capture_source_v1.base.create_resource(mut src, client_id, true)
+    if ok && idx < mgr.requests.len() {
+        mgr.requests[idx].accepted = true
+    }
+    if ok { 1 } else { 0 }
+}
+
+pub fn destroy_manager(mut mgr: Manager) {
+    mgr.valid = false
+    mgr.requests = std.Vec.new()
+}
+
+test "foreign toplevel capture source: request/accept/inert" {
+    let mgr = new_manager()
+    assert create_source(mut mgr, 7, false, 100) == -1
+    let r = create_source(mut mgr, 7, true, 100)
+    assert r == 0 && num_requests(mgr) == 1
+    assert pending_requests(mgr).len() == 1
+    let src = wlood.types.ext_image_capture_source_v1.base.new_source(0)
+    assert request_accept(mut mgr, 0, mut src)
+    assert pending_requests(mgr).len() == 0
+    let src2 = wlood.types.ext_image_capture_source_v1.base.new_source(0)
+    assert !request_accept(mut mgr, 0, mut src2)
+    let src3 = wlood.types.ext_image_capture_source_v1.base.new_source(0)
+    assert !request_accept(mut mgr, 9, mut src3)
+    let r2 = create_source(mut mgr, 8, true, 101)
+    assert r2 == 1
+    assert register_source(mut mgr, 1, wlood.types.ext_image_capture_source_v1.base.new_source(0)) == 1
+    assert pending_requests(mgr).len() == 0
+    destroy_manager(mut mgr)
+    assert !mgr.valid && create_source(mut mgr, 9, true, 102) == -1
+}

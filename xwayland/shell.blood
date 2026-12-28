@@ -1,0 +1,187 @@
+/// Converted from wlroots `xwayland/shell.c`
+/// (xwayland_shell_v1): the shell global only the Xwayland
+/// client may bind; `get_xwayland_surface` attaches the
+/// xwayland_surface_v1 role to a wl_surface (role conflict
+/// -> ROLE error), `set_serial` combines lo/hi into the
+/// u64 serial exactly once (second call ->
+/// ALREADY_ASSOCIATED), and the first role commit with a
+/// non-zero serial emits new_surface exactly once.
+///
+/// Adaptations: wl_resource/surface objects become index
+/// handles into `Shell.surfaces` (surface_id is the wl
+/// surface's model id, role_surface_id its Wayland id);
+/// the client is a u64 id (0 = none); signals become
+/// returned event flags/counts.
+namespace wlood.xwayland.shell
+
+pub const SHELL_VERSION: u32 = 1
+pub const ERR_ROLE: i64 = 1
+pub const ERR_ALREADY_ASSOCIATED: i64 = 0
+
+pub struct ShellSurface {
+    pub idx: u64,
+    pub surface_id: u64,
+    pub serial: u64,
+    pub added: bool,
+    pub has_role: bool,
+    pub inert: bool,
+    pub destroyed: bool,
+}
+
+pub struct Shell {
+    pub version: u32,
+    pub client_id: u64,
+    pub surfaces: Vec<ShellSurface>,
+    pub destroyed: bool,
+    pub new_surface_count: u64,
+    pub next_idx: u64,
+}
+
+/// wlr_xwayland_shell_v1_create: version must be <= 1.
+pub fn create(version: u32) -> (bool, Shell) {
+    let sh = Shell {
+        version, client_id: 0, surfaces: std.Vec.new(),
+        destroyed: false, new_surface_count: 0, next_idx: 1,
+    }
+    if version > SHELL_VERSION {
+        return (false, sh)
+    }
+    (true, sh)
+}
+
+/// shell_bind permission rule: only the recorded client
+/// (the Xwayland client set at server start) may bind.
+pub fn can_bind(sh: Shell, client_id: u64) -> bool {
+    !sh.destroyed && sh.client_id != 0 && client_id == sh.client_id
+}
+
+/// wlr_xwayland_shell_v1_set_client: replaces the client
+/// (NULL on client destroy); listener re-armed each time.
+pub fn set_client(mut sh: Shell, client_id: u64) {
+    if sh.destroyed {
+        return
+    }
+    sh.client_id = client_id
+}
+
+/// shell_handle_get_xwayland_surface: fails with ERR_ROLE
+/// when the wl_surface already carries a role; the new
+/// object starts inert-free with serial 0. Returns the
+/// surface index, or -1 on role conflict.
+pub fn get_xwayland_surface(mut sh: Shell, surface_id: u64, surface_has_role: bool) -> i64 {
+    if sh.destroyed {
+        return -1
+    }
+    if surface_has_role {
+        return -1
+    }
+    let at = sh.surfaces.len()
+    sh.surfaces.push(ShellSurface {
+        idx: sh.next_idx, surface_id, serial: 0, added: false,
+        has_role: true, inert: false, destroyed: false,
+    })
+    sh.next_idx = sh.next_idx + 1
+    at.to_i64()
+}
+
+pub fn surface_index(sh: Shell, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < sh.surfaces.len() {
+        if sh.surfaces[i].surface_id == surface_id && !sh.surfaces[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// xwl_surface_handle_set_serial: inert surfaces ignore it;
+/// an already-set serial posts ALREADY_ASSOCIATED and keeps
+/// the first value. Returns (accepted, error_code).
+pub fn set_serial(mut sh: Shell, idx: u64, serial_lo: u32, serial_hi: u32) -> (bool, i64) {
+    if sh.surfaces[idx].inert || sh.surfaces[idx].destroyed {
+        return (false, -1)
+    }
+    if sh.surfaces[idx].serial != 0 {
+        return (false, ERR_ALREADY_ASSOCIATED)
+    }
+    sh.surfaces[idx].serial = (serial_hi.to_u64() << 32) | serial_lo.to_u64()
+    (true, -1)
+}
+
+/// xwl_surface_role_commit: first commit with serial != 0
+/// marks added and emits new_surface (counted here).
+/// Returns true when the event fires.
+pub fn role_commit(mut sh: Shell, idx: u64) -> bool {
+    if sh.surfaces[idx].inert || sh.surfaces[idx].destroyed {
+        return false
+    }
+    if sh.surfaces[idx].serial != 0 && !sh.surfaces[idx].added {
+        sh.surfaces[idx].added = true
+        sh.new_surface_count = sh.new_surface_count + 1
+        return true
+    }
+    false
+}
+
+/// xwl_surface_destroy / role destroy: unlink + inert.
+pub fn destroy_surface(mut sh: Shell, idx: u64) {
+    sh.surfaces[idx].destroyed = true
+    sh.surfaces[idx].inert = true
+    sh.surfaces[idx].has_role = false
+}
+
+/// wlr_xwayland_shell_v1_surface_from_serial: surface_id
+/// of the live surface with that serial, or -1.
+pub fn surface_from_serial(sh: Shell, serial: u64) -> i64 {
+    let i = 0u64
+    while i < sh.surfaces.len() {
+        if sh.surfaces[i].serial == serial && !sh.surfaces[i].destroyed {
+            return sh.surfaces[i].surface_id.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// wlr_xwayland_shell_v1_destroy: destroys every surface.
+pub fn destroy_shell(mut sh: Shell) {
+    if sh.destroyed {
+        return
+    }
+    sh.destroyed = true
+    let i = 0u64
+    while i < sh.surfaces.len() {
+        sh.surfaces[i].destroyed = true
+        sh.surfaces[i].inert = true
+        i = i + 1
+    }
+}
+
+test "shell: bind permission, serial once, commit-once" {
+    let (ok, sh) = create(1)
+    assert ok && sh.version == 1
+    let (ok2, _) = create(2)
+    assert !ok2
+    set_client(mut sh, 42)
+    assert can_bind(sh, 42) && !can_bind(sh, 7)
+    assert get_xwayland_surface(mut sh, 900, true) == -1
+    let s = get_xwayland_surface(mut sh, 900, false)
+    assert s == 0
+    assert !role_commit(mut sh, s.to_u64())
+    let (acc, _) = set_serial(mut sh, s.to_u64(), 0x11223344, 0xaabbccdd)
+    assert acc && sh.surfaces[s.to_u64()].serial == 0xaabbccdd11223344u64
+    let (acc2, err) = set_serial(mut sh, s.to_u64(), 1, 0)
+    assert !acc2 && err == ERR_ALREADY_ASSOCIATED
+    assert sh.surfaces[s.to_u64()].serial == 0xaabbccdd11223344u64
+    assert role_commit(mut sh, s.to_u64())
+    assert !role_commit(mut sh, s.to_u64()) && sh.new_surface_count == 1
+    assert surface_from_serial(sh, 0xaabbccdd11223344u64) == 900
+    assert surface_from_serial(sh, 123) == -1
+    destroy_surface(mut sh, s.to_u64())
+    assert sh.surfaces[s.to_u64()].inert && surface_from_serial(sh, 0xaabbccdd11223344u64) == -1
+    let s2 = get_xwayland_surface(mut sh, 901, false)
+    destroy_shell(mut sh)
+    assert sh.destroyed && sh.surfaces[s2.to_u64()].destroyed
+    assert !can_bind(sh, 42)
+}

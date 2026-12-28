@@ -1,0 +1,823 @@
+/// Converted from wlroots `types/wlr_color_management_v1.c`
+/// (wp_color_manager_v1 v2): image descriptions (ready/failed,
+/// identity, get_information gated on get_info_allowed), output
+/// objects (inert for a destroyed output; default gamma22/sRGB
+/// description), per-surface synced image-description state
+/// (inert/invalid-description/bad-intent errors), surface
+/// feedback with preferred-description change notification, and
+/// parametric creator params (already-set/invalid/incomplete/
+/// unsupported-feature validation incl. mastering luminance).
+namespace wlood.types.wlr_color_management_v1
+
+pub const VERSION: u32 = 2
+
+pub const TF_BT1886: u32 = 1
+pub const TF_GAMMA22: u32 = 2
+pub const TF_EXT_LINEAR: u32 = 5
+pub const TF_ST2084_PQ: u32 = 11
+pub const TF_COMPOUND_POWER_2_4: u32 = 14
+pub const TF_SRGB_DEPRECATED: u32 = 9
+
+pub const PRIMARIES_SRGB: u32 = 1
+pub const PRIMARIES_BT2020: u32 = 6
+
+pub const INTENT_PERCEPTUAL: u32 = 0
+pub const INTENT_RELATIVE: u32 = 1
+
+pub const FEATURE_PARAMETRIC: u32 = 1
+pub const FEATURE_SET_MASTERING_DISPLAY_PRIMARIES: u32 = 5
+
+pub const ERR_UNSUPPORTED_FEATURE: i64 = 0
+pub const ERR_SURFACE_EXISTS: i64 = 1
+pub const ERR_SURFACE_RENDER_INTENT: i64 = 0
+pub const ERR_SURFACE_IMAGE_DESCRIPTION: i64 = 1
+pub const ERR_SURFACE_INERT: i64 = 2
+pub const ERR_FEEDBACK_INERT: i64 = 0
+pub const ERR_CREATOR_INCOMPLETE_SET: i64 = 0
+pub const ERR_CREATOR_ALREADY_SET: i64 = 1
+pub const ERR_CREATOR_UNSUPPORTED_FEATURE: i64 = 2
+pub const ERR_CREATOR_INVALID_TF: i64 = 3
+pub const ERR_CREATOR_INVALID_PRIMARIES: i64 = 4
+pub const ERR_CREATOR_INVALID_LUMINANCE: i64 = 5
+pub const ERR_DESC_NOT_READY: i64 = 0
+pub const ERR_DESC_NO_INFORMATION: i64 = 1
+
+pub const CAUSE_LOW_VERSION: i64 = 0
+pub const CAUSE_NO_OUTPUT: i64 = 3
+
+pub struct ImageDescData {
+    pub tf_named: u32,
+    pub primaries_named: u32,
+    pub has_mastering_display_primaries: bool,
+    pub md_red_x: f64,
+    pub md_red_y: f64,
+    pub md_green_x: f64,
+    pub md_green_y: f64,
+    pub md_blue_x: f64,
+    pub md_blue_y: f64,
+    pub md_white_x: f64,
+    pub md_white_y: f64,
+    pub has_mastering_luminance: bool,
+    pub mastering_min: f64,
+    pub mastering_max: f64,
+    pub max_cll: u32,
+    pub max_fall: u32,
+}
+
+pub fn default_data() -> ImageDescData {
+    ImageDescData {
+        tf_named: TF_GAMMA22, primaries_named: PRIMARIES_SRGB,
+        has_mastering_display_primaries: false,
+        md_red_x: 0.0, md_red_y: 0.0, md_green_x: 0.0, md_green_y: 0.0,
+        md_blue_x: 0.0, md_blue_y: 0.0, md_white_x: 0.0, md_white_y: 0.0,
+        has_mastering_luminance: false, mastering_min: 0.0, mastering_max: 0.0,
+        max_cll: 0, max_fall: 0,
+    }
+}
+
+pub fn clone_data(d: ImageDescData) -> ImageDescData {
+    ImageDescData {
+        tf_named: d.tf_named, primaries_named: d.primaries_named,
+        has_mastering_display_primaries: d.has_mastering_display_primaries,
+        md_red_x: d.md_red_x, md_red_y: d.md_red_y,
+        md_green_x: d.md_green_x, md_green_y: d.md_green_y,
+        md_blue_x: d.md_blue_x, md_blue_y: d.md_blue_y,
+        md_white_x: d.md_white_x, md_white_y: d.md_white_y,
+        has_mastering_luminance: d.has_mastering_luminance,
+        mastering_min: d.mastering_min, mastering_max: d.mastering_max,
+        max_cll: d.max_cll, max_fall: d.max_fall,
+    }
+}
+
+pub struct SurfaceState {
+    pub has_image_desc_data: bool,
+    pub data: ImageDescData,
+    pub render_intent: u32,
+}
+
+fn blank_state() -> SurfaceState {
+    SurfaceState { has_image_desc_data: false, data: default_data(), render_intent: 0 }
+}
+
+pub struct ImageDesc {
+    pub data: ImageDescData,
+    pub get_info_allowed: bool,
+    pub failed_null: bool,
+    pub low_version: bool,
+    pub identity: u64,
+    pub destroyed: bool,
+}
+
+pub struct CmOutput {
+    pub output_id: u64,
+    pub inert: bool,
+    pub destroyed: bool,
+    pub has_image_desc: bool,
+    pub data: ImageDescData,
+}
+
+pub struct CmSurface {
+    pub surface_id: u64,
+    pub inert: bool,
+    pub destroyed: bool,
+    pub pending: SurfaceState,
+    pub current: SurfaceState,
+}
+
+pub struct SurfaceFeedback {
+    pub surface_id: u64,
+    pub inert: bool,
+    pub destroyed: bool,
+    pub data: ImageDescData,
+}
+
+pub struct CreatorParams {
+    pub data: ImageDescData,
+    pub destroyed: bool,
+}
+
+pub struct SupportedEvent {
+    pub kind: i64,
+    pub value: u32,
+}
+// kind: 1 feature, 2 intent, 3 tf_named, 4 primaries_named, 5 done
+
+pub struct Info {
+    pub primaries_named: u32,
+    pub primaries: wlood.render.color.Primaries,
+    pub tf_named: u32,
+    pub lum_min_enc: i64,
+    pub lum_max: i64,
+    pub lum_reference: i64,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub version: u32,
+    pub feat_parametric: bool,
+    pub feat_mastering: bool,
+    pub render_intents: Vec<u32>,
+    pub transfer_functions: Vec<u32>,
+    pub primaries: Vec<u32>,
+    pub last_identity: u64,
+    pub outputs: Vec<CmOutput>,
+    pub surfaces: Vec<CmSurface>,
+    pub feedbacks: Vec<SurfaceFeedback>,
+    pub descriptions: Vec<ImageDesc>,
+    pub creators: Vec<CreatorParams>,
+    pub feedback_changes: u64,
+}
+
+pub fn new_manager(move intents: Vec<u32>, move tfs: Vec<u32>, move primaries: Vec<u32>, feat_parametric: bool, feat_mastering: bool) -> Manager {
+    Manager {
+        valid: true, version: VERSION, feat_parametric, feat_mastering,
+        render_intents: intents, transfer_functions: tfs, primaries,
+        last_identity: 0, outputs: std.Vec.new(), surfaces: std.Vec.new(),
+        feedbacks: std.Vec.new(), descriptions: std.Vec.new(),
+        creators: std.Vec.new(), feedback_changes: 0,
+    }
+}
+
+pub fn new_manager_default(feat_parametric: bool, feat_mastering: bool) -> Manager {
+    let intents: Vec<u32> = std.Vec.new()
+    intents.push(INTENT_PERCEPTUAL)
+    new_manager(move intents, transfer_function_list(true), primaries_list(true), feat_parametric, feat_mastering)
+}
+
+/// wlr_color_manager_v1_transfer_function_list_from_renderer.
+pub fn transfer_function_list(input_color_transform: bool) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.new()
+    if !input_color_transform {
+        return out
+    }
+    out.push(TF_GAMMA22)
+    out.push(TF_ST2084_PQ)
+    out.push(TF_EXT_LINEAR)
+    out.push(TF_BT1886)
+    out.push(TF_COMPOUND_POWER_2_4)
+    out
+}
+
+/// wlr_color_manager_v1_primaries_list_from_renderer.
+pub fn primaries_list(input_color_transform: bool) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.new()
+    if !input_color_transform {
+        return out
+    }
+    out.push(PRIMARIES_SRGB)
+    out.push(PRIMARIES_BT2020)
+    out
+}
+
+/// Protocol validity by version (deprecated srgb vs compound).
+pub fn tf_valid_for_version(tf: u32, version: u32) -> bool {
+    if tf == TF_SRGB_DEPRECATED {
+        return version < 2
+    }
+    if tf == TF_COMPOUND_POWER_2_4 {
+        return version >= 2
+    }
+    match tf {
+        1 => true,
+        2 => true,
+        3 => true,
+        4 => true,
+        5 => true,
+        6 => true,
+        7 => true,
+        8 => true,
+        11 => true,
+        12 => true,
+        13 => true,
+        _ => false,
+    }
+}
+
+/// to_wlr transfer function; -1 for unknown (C aborts).
+pub fn transfer_function_to_wlr(tf: u32) -> i64 {
+    match tf {
+        14 => wlood.render.color.TF_SRGB,
+        11 => wlood.render.color.TF_ST2084_PQ,
+        5 => wlood.render.color.TF_EXT_LINEAR,
+        2 => wlood.render.color.TF_GAMMA22,
+        1 => wlood.render.color.TF_BT1886,
+        _ => -1,
+    }
+}
+
+pub fn transfer_function_from_wlr(tf: i64) -> u32 {
+    match tf {
+        0 => TF_COMPOUND_POWER_2_4,
+        1 => TF_ST2084_PQ,
+        2 => TF_EXT_LINEAR,
+        3 => TF_GAMMA22,
+        4 => TF_BT1886,
+        _ => 0,
+    }
+}
+
+/// to_wlr named primaries; -1 for unknown (C aborts).
+pub fn primaries_to_wlr(primaries: u32) -> i64 {
+    match primaries {
+        1 => 0,
+        6 => 1,
+        _ => -1,
+    }
+}
+
+pub fn primaries_from_wlr(named: i64) -> u32 {
+    match named {
+        0 => PRIMARIES_SRGB,
+        1 => PRIMARIES_BT2020,
+        _ => 0,
+    }
+}
+
+pub fn encode_cie1931_coord(value: f64) -> i64 {
+    std.f64.floor(value * 1000000.0 + 0.5).to_i64()
+}
+
+pub fn decode_cie1931_coord(raw: i64) -> f64 {
+    raw.to_f64() / 1000000.0
+}
+
+/// img_desc_data_equal.
+pub fn data_equal(a: ImageDescData, b: ImageDescData) -> bool {
+    if a.tf_named != b.tf_named || a.primaries_named != b.primaries_named {
+        return false
+    }
+    if a.has_mastering_display_primaries != b.has_mastering_display_primaries {
+        return false
+    }
+    if a.has_mastering_luminance != b.has_mastering_luminance {
+        return false
+    }
+    if a.max_cll != b.max_cll || a.max_fall != b.max_fall {
+        return false
+    }
+    if a.has_mastering_display_primaries && b.has_mastering_display_primaries {
+        if a.md_red_x != b.md_red_x || a.md_red_y != b.md_red_y {
+            return false
+        }
+        if a.md_green_x != b.md_green_x || a.md_green_y != b.md_green_y {
+            return false
+        }
+        if a.md_blue_x != b.md_blue_x || a.md_blue_y != b.md_blue_y {
+            return false
+        }
+        if a.md_white_x != b.md_white_x || a.md_white_y != b.md_white_y {
+            return false
+        }
+    }
+    if a.has_mastering_luminance && b.has_mastering_luminance {
+        if a.mastering_min != b.mastering_min || a.mastering_max != b.mastering_max {
+            return false
+        }
+    }
+    true
+}
+
+/// manager_bind records: features, intents, valid TFs, primaries, done.
+pub fn supported_events(mgr: Manager, version: u32) -> Vec<SupportedEvent> {
+    let out: Vec<SupportedEvent> = std.Vec.new()
+    if mgr.feat_parametric {
+        out.push(SupportedEvent { kind: 1, value: FEATURE_PARAMETRIC })
+    }
+    if mgr.feat_mastering {
+        out.push(SupportedEvent { kind: 1, value: FEATURE_SET_MASTERING_DISPLAY_PRIMARIES })
+    }
+    for i in mgr.render_intents.view_of() {
+        out.push(SupportedEvent { kind: 2, value: i })
+    }
+    for tf in mgr.transfer_functions.view_of() {
+        if tf_valid_for_version(tf, version) {
+            out.push(SupportedEvent { kind: 3, value: tf })
+        }
+    }
+    for p in mgr.primaries.view_of() {
+        out.push(SupportedEvent { kind: 4, value: p })
+    }
+    out.push(SupportedEvent { kind: 5, value: 0 })
+    out
+}
+
+fn next_identity(mgr: Manager) -> u64 {
+    mgr.last_identity + 1
+}
+
+/// image_desc_create_ready. Returns the description index.
+pub fn create_ready(mut mgr: Manager, data: ImageDescData, get_info_allowed: bool, version: u32) -> u64 {
+    let identity = next_identity(mgr)
+    mgr.last_identity = identity
+    let low = !tf_valid_for_version(data.tf_named, version)
+    let at = mgr.descriptions.len()
+    mgr.descriptions.push(ImageDesc {
+        data: clone_data(data), get_info_allowed, failed_null: false,
+        low_version: low, identity, destroyed: false,
+    })
+    at
+}
+
+/// image_desc_create_failed (NULL user data).
+pub fn create_failed(mut mgr: Manager) -> u64 {
+    let at = mgr.descriptions.len()
+    mgr.descriptions.push(ImageDesc {
+        data: default_data(), get_info_allowed: false, failed_null: true,
+        low_version: false, identity: 0, destroyed: false,
+    })
+    at
+}
+
+/// image_desc_handle_get_information. Returns (error_code, info);
+/// error_code -1 on success.
+pub fn get_information(mgr: Manager, idx: u64) -> (i64, Info) {
+    let blank = Info {
+        primaries_named: 0, primaries: wlood.render.color.primaries_srgb(),
+        tf_named: 0, lum_min_enc: 0, lum_max: 0, lum_reference: 0,
+    }
+    if mgr.descriptions[idx].failed_null {
+        return (ERR_DESC_NOT_READY, blank)
+    }
+    if !mgr.descriptions[idx].get_info_allowed {
+        return (ERR_DESC_NO_INFORMATION, blank)
+    }
+    let d = mgr.descriptions[idx].data
+    let named = primaries_to_wlr(d.primaries_named)
+    let primaries = wlood.render.color.primaries_from_named(if named < 0 { 0 } else { named })
+    let lum = wlood.render.color.default_luminance(transfer_function_to_wlr(d.tf_named))
+    ( -1, Info {
+        primaries_named: d.primaries_named, primaries, tf_named: d.tf_named,
+        lum_min_enc: encode_cie1931_coord(lum.min) / 100,
+        lum_max: std.f64.floor(lum.max + 0.5).to_i64(),
+        lum_reference: std.f64.floor(lum.reference + 0.5).to_i64(),
+    })
+}
+
+pub fn destroy_description(mut mgr: Manager, idx: u64) {
+    mgr.descriptions[idx].destroyed = true
+}
+
+// --- outputs ---
+
+pub fn get_output(mut mgr: Manager, output_id: u64, output_valid: bool) -> u64 {
+    let at = mgr.outputs.len()
+    mgr.outputs.push(CmOutput {
+        output_id, inert: !output_valid, destroyed: false,
+        has_image_desc: false, data: default_data(),
+    })
+    at
+}
+
+pub fn output_set_image_description(mut mgr: Manager, idx: u64, has_desc: bool, data: ImageDescData) {
+    mgr.outputs[idx].has_image_desc = has_desc
+    mgr.outputs[idx].data = clone_data(data)
+}
+
+/// cm_output_handle_get_image_description.
+pub fn output_get_image_description(mut mgr: Manager, idx: u64) -> u64 {
+    if mgr.outputs[idx].inert {
+        return create_failed(mut mgr)
+    }
+    let data = if mgr.outputs[idx].has_image_desc {
+        clone_data(mgr.outputs[idx].data)
+    } else {
+        default_data()
+    }
+    create_ready(mut mgr, data, true, mgr.version)
+}
+
+/// cm_output_handle_output_commit: emits image_description_changed
+/// only when the commit carried the image-description field.
+pub fn output_on_commit(mgr: Manager, idx: u64, committed_has_image_desc: bool) -> bool {
+    !mgr.outputs[idx].inert && committed_has_image_desc
+}
+
+pub fn output_on_destroyed(mut mgr: Manager, idx: u64) {
+    mgr.outputs[idx].inert = true
+    mgr.outputs[idx].destroyed = true
+}
+
+// --- surfaces ---
+
+pub fn find_surface(mgr: Manager, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.surfaces.len() {
+        if mgr.surfaces[i].surface_id == surface_id && !mgr.surfaces[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// manager_handle_get_surface.
+pub fn get_surface(mut mgr: Manager, surface_id: u64) -> (i64, u64) {
+    if find_surface(mgr, surface_id) >= 0 {
+        return (ERR_SURFACE_EXISTS, 0)
+    }
+    let at = mgr.surfaces.len()
+    mgr.surfaces.push(CmSurface {
+        surface_id, inert: false, destroyed: false,
+        pending: blank_state(), current: blank_state(),
+    })
+    (0, at)
+}
+
+fn intent_supported(mgr: Manager, intent: u32) -> bool {
+    for i in mgr.render_intents.view_of() {
+        if i == intent {
+            return true
+        }
+    }
+    false
+}
+
+/// cm_surface_handle_set_image_description.
+pub fn surface_set_image_description(mut mgr: Manager, idx: u64, desc_idx: u64, render_intent: u32) -> i64 {
+    if mgr.surfaces[idx].inert || mgr.surfaces[idx].destroyed {
+        return ERR_SURFACE_INERT
+    }
+    if mgr.descriptions[desc_idx].failed_null || mgr.descriptions[desc_idx].destroyed {
+        return ERR_SURFACE_IMAGE_DESCRIPTION
+    }
+    if !intent_supported(mgr, render_intent) {
+        return ERR_SURFACE_RENDER_INTENT
+    }
+    mgr.surfaces[idx].pending.has_image_desc_data = true
+    mgr.surfaces[idx].pending.data = clone_data(mgr.descriptions[desc_idx].data)
+    mgr.surfaces[idx].pending.render_intent = render_intent
+    -1
+}
+
+pub fn surface_unset_image_description(mut mgr: Manager, idx: u64) -> i64 {
+    if mgr.surfaces[idx].inert || mgr.surfaces[idx].destroyed {
+        return ERR_SURFACE_INERT
+    }
+    mgr.surfaces[idx].pending.has_image_desc_data = false
+    -1
+}
+
+pub fn surface_on_commit(mut mgr: Manager, idx: u64) {
+    if mgr.surfaces[idx].inert || mgr.surfaces[idx].destroyed {
+        return
+    }
+    mgr.surfaces[idx].current.has_image_desc_data = mgr.surfaces[idx].pending.has_image_desc_data
+    mgr.surfaces[idx].current.data = clone_data(mgr.surfaces[idx].pending.data)
+    mgr.surfaces[idx].current.render_intent = mgr.surfaces[idx].pending.render_intent
+}
+
+/// wlr_surface_get_image_description_v1_data.
+pub fn surface_current_data(mgr: Manager, surface_id: u64) -> Option<SurfaceState> {
+    let idx = find_surface(mgr, surface_id)
+    if idx < 0 {
+        return Option.None
+    }
+    let s = mgr.surfaces[idx.to_u64()].current
+    if !s.has_image_desc_data {
+        return Option.None
+    }
+    Option.Some(SurfaceState { has_image_desc_data: s.has_image_desc_data, data: clone_data(s.data), render_intent: s.render_intent })
+}
+
+pub fn surface_destroyed(mut mgr: Manager, surface_id: u64) {
+    let idx = find_surface(mgr, surface_id)
+    if idx >= 0 {
+        mgr.surfaces[idx.to_u64()].inert = true
+        mgr.surfaces[idx.to_u64()].destroyed = true
+    }
+    let i = 0u64
+    while i < mgr.feedbacks.len() {
+        if mgr.feedbacks[i].surface_id == surface_id {
+            mgr.feedbacks[i].inert = true
+            mgr.feedbacks[i].destroyed = true
+        }
+        i = i + 1
+    }
+}
+
+// --- surface feedback ---
+
+pub fn get_surface_feedback(mut mgr: Manager, surface_id: u64) -> u64 {
+    let at = mgr.feedbacks.len()
+    mgr.feedbacks.push(SurfaceFeedback {
+        surface_id, inert: false, destroyed: false, data: default_data(),
+    })
+    at
+}
+
+/// get_preferred / get_preferred_parametric (identical here).
+pub fn feedback_get_preferred(mut mgr: Manager, idx: u64) -> (i64, u64) {
+    if mgr.feedbacks[idx].inert || mgr.feedbacks[idx].destroyed {
+        return (ERR_FEEDBACK_INERT, 0)
+    }
+    let data = clone_data(mgr.feedbacks[idx].data)
+    let at = create_ready(mut mgr, data, true, mgr.version)
+    (-1, at)
+}
+
+/// wlr_color_manager_v1_set_surface_preferred_image_description:
+/// updates every feedback for the surface whose data differs and
+/// notifies (preferred_changed); returns (changed, identity).
+pub fn set_surface_preferred(mut mgr: Manager, surface_id: u64, data: ImageDescData) -> (u64, u64) {
+    let identity = next_identity(mgr)
+    mgr.last_identity = identity
+    let changed = 0u64
+    let i = 0u64
+    while i < mgr.feedbacks.len() {
+        if mgr.feedbacks[i].surface_id == surface_id && !mgr.feedbacks[i].inert && !data_equal(mgr.feedbacks[i].data, data) {
+            mgr.feedbacks[i].data = clone_data(data)
+            changed = changed + 1
+            mgr.feedback_changes = mgr.feedback_changes + 1
+        }
+        i = i + 1
+    }
+    (changed, identity)
+}
+
+// --- parametric creator params ---
+
+pub fn create_parametric_creator(mut mgr: Manager) -> (i64, u64) {
+    if !mgr.feat_parametric {
+        return (ERR_UNSUPPORTED_FEATURE, 0)
+    }
+    let at = mgr.creators.len()
+    let d = default_data()
+    d.tf_named = 0
+    d.primaries_named = 0
+    mgr.creators.push(CreatorParams { data: d, destroyed: false })
+    (-1, at)
+}
+
+pub fn create_icc_creator() -> i64 {
+    ERR_UNSUPPORTED_FEATURE
+}
+
+pub fn create_windows_scrgb() -> i64 {
+    ERR_UNSUPPORTED_FEATURE
+}
+
+fn tf_supported(mgr: Manager, tf: u32) -> bool {
+    for t in mgr.transfer_functions.view_of() {
+        if t == tf {
+            return true
+        }
+    }
+    false
+}
+
+fn primaries_supported(mgr: Manager, p: u32) -> bool {
+    for x in mgr.primaries.view_of() {
+        if x == p {
+            return true
+        }
+    }
+    false
+}
+
+pub fn creator_set_tf_named(mut mgr: Manager, idx: u64, tf: u32) -> i64 {
+    if mgr.creators[idx].data.tf_named != 0 {
+        return ERR_CREATOR_ALREADY_SET
+    }
+    if !tf_supported(mgr, tf) {
+        return ERR_CREATOR_INVALID_TF
+    }
+    mgr.creators[idx].data.tf_named = tf
+    -1
+}
+
+pub fn creator_set_tf_power(idx: u64) -> i64 {
+    ERR_CREATOR_UNSUPPORTED_FEATURE
+}
+
+pub fn creator_set_primaries_named(mut mgr: Manager, idx: u64, primaries: u32) -> i64 {
+    if mgr.creators[idx].data.primaries_named != 0 {
+        return ERR_CREATOR_ALREADY_SET
+    }
+    if !primaries_supported(mgr, primaries) {
+        return ERR_CREATOR_INVALID_PRIMARIES
+    }
+    mgr.creators[idx].data.primaries_named = primaries
+    -1
+}
+
+pub fn creator_set_primaries(idx: u64) -> i64 {
+    ERR_CREATOR_UNSUPPORTED_FEATURE
+}
+
+pub fn creator_set_luminances(idx: u64) -> i64 {
+    ERR_CREATOR_UNSUPPORTED_FEATURE
+}
+
+pub fn creator_set_mastering_display_primaries(mut mgr: Manager, idx: u64, rx: i64, ry: i64, gx: i64, gy: i64, bx: i64, by: i64, wx: i64, wy: i64) -> i64 {
+    if !mgr.feat_mastering {
+        return ERR_CREATOR_UNSUPPORTED_FEATURE
+    }
+    if mgr.creators[idx].data.has_mastering_display_primaries {
+        return ERR_CREATOR_ALREADY_SET
+    }
+    mgr.creators[idx].data.has_mastering_display_primaries = true
+    mgr.creators[idx].data.md_red_x = decode_cie1931_coord(rx)
+    mgr.creators[idx].data.md_red_y = decode_cie1931_coord(ry)
+    mgr.creators[idx].data.md_green_x = decode_cie1931_coord(gx)
+    mgr.creators[idx].data.md_green_y = decode_cie1931_coord(gy)
+    mgr.creators[idx].data.md_blue_x = decode_cie1931_coord(bx)
+    mgr.creators[idx].data.md_blue_y = decode_cie1931_coord(by)
+    mgr.creators[idx].data.md_white_x = decode_cie1931_coord(wx)
+    mgr.creators[idx].data.md_white_y = decode_cie1931_coord(wy)
+    -1
+}
+
+pub fn creator_set_mastering_luminance(mut mgr: Manager, idx: u64, min_lum: u32, max_lum: u32) -> i64 {
+    if !mgr.feat_mastering {
+        return ERR_CREATOR_UNSUPPORTED_FEATURE
+    }
+    if mgr.creators[idx].data.has_mastering_luminance {
+        return ERR_CREATOR_ALREADY_SET
+    }
+    mgr.creators[idx].data.has_mastering_luminance = true
+    mgr.creators[idx].data.mastering_min = min_lum.to_f64() / 10000.0
+    mgr.creators[idx].data.mastering_max = max_lum.to_f64()
+    if mgr.creators[idx].data.mastering_max <= mgr.creators[idx].data.mastering_min {
+        return ERR_CREATOR_INVALID_LUMINANCE
+    }
+    -1
+}
+
+pub fn creator_set_max_cll(mut mgr: Manager, idx: u64, max_cll: u32) {
+    mgr.creators[idx].data.max_cll = max_cll
+}
+
+pub fn creator_set_max_fall(mut mgr: Manager, idx: u64, max_fall: u32) {
+    mgr.creators[idx].data.max_fall = max_fall
+}
+
+fn check_luminance_range(data: ImageDescData, value: u32) -> bool {
+    if !data.has_mastering_luminance || value == 0 {
+        return true
+    }
+    let v = value.to_f64()
+    if v <= data.mastering_min {
+        return false
+    }
+    if v > data.mastering_max {
+        return false
+    }
+    true
+}
+
+/// creator create: returns (error_code, description_index).
+pub fn creator_create(mut mgr: Manager, idx: u64, version: u32) -> (i64, u64) {
+    let data = mgr.creators[idx].data
+    if data.tf_named == 0 || data.primaries_named == 0 {
+        return (ERR_CREATOR_INCOMPLETE_SET, 0)
+    }
+    if data.max_cll != 0 && data.max_fall != 0 && data.max_fall > data.max_cll {
+        return (ERR_CREATOR_INVALID_LUMINANCE, 0)
+    }
+    if version < 2 && (!check_luminance_range(data, data.max_cll) || !check_luminance_range(data, data.max_fall)) {
+        return (ERR_CREATOR_INVALID_LUMINANCE, 0)
+    }
+    mgr.creators[idx].destroyed = true
+    let at = create_ready(mut mgr, data, false, version)
+    (-1, at)
+}
+
+pub fn destroy_manager(mut mgr: Manager) {
+    mgr.valid = false
+    mgr.outputs = std.Vec.new()
+    mgr.surfaces = std.Vec.new()
+    mgr.feedbacks = std.Vec.new()
+    mgr.creators = std.Vec.new()
+}
+
+test "color management: creator validation, surfaces, feedback, info" {
+    let mgr = new_manager_default(true, true)
+    assert mgr.render_intents.len() == 1 && mgr.transfer_functions.len() == 5
+    // tf validity by version
+    assert tf_valid_for_version(TF_COMPOUND_POWER_2_4, 2) && !tf_valid_for_version(TF_COMPOUND_POWER_2_4, 1)
+    assert tf_valid_for_version(TF_SRGB_DEPRECATED, 1) && !tf_valid_for_version(TF_SRGB_DEPRECATED, 2)
+    assert transfer_function_to_wlr(TF_GAMMA22) == wlood.render.color.TF_GAMMA22
+    assert transfer_function_from_wlr(wlood.render.color.TF_SRGB) == TF_COMPOUND_POWER_2_4
+    assert primaries_to_wlr(PRIMARIES_BT2020) == 1 && primaries_from_wlr(0) == PRIMARIES_SRGB
+    assert encode_cie1931_coord(0.64) == 640000 && decode_cie1931_coord(640000) == 0.64
+    // unsupported creators
+    assert create_icc_creator() == ERR_UNSUPPORTED_FEATURE
+    assert create_windows_scrgb() == ERR_UNSUPPORTED_FEATURE
+    let (cerr, cp) = create_parametric_creator(mut mgr)
+    assert cerr == -1
+    let (e_inc, _) = creator_create(mut mgr, cp, 2)
+    assert e_inc == ERR_CREATOR_INCOMPLETE_SET
+    assert creator_set_tf_power(cp) == ERR_CREATOR_UNSUPPORTED_FEATURE
+    assert creator_set_primaries(cp) == ERR_CREATOR_UNSUPPORTED_FEATURE
+    assert creator_set_luminances(cp) == ERR_CREATOR_UNSUPPORTED_FEATURE
+    assert creator_set_tf_named(mut mgr, cp, 99) == ERR_CREATOR_INVALID_TF
+    assert creator_set_tf_named(mut mgr, cp, TF_GAMMA22) == -1
+    assert creator_set_tf_named(mut mgr, cp, TF_BT1886) == ERR_CREATOR_ALREADY_SET
+    assert creator_set_primaries_named(mut mgr, cp, 99) == ERR_CREATOR_INVALID_PRIMARIES
+    assert creator_set_primaries_named(mut mgr, cp, PRIMARIES_SRGB) == -1
+    assert creator_set_mastering_display_primaries(mut mgr, cp, 640000, 330000, 300000, 600000, 150000, 60000, 312700, 329000) == -1
+    assert creator_set_mastering_display_primaries(mut mgr, cp, 0, 0, 0, 0, 0, 0, 0, 0) == ERR_CREATOR_ALREADY_SET
+    assert creator_set_mastering_luminance(mut mgr, cp, 5000, 1000) == -1
+    assert creator_set_mastering_luminance(mut mgr, cp, 0, 500) == ERR_CREATOR_ALREADY_SET
+    creator_set_max_cll(mut mgr, cp, 2000)
+    creator_set_max_fall(mut mgr, cp, 3000)
+    let (e_lum, _) = creator_create(mut mgr, cp, 2)
+    assert e_lum == ERR_CREATOR_INVALID_LUMINANCE
+    creator_set_max_fall(mut mgr, cp, 400)
+    // v1 range check: max_cll 2000 > mastering max 1000 -> invalid
+    let (e_lum1, _) = creator_create(mut mgr, cp, 1)
+    assert e_lum1 == ERR_CREATOR_INVALID_LUMINANCE
+    creator_set_max_cll(mut mgr, cp, 500)
+    let (e_ok, desc) = creator_create(mut mgr, cp, 1)
+    assert e_ok == -1 && mgr.creators[cp].destroyed
+    assert !mgr.descriptions[desc].get_info_allowed
+    let (e_info, _) = get_information(mgr, desc)
+    assert e_info == ERR_DESC_NO_INFORMATION
+    // failed description -> NOT_READY on get_information
+    let failed = create_failed(mut mgr)
+    let (e_nr, _) = get_information(mgr, failed)
+    assert e_nr == ERR_DESC_NOT_READY
+    // output default + inert
+    let out = get_output(mut mgr, 3, true)
+    let od = output_get_image_description(mut mgr, out)
+    assert mgr.descriptions[od].data.tf_named == TF_GAMMA22
+    let (e_oi, info) = get_information(mgr, od)
+    assert e_oi == -1 && info.primaries_named == PRIMARIES_SRGB && info.tf_named == TF_GAMMA22
+    assert output_on_commit(mgr, out, true) && !output_on_commit(mgr, out, false)
+    let out_inert = get_output(mut mgr, 4, false)
+    let od2 = output_get_image_description(mut mgr, out_inert)
+    assert mgr.descriptions[od2].failed_null
+    // surfaces: pending->current, intent/desc/inert errors
+    let (se, surf) = get_surface(mut mgr, 77)
+    assert se == 0
+    let (se2, _) = get_surface(mut mgr, 77)
+    assert se2 == ERR_SURFACE_EXISTS
+    assert surface_set_image_description(mut mgr, surf, failed, INTENT_PERCEPTUAL) == ERR_SURFACE_IMAGE_DESCRIPTION
+    assert surface_set_image_description(mut mgr, surf, od, 42) == ERR_SURFACE_RENDER_INTENT
+    assert surface_set_image_description(mut mgr, surf, od, INTENT_PERCEPTUAL) == -1
+    assert surface_current_data(mgr, 77).is_none()
+    surface_on_commit(mut mgr, surf)
+    assert surface_current_data(mgr, 77).is_some()
+    assert surface_unset_image_description(mut mgr, surf) == -1
+    surface_on_commit(mut mgr, surf)
+    assert surface_current_data(mgr, 77).is_none()
+    // feedback: preferred change only on difference
+    let fb = get_surface_feedback(mut mgr, 77)
+    let (fe, fdesc) = feedback_get_preferred(mut mgr, fb)
+    assert fe == -1 && mgr.descriptions[fdesc].get_info_allowed
+    let nd = default_data()
+    nd.tf_named = TF_BT1886
+    let (changed, _idn) = set_surface_preferred(mut mgr, 77, nd)
+    assert changed == 1 && mgr.feedbacks[fb].data.tf_named == TF_BT1886
+    let (changed2, _) = set_surface_preferred(mut mgr, 77, nd)
+    assert changed2 == 0
+    surface_destroyed(mut mgr, 77)
+    assert surface_set_image_description(mut mgr, surf, od, INTENT_PERCEPTUAL) == ERR_SURFACE_INERT
+    let (fe2, _) = feedback_get_preferred(mut mgr, fb)
+    assert fe2 == ERR_FEEDBACK_INERT
+    // supported events end with done
+    let ev = supported_events(mgr, 2)
+    assert ev[ev.len() - 1].kind == 5
+    destroy_manager(mut mgr)
+    assert !mgr.valid
+}

@@ -1,0 +1,224 @@
+/// Converted from wlroots `examples/tablet.c`: tablet tool
+/// visualizer. Axis events update only flagged axes
+/// (x/y/distance/pressure/tilts, consts from
+/// wlood.types.wlr_tablet_tool); proximity gates drawing;
+/// tool button colors tool_color[button%3]=0 else 1 (RGB),
+/// pad button likewise over 0.5 grey default, pad ring maps
+/// degrees to -(deg*pi/180) ignoring -1. Frame draws a pad
+/// rect (mm*4 scale, centered) and, in proximity, a pressure
+/// box plus half-size tilt-offset box; shade = 0.8*(1-dist)
+/// unless button held (then tool_color).
+namespace wlood.examples.tablet
+
+pub const KEY_ESCAPE: i64 = 0xff1b
+pub const PAD_SCALE: f64 = 4.0
+pub const PI: f64 = 3.141592653589793
+
+@derive(Copy)
+pub struct AxisEvent {
+    pub updated_axes: u32,
+    pub x: f64,
+    pub y: f64,
+    pub distance: f64,
+    pub pressure: f64,
+    pub tilt_x: f64,
+    pub tilt_y: f64,
+}
+
+@derive(Copy)
+pub struct FRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+pub struct SampleState {
+    pub proximity: bool,
+    pub tap: bool,
+    pub button: bool,
+    pub distance: f64,
+    pub pressure: f64,
+    pub x: f64,
+    pub y: f64,
+    pub x_tilt: f64,
+    pub y_tilt: f64,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub ring: f64,
+    pub tool_r: f64,
+    pub tool_g: f64,
+    pub tool_b: f64,
+    pub tool_a: f64,
+    pub pad_r: f64,
+    pub pad_g: f64,
+    pub pad_b: f64,
+    pub pad_a: f64,
+    pub terminated: bool,
+}
+
+pub fn new_state() -> SampleState {
+    SampleState {
+        proximity: false, tap: false, button: false,
+        distance: 0.0, pressure: 0.0, x: 0.0, y: 0.0,
+        x_tilt: 0.0, y_tilt: 0.0, width_mm: 0.0, height_mm: 0.0, ring: 0.0,
+        tool_r: 1.0, tool_g: 1.0, tool_b: 1.0, tool_a: 1.0,
+        pad_r: 0.5, pad_g: 0.5, pad_b: 0.5, pad_a: 1.0,
+        terminated: false,
+    }
+}
+
+/// New tablet input: 0mm falls back to 20x10mm (C).
+pub fn handle_new_tablet(mut s: SampleState, width_mm: f64, height_mm: f64) {
+    s.width_mm = if width_mm == 0.0 { 20.0 } else { width_mm }
+    s.height_mm = if height_mm == 0.0 { 10.0 } else { height_mm }
+}
+
+pub fn tool_axis(mut s: SampleState, ev: AxisEvent) {
+    let tool = wlood.types.wlr_tablet_tool.AXIS_X
+    if (ev.updated_axes & tool) != 0 {
+        s.x = ev.x
+    }
+    if (ev.updated_axes & wlood.types.wlr_tablet_tool.AXIS_Y) != 0 {
+        s.y = ev.y
+    }
+    if (ev.updated_axes & wlood.types.wlr_tablet_tool.AXIS_DISTANCE) != 0 {
+        s.distance = ev.distance
+    }
+    if (ev.updated_axes & wlood.types.wlr_tablet_tool.AXIS_PRESSURE) != 0 {
+        s.pressure = ev.pressure
+    }
+    if (ev.updated_axes & wlood.types.wlr_tablet_tool.AXIS_TILT_X) != 0 {
+        s.x_tilt = ev.tilt_x
+    }
+    if (ev.updated_axes & wlood.types.wlr_tablet_tool.AXIS_TILT_Y) != 0 {
+        s.y_tilt = ev.tilt_y
+    }
+}
+
+pub fn tool_proximity(mut s: SampleState, in_proximity: bool) {
+    s.proximity = in_proximity
+}
+
+/// tablet_tool_button_notify (released clears button flag).
+pub fn tool_button(mut s: SampleState, button: u64, released: bool) {
+    if released {
+        s.button = false
+        return
+    }
+    s.button = true
+    let hot = button % 3
+    s.tool_r = if hot == 0 { 0.0 } else { 1.0 }
+    s.tool_g = if hot == 1 { 0.0 } else { 1.0 }
+    s.tool_b = if hot == 2 { 0.0 } else { 1.0 }
+}
+
+pub fn pad_button(mut s: SampleState, button: u64, released: bool) {
+    if released {
+        s.pad_r = 0.5
+        s.pad_g = 0.5
+        s.pad_b = 0.5
+        s.pad_a = 1.0
+        return
+    }
+    let hot = button % 3
+    s.pad_r = if hot == 0 { 0.0 } else { 1.0 }
+    s.pad_g = if hot == 1 { 0.0 } else { 1.0 }
+    s.pad_b = if hot == 2 { 0.0 } else { 1.0 }
+}
+
+pub fn pad_ring(mut s: SampleState, position_deg: f64) {
+    if position_deg != -1.0 {
+        s.ring = -(position_deg * (PI / 180.0))
+    }
+}
+
+/// Centered pad rect for an out_w x out_h output.
+pub fn pad_rect(s: SampleState, out_w: f64, out_h: f64) -> FRect {
+    let pw = s.width_mm * PAD_SCALE
+    let ph = s.height_mm * PAD_SCALE
+    FRect { x: out_w / 2.0 - pw / 2.0, y: out_h / 2.0 - ph / 2.0, w: pw, h: ph }
+}
+
+/// Frame tool color: distance shade, or tool_color while held.
+pub fn frame_color(s: SampleState) -> (f64, f64, f64, f64) {
+    if s.button {
+        return (s.tool_r, s.tool_g, s.tool_b, s.tool_a)
+    }
+    let d = 0.8 * (1.0 - s.distance)
+    (d, d, d, 1.0)
+}
+
+/// Proximity boxes: (press box, tilt box) or none marker (w<0).
+pub fn tool_boxes(s: SampleState, out_w: f64, out_h: f64) -> (FRect, FRect) {
+    let none = FRect { x: 0.0, y: 0.0, w: -1.0, h: -1.0 }
+    if !s.proximity {
+        return (none, none)
+    }
+    let pad = pad_rect(s, out_w, out_h)
+    let sz = 16.0 * (s.pressure + 1.0)
+    let main = FRect {
+        x: s.x * pad.w - 8.0 * (s.pressure + 1.0) + pad.x,
+        y: s.y * pad.h - 8.0 * (s.pressure + 1.0) + pad.y,
+        w: sz, h: sz,
+    }
+    let tilt = FRect {
+        x: main.x + s.x_tilt, y: main.y + s.y_tilt, w: main.w / 2.0, h: main.h / 2.0,
+    }
+    (main, tilt)
+}
+
+pub fn key_event(mut s: SampleState, keysym: i64) {
+    if keysym == KEY_ESCAPE {
+        s.terminated = true
+    }
+}
+
+test "tablet: axis gating, geometry, colors, ring" {
+    provide { std.os.Libc } {
+        let s = new_state()
+        handle_new_tablet(mut s, 0.0, 0.0)
+        assert s.width_mm == 20.0 && s.height_mm == 10.0
+        handle_new_tablet(mut s, 100.0, 50.0)
+        let pad = pad_rect(s, 800.0, 600.0)
+        assert pad.w == 400.0 && pad.h == 200.0 && pad.x == 200.0 && pad.y == 200.0
+        let ev = AxisEvent {
+            updated_axes: wlood.types.wlr_tablet_tool.AXIS_X | wlood.types.wlr_tablet_tool.AXIS_PRESSURE,
+            x: 0.5, y: 0.9, distance: 0.5, pressure: 0.5, tilt_x: 3.0, tilt_y: 4.0,
+        }
+        tool_axis(mut s, ev)
+        assert s.x == 0.5 && s.y == 0.0 && s.pressure == 0.5 && s.distance == 0.0
+        let ev2 = AxisEvent {
+            updated_axes: wlood.types.wlr_tablet_tool.AXIS_Y | wlood.types.wlr_tablet_tool.AXIS_DISTANCE | wlood.types.wlr_tablet_tool.AXIS_TILT_X | wlood.types.wlr_tablet_tool.AXIS_TILT_Y,
+            x: 0.1, y: 0.25, distance: 0.25, pressure: 1.0, tilt_x: 10.0, tilt_y: -6.0,
+        }
+        tool_axis(mut s, ev2)
+        assert s.y == 0.25 && s.distance == 0.25 && s.x_tilt == 10.0 && s.y_tilt == -6.0
+        // hidden until proximity
+        let (hidden_main, _) = tool_boxes(s, 800.0, 600.0)
+        assert hidden_main.w == -1.0
+        tool_proximity(mut s, true)
+        let (main, tilt) = tool_boxes(s, 800.0, 600.0)
+        // x*400 - 12 + 200 = 388, y*200 - 12 + 200 = 238, sz=24
+        assert main.x == 388.0 && main.y == 238.0 && main.w == 24.0
+        assert tilt.x == 398.0 && tilt.y == 232.0 && tilt.w == 12.0 && tilt.h == 12.0
+        let (cr, cg, cb, ca) = frame_color(s)
+        assert cr > 0.59 && cr < 0.61 && cg == cr && ca == 1.0
+        tool_button(mut s, 5, false)
+        assert s.button && s.tool_b == 0.0 && s.tool_r == 1.0
+        let (br, _, bb, _) = frame_color(s)
+        assert br == 1.0 && bb == 0.0
+        tool_button(mut s, 5, true)
+        assert !s.button
+        pad_button(mut s, 3, false)
+        assert s.pad_r == 0.0 && s.pad_g == 1.0
+        pad_button(mut s, 3, true)
+        assert s.pad_r == 0.5 && s.pad_a == 1.0
+        pad_ring(mut s, 90.0)
+        assert s.ring < -1.56 && s.ring > -1.58
+        pad_ring(mut s, -1.0)
+        assert s.ring < -1.56 && s.ring > -1.58
+        key_event(mut s, KEY_ESCAPE)
+        assert s.terminated
+    }
+}

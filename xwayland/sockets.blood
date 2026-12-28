@@ -1,0 +1,269 @@
+/// Converted from wlroots `xwayland/sockets.c`:
+/// display allocation over `/tmp/.X<display>-lock` files
+/// (displays 0..=32): exclusive create, pid written as
+/// `%10d` + NUL (11 bytes), stale-lock detection by parsing
+/// the pid and probing `kill(pid, 0)` (ESRCH = dead, retry
+/// the same display), plus the `/tmp/.X11-unix` directory
+/// safety check (must be a directory owned by root or us;
+/// sticky bit required unless not group/other-writable).
+///
+/// Adaptations: the filesystem and `kill(pid,0)` probe are
+/// injected inputs (`DirStat` snapshot, `alive_pids` list,
+/// `dir_ready` result of mkdir/check_socket_dir), and fds
+/// are model handles. The lock table is the in-memory image
+/// of the lock files: -1 = no lock, -2 = unreadable/invalid
+/// lock contents, >= 0 = pid recorded in the lock.
+namespace wlood.xwayland.sockets
+
+pub const MAX_DISPLAY: i64 = 32
+pub const S_IFDIR: i64 = 16384
+pub const S_ISVTX: i64 = 512
+pub const S_IWGRP: i64 = 32
+pub const S_IWOTH: i64 = 2
+
+pub const DIR_OK: i64 = 0
+pub const DIR_STAT_FAILED: i64 = 1
+pub const DIR_NOT_DIRECTORY: i64 = 2
+pub const DIR_BAD_OWNER: i64 = 3
+pub const DIR_NO_STICKY: i64 = 4
+
+pub const LOCK_FREE: i64 = -1
+pub const LOCK_INVALID: i64 = -2
+
+pub struct DirStat {
+    pub exists: bool,
+    pub mode: i64,
+    pub uid: i64,
+}
+
+pub struct SocketAddr {
+    pub path: str,
+    pub is_abstract: bool,
+}
+
+pub struct LockTable {
+    pub pids: Vec<i64>,
+}
+
+pub fn new_lock_table() -> LockTable {
+    let pids: Vec<i64> = std.Vec.new()
+    let i = 0i64
+    while i <= MAX_DISPLAY {
+        pids.push(LOCK_FREE)
+        i = i + 1
+    }
+    LockTable { pids }
+}
+
+pub fn lock_path(display: i64) -> str {
+    "/tmp/.X${display}-lock"
+}
+
+pub fn socket_path(display: i64) -> str {
+    "/tmp/.X11-unix/X${display}"
+}
+
+/// Linux first socket is abstract (sun_path[0] == 0, rest is
+/// the usual socket path); the second is a filesystem path.
+pub fn abstract_socket(display: i64) -> SocketAddr {
+    SocketAddr { path: socket_path(display), is_abstract: true }
+}
+
+pub fn filesystem_socket(display: i64) -> SocketAddr {
+    SocketAddr { path: socket_path(display), is_abstract: false }
+}
+
+/// unlink_display_sockets: socket path(s) then the lock.
+pub fn unlink_paths(display: i64) -> Vec<str> {
+    let out: Vec<str> = std.Vec.new()
+    out.push(socket_path(display))
+    out.push(lock_path(display))
+    out
+}
+
+/// check_socket_dir over an lstat snapshot.
+pub fn check_socket_dir(st: DirStat, my_uid: i64) -> i64 {
+    if !st.exists {
+        return DIR_STAT_FAILED
+    }
+    if (st.mode & S_IFDIR) == 0 {
+        return DIR_NOT_DIRECTORY
+    }
+    if st.uid != 0 && st.uid != my_uid {
+        return DIR_BAD_OWNER
+    }
+    if (st.mode & S_ISVTX) == 0 && (st.mode & (S_IWGRP | S_IWOTH)) != 0 {
+        return DIR_NO_STICKY
+    }
+    DIR_OK
+}
+
+fn digit_at(bytes: Vec<u8>, i: u64) -> i64 {
+    (bytes[i] - 48).to_i64()
+}
+
+/// Parse an 11-byte lock pid exactly like the C code: read
+/// 11 bytes, strtol, require end pointer at byte index 10
+/// (the trailing NUL from `%10d`), value in [0, INT32_MAX].
+pub fn parse_lock_pid(bytes: Vec<u8>) -> (bool, i64) {
+    if bytes.len() != 11 {
+        return (false, -1)
+    }
+    if bytes[10] != 0 {
+        return (false, -1)
+    }
+    let i = 0u64
+    while i < 10 && bytes[i] == 32 {
+        i = i + 1
+    }
+    let neg = false
+    if i < 10 && bytes[i] == 45 {
+        neg = true
+        i = i + 1
+    }
+    let val = 0i64
+    let digits = 0i64
+    while i < 10 {
+        let b = bytes[i]
+        if b < 48 || b > 57 {
+            return (false, -1)
+        }
+        val = val * 10 + digit_at(bytes, i)
+        digits = digits + 1
+        i = i + 1
+    }
+    if digits == 0 {
+        return (false, -1)
+    }
+    let v = if neg { -val } else { val }
+    if v < 0 || v > 2147483647 {
+        return (false, -1)
+    }
+    (true, v)
+}
+
+/// snprintf("%10d", pid) + the NUL byte written to the lock
+/// (11 bytes total, as written by open_display_sockets).
+pub fn format_lock_pid(pid: i64) -> Vec<u8> {
+    let digits = "${pid}"
+    let out: Vec<u8> = std.Vec.new()
+    let pad = 10 - digits.len().to_i64()
+    let i = 0i64
+    while i < pad {
+        out.push(32)
+        i = i + 1
+    }
+    let j = 0u64
+    while j < digits.len() {
+        let b = std.bytes.of_str(digits.clone())[j]
+        out.push(b)
+        j = j + 1
+    }
+    out.push(0)
+    out
+}
+
+pub fn pid_alive(alive: Vec<i64>, pid: i64) -> bool {
+    for p in alive.view_of() {
+        if p == pid {
+            return true
+        }
+    }
+    false
+}
+
+/// open_display_sockets allocation core. `dir_ready` is the
+/// result of mkdir(0755)+check_socket_dir (open_sockets
+/// failure makes the caller unlink the lock and continue to
+/// the next display). On success the lock table records
+/// `my_pid`, the display is returned, and fd handles are
+/// model values (1000+2*display, +1). -1 when none of the
+/// first 33 displays is available.
+pub fn open_display_sockets(mut table: LockTable, my_pid: i64, alive: Vec<i64>, dir_ready: bool) -> (i64, i64, i64) {
+    let display = 0i64
+    while display <= MAX_DISPLAY {
+        let cur = table.pids[display.to_u64()]
+        if cur == LOCK_FREE {
+            if !dir_ready {
+                display = display + 1
+                continue
+            }
+            table.pids[display.to_u64()] = my_pid
+            return (display, 1000 + 2 * display, 1001 + 2 * display)
+        }
+        if cur == LOCK_INVALID {
+            display = display + 1
+            continue
+        }
+        if !pid_alive(alive.clone(), cur) {
+            // stale lock: unlink and retry the same display
+            table.pids[display.to_u64()] = LOCK_FREE
+            continue
+        }
+        display = display + 1
+    }
+    (-1, -1, -1)
+}
+
+/// Release a display we own (lock unlink + sockets close).
+pub fn release_display(mut table: LockTable, display: i64) {
+    if display >= 0 && display <= MAX_DISPLAY {
+        table.pids[display.to_u64()] = LOCK_FREE
+    }
+}
+
+test "sockets: paths, dir check, lock pid format/parse" {
+    assert lock_path(3) == "/tmp/.X3-lock"
+    assert socket_path(10) == "/tmp/.X11-unix/X10"
+    assert abstract_socket(2).is_abstract && !filesystem_socket(2).is_abstract
+    assert unlink_paths(1).len() == 2
+    assert check_socket_dir(DirStat { exists: false, mode: 16384, uid: 1000 }, 1000) == DIR_STAT_FAILED
+    assert check_socket_dir(DirStat { exists: true, mode: 33188, uid: 1000 }, 1000) == DIR_NOT_DIRECTORY
+    assert check_socket_dir(DirStat { exists: true, mode: 16384 | 512, uid: 999 }, 1000) == DIR_BAD_OWNER
+    assert check_socket_dir(DirStat { exists: true, mode: 16384 | 32, uid: 1000 }, 1000) == DIR_NO_STICKY
+    assert check_socket_dir(DirStat { exists: true, mode: 16384 | 512 | 32, uid: 0 }, 1000) == DIR_OK
+    assert check_socket_dir(DirStat { exists: true, mode: 16384, uid: 1000 }, 1000) == DIR_OK
+    let bytes = format_lock_pid(4242)
+    assert bytes.len() == 11 && bytes[10] == 0
+    let (ok, pid) = parse_lock_pid(bytes.clone())
+    assert ok && pid == 4242
+    let (ok2, _) = parse_lock_pid(format_lock_pid(-5))
+    assert !ok2
+    let bad: Vec<u8> = std.Vec.new()
+    bad.push(49)
+    let (ok3, _) = parse_lock_pid(bad)
+    assert !ok3
+}
+
+test "sockets: allocation skips live, reclaims stale, exhausts" {
+    let table = new_lock_table()
+    table.pids[0] = 111
+    table.pids[2] = 222
+    table.pids[3] = LOCK_INVALID
+    // 111 alive, 222 dead -> 0 skipped, 1 taken (dir ok)
+    let (d, f0, f1) = open_display_sockets(mut table, 999, [111], true)
+    assert d == 1 && f0 == 1002 && f1 == 1003
+    assert table.pids[1] == 999
+    release_display(mut table, 1)
+    assert table.pids[1] == LOCK_FREE
+    // stale at 0 reclaimed when it is the first candidate
+    let t2 = new_lock_table()
+    t2.pids[0] = 555
+    let (d2, _, _) = open_display_sockets(mut t2, 777, [111], true)
+    assert d2 == 0 && t2.pids[0] == 777
+    // dir failure blocks every free display
+    let t3 = new_lock_table()
+    let (d3, _, _) = open_display_sockets(mut t3, 777, [], false)
+    assert d3 == -1 && t3.pids[0] == LOCK_FREE
+    // all 33 live/invalid -> exhaustion
+    let t4 = new_lock_table()
+    let alive: Vec<i64> = std.Vec.new()
+    let i = 0i64
+    while i <= 32 {
+        t4.pids[i.to_u64()] = 5000 + i
+        alive.push(5000 + i)
+        i = i + 1
+    }
+    let (d4, _, _) = open_display_sockets(mut t4, 1, alive.clone(), true)
+    assert d4 == -1
+}

@@ -1,0 +1,216 @@
+/// Converted from wlroots `xwayland/xwayland.c`:
+/// the top-level wlr_xwayland object wiring server +
+/// shell_v1 + xwm together — create_with_server (adopts
+/// an external server, marks ready immediately when the
+/// server already is), create (shell + own server with
+/// lazy=>terminate_delay 10), mark_ready (xwm takes
+/// ownership of wm_fd[0], seat and locked cursor buffer
+/// are applied, ready signal), set_cursor (direct to xwm
+/// when present, else locks/replaces the stored buffer),
+/// set_seat (detach old, forward to xwm), and the
+/// server/shell destroy-start handlers.
+///
+/// Adaptations: server/shell/xwm are presence flags and
+/// ids; the xwm itself is modeled in xwm.blood and here
+/// only its creation/consumption of wm_fd[0] plus the
+/// seat/cursor application records are tracked. Signals
+/// become counters.
+namespace wlood.xwayland.xwayland
+
+pub struct Xwayland {
+    pub has_server: bool,
+    pub own_server: bool,
+    pub server_client_id: u64,
+    pub server_is_ready: bool,
+    pub display_name: str,
+    pub has_shell: bool,
+    pub has_xwm: bool,
+    pub seat_id: i64,
+    pub xwm_seat_id: i64,
+    pub cursor_locked: bool,
+    pub cursor_applied: bool,
+    pub cursor_hotspot_x: i64,
+    pub cursor_hotspot_y: i64,
+    pub wm_fd0: i64,
+    pub ready_count: u64,
+    pub destroyed: bool,
+    pub server_destroyed: bool,
+    pub xwm_destroyed: bool,
+    pub shell_destroyed: bool,
+}
+
+fn base(display_name: str, own: bool) -> Xwayland {
+    Xwayland {
+        has_server: true, own_server: own, server_client_id: 0,
+        server_is_ready: false, display_name: display_name.clone(),
+        has_shell: false, has_xwm: false, seat_id: -1, xwm_seat_id: -1,
+        cursor_locked: false, cursor_applied: false,
+        cursor_hotspot_x: 0, cursor_hotspot_y: 0, wm_fd0: -1,
+        ready_count: 0, destroyed: false, server_destroyed: false,
+        xwm_destroyed: false, shell_destroyed: false,
+    }
+}
+
+/// xwayland_mark_ready: requires wm_fd[0] >= 0; xwm takes
+/// ownership (fd consumed to -1 under all circumstances);
+/// seat/cursor applied when present; ready emitted.
+/// Returns true when the xwm was created.
+pub fn mark_ready(mut x: Xwayland) -> bool {
+    if x.wm_fd0 < 0 {
+        return false
+    }
+    x.wm_fd0 = -1
+    x.has_xwm = true
+    if x.seat_id >= 0 {
+        x.xwm_seat_id = x.seat_id
+    }
+    if x.cursor_locked {
+        x.cursor_applied = true
+    }
+    x.ready_count = x.ready_count + 1
+    true
+}
+
+/// wlr_xwayland_create_with_server (external server):
+/// display_name comes from the server; an already-ready
+/// server triggers mark_ready right away.
+pub fn create_with_server(display_name: str, server_ready: bool, wm_fd0: i64) -> Xwayland {
+    let x = base(display_name.clone(), false)
+    x.has_shell = false
+    x.server_is_ready = server_ready
+    x.wm_fd0 = wm_fd0
+    if server_ready {
+        let _ = mark_ready(mut x)
+    }
+    x
+}
+
+/// wlr_xwayland_create: shell_v1 created first, then the
+/// server with {lazy, enable_wm: true, terminate_delay:
+/// lazy ? 10 : 0}; this object owns the server.
+pub fn create(lazy: bool, display_name: str) -> Xwayland {
+    let x = base(display_name.clone(), true)
+    x.has_shell = true
+    x
+}
+
+pub fn create_options(lazy: bool) -> wlood.xwayland.server.ServerOptions {
+    wlood.xwayland.server.default_options(lazy)
+}
+
+/// handle_server_start: shell learns the server client.
+pub fn on_server_start(mut x: Xwayland, client_id: u64) {
+    x.server_client_id = client_id
+}
+
+/// handle_server_ready.
+pub fn on_server_ready(mut x: Xwayland) {
+    x.server_is_ready = true
+    let _ = mark_ready(mut x)
+}
+
+/// handle_server_destroy: server gone; avoid double
+/// destroy by dropping the reference, then destroy self.
+pub fn on_server_destroy(mut x: Xwayland) {
+    if !x.has_server {
+        return
+    }
+    x.has_server = false
+    destroy_xwayland(mut x)
+}
+
+/// handle_shell_destroy: shell pointer cleared.
+pub fn on_shell_destroy(mut x: Xwayland) {
+    x.has_shell = false
+}
+
+/// wlr_xwayland_set_cursor: with an xwm, forward directly
+/// (stored lock untouched); without, replace the locked
+/// buffer (old unlocked) and remember the hotspot.
+pub fn set_cursor(mut x: Xwayland, hotspot_x: i64, hotspot_y: i64) {
+    if x.has_xwm {
+        x.cursor_applied = true
+        x.cursor_hotspot_x = hotspot_x
+        x.cursor_hotspot_y = hotspot_y
+        return
+    }
+    x.cursor_locked = true
+    x.cursor_applied = false
+    x.cursor_hotspot_x = hotspot_x
+    x.cursor_hotspot_y = hotspot_y
+}
+
+/// wlr_xwayland_set_seat: detach the old seat listener,
+/// forward to the xwm when present; seat_id -1 = NULL.
+pub fn set_seat(mut x: Xwayland, seat_id: i64) {
+    x.seat_id = seat_id
+    if x.has_xwm {
+        x.xwm_seat_id = seat_id
+    }
+}
+
+/// xwayland_handle_seat_destroy.
+pub fn on_seat_destroy(mut x: Xwayland) {
+    set_seat(mut x, -1)
+}
+
+/// wlr_xwayland_destroy (idempotent): seat cleared, own
+/// server destroyed, shell and xwm destroyed.
+pub fn destroy_xwayland(mut x: Xwayland) {
+    if x.destroyed {
+        return
+    }
+    x.destroyed = true
+    x.seat_id = -1
+    x.xwm_seat_id = -1
+    if x.own_server && x.has_server {
+        x.server_destroyed = true
+    }
+    x.has_server = false
+    if x.has_shell {
+        x.shell_destroyed = true
+    }
+    x.has_shell = false
+    if x.has_xwm {
+        x.xwm_destroyed = true
+    }
+    x.has_xwm = false
+    x.cursor_locked = false
+}
+
+test "xwayland: create/create_with_server, mark_ready consumption" {
+    let opts = create_options(true)
+    assert opts.lazy && opts.enable_wm && opts.terminate_delay == 10
+    assert create_options(false).terminate_delay == 0
+    let x = create(true, ":3".clone())
+    assert x.has_shell && x.own_server && x.has_server && !x.has_xwm
+    // mark_ready without fd: no xwm
+    assert !mark_ready(mut x) && !x.has_xwm && x.ready_count == 0
+    // seat + cursor stored before ready are applied
+    set_seat(mut x, 5)
+    set_cursor(mut x, 4, 9)
+    assert x.cursor_locked && !x.cursor_applied
+    x.wm_fd0 = 17
+    on_server_ready(mut x)
+    assert x.has_xwm && x.wm_fd0 == -1 && x.ready_count == 1
+    assert x.xwm_seat_id == 5 && x.cursor_applied
+    // cursor after xwm exists goes straight to xwm
+    set_cursor(mut x, 1, 2)
+    assert x.cursor_hotspot_x == 1 && x.cursor_applied
+    // seat destroy clears both seats
+    on_seat_destroy(mut x)
+    assert x.seat_id == -1 && x.xwm_seat_id == -1
+    on_server_start(mut x, 77)
+    assert x.server_client_id == 77
+    on_shell_destroy(mut x)
+    assert !x.has_shell
+    destroy_xwayland(mut x)
+    assert x.destroyed && x.server_destroyed && x.xwm_destroyed && !x.has_server
+    // already-ready external server: immediate mark_ready
+    let y = create_with_server(":9".clone(), true, 21)
+    assert y.has_xwm && !y.own_server && y.wm_fd0 == -1 && y.ready_count == 1
+    let z = create_with_server(":10".clone(), false, 21)
+    assert !z.has_xwm && z.ready_count == 0
+    destroy_xwayland(mut z)
+    assert !z.server_destroyed && z.destroyed
+}

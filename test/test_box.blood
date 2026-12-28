@@ -1,0 +1,98 @@
+/// Converted from wlroots `test/test_box.c`: assert-for-
+/// assert port of test_box_empty/intersection/intersects/
+/// contains_point/contains_box/bounds against the ported
+/// wlood.util.box module. C NULL boxes map to empty_box()
+/// (the Blood module normalizes empties the same way).
+namespace wlood.test.test_box
+
+fn bx(x: i64, y: i64, w: i64, h: i64) -> wlood.util.box.Box {
+    wlood.util.box.Box { x, y, width: w, height: h }
+}
+
+test "test_box_empty" {
+    provide { std.os.Libc } {
+        assert wlood.util.box.is_empty(wlood.util.box.empty_box())
+        assert wlood.util.box.is_empty(bx(0, 0, 0, 10))
+        assert wlood.util.box.is_empty(bx(0, 0, 10, 0))
+        assert wlood.util.box.is_empty(bx(0, 0, -1, 10))
+        assert wlood.util.box.is_empty(bx(0, 0, 10, -1))
+        assert !wlood.util.box.is_empty(bx(0, 0, 10, 10))
+    }
+}
+
+test "test_box_intersection" {
+    provide { std.os.Libc } {
+        let a = bx(0, 0, 100, 100)
+        let (hit, d) = wlood.util.box.intersection(a, bx(50, 50, 100, 100))
+        assert hit && d.x == 50 && d.y == 50 && d.width == 50 && d.height == 50
+        let (hit2, d2) = wlood.util.box.intersection(a, bx(200, 200, 50, 50))
+        assert !hit2 && d2.width == 0 && d2.height == 0
+        // touching edges do not intersect
+        assert !wlood.util.box.intersection(a, bx(100, 0, 50, 50)).0
+        let (hit3, d3) = wlood.util.box.intersection(a, a)
+        assert hit3 && d3.x == a.x && d3.y == a.y && d3.width == a.width && d3.height == a.height
+        // empty / NULL-equivalent inputs
+        assert !wlood.util.box.intersection(a, bx(0, 0, 0, 0)).0
+        assert !wlood.util.box.intersection(a, wlood.util.box.empty_box()).0
+        assert !wlood.util.box.intersection(wlood.util.box.empty_box(), a).0
+    }
+}
+
+test "test_box_intersects_box" {
+    provide { std.os.Libc } {
+        let a = bx(0, 0, 100, 100)
+        assert wlood.util.box.intersects(a, bx(50, 50, 100, 100))
+        assert !wlood.util.box.intersects(a, bx(200, 200, 50, 50))
+        assert !wlood.util.box.intersects(a, bx(100, 0, 50, 50))
+        assert wlood.util.box.intersects(a, a)
+        assert !wlood.util.box.intersects(a, bx(0, 0, 0, 0))
+        assert !wlood.util.box.intersects(a, wlood.util.box.empty_box())
+        assert !wlood.util.box.intersects(wlood.util.box.empty_box(), a)
+    }
+}
+
+test "test_box_contains_point" {
+    provide { std.os.Libc } {
+        let b = bx(10, 20, 100, 50)
+        assert wlood.util.box.contains_point(b, 50.0, 40.0)
+        assert wlood.util.box.contains_point(b, 10.0, 20.0)
+        assert !wlood.util.box.contains_point(b, 110.0, 70.0)
+        assert !wlood.util.box.contains_point(b, 110.0, 40.0)
+        assert !wlood.util.box.contains_point(b, 50.0, 70.0)
+        assert !wlood.util.box.contains_point(b, 5.0, 40.0)
+        assert !wlood.util.box.contains_point(b, 50.0, 15.0)
+        assert !wlood.util.box.contains_point(bx(0, 0, 0, 0), 0.0, 0.0)
+        assert !wlood.util.box.contains_point(wlood.util.box.empty_box(), 0.0, 0.0)
+    }
+}
+
+test "test_box_contains_box" {
+    provide { std.os.Libc } {
+        let outer = bx(0, 0, 100, 100)
+        assert wlood.util.box.contains_box(outer, bx(10, 10, 50, 50))
+        assert wlood.util.box.contains_box(outer, outer)
+        assert !wlood.util.box.contains_box(outer, bx(50, 50, 100, 100))
+        assert !wlood.util.box.contains_box(outer, bx(0, 0, 0, 0))
+        assert !wlood.util.box.contains_box(bx(0, 0, 0, 0), bx(10, 10, 50, 50))
+        assert !wlood.util.box.contains_box(outer, wlood.util.box.empty_box())
+        assert !wlood.util.box.contains_box(wlood.util.box.empty_box(), outer)
+    }
+}
+
+test "test_box_bounds" {
+    provide { std.os.Libc } {
+        let a = bx(10, 10, 20, 20)
+        let b = bx(50, 40, 10, 30)
+        let empty = bx(0, 0, 0, 0)
+        let (ok0, d0) = wlood.util.box.bounds(empty, empty)
+        assert !ok0 && wlood.util.box.is_empty(d0)
+        let (ok1, d1) = wlood.util.box.bounds(empty, b)
+        assert ok1 && d1.x == b.x && d1.y == b.y && d1.width == b.width && d1.height == b.height
+        let (ok2, d2) = wlood.util.box.bounds(a, empty)
+        assert ok2 && d2.x == a.x && d2.y == a.y && d2.width == a.width && d2.height == a.height
+        let (ok3, d3) = wlood.util.box.bounds(a, b)
+        assert ok3 && d3.x == 10 && d3.y == 10 && d3.width == 50 && d3.height == 60
+        let (ok4, d4) = wlood.util.box.bounds(a, bx(20, 20, 20, 20))
+        assert ok4 && d4.x == 10 && d4.y == 10 && d4.width == 30 && d4.height == 30
+    }
+}

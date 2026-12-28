@@ -1,0 +1,622 @@
+/// Converted from wlroots `types/wlr_input_method_v2.c`
+/// (zwp_input_method_v2): per-seat input methods with
+/// pending/current commit state (commit_string/preedit/delete
+/// accumulate in pending; commit(serial) applies only for the
+/// current serial, otherwise pending is discarded), activate/
+/// deactivate/done-send bookkeeping (done promotes
+/// client_active, bumps the serial, remaps popups), popup
+/// surfaces mapped iff client_active and they have a buffer,
+/// and the keyboard grab (keymap sent only on change, repeat
+/// info and modifiers on keyboard change, key/modifier sends
+/// with fresh serials). Seat-client loss sends unavailable and
+/// destroys the input method and its popups/grab.
+namespace wlood.types.wlr_input_method_v2
+
+pub const VERSION: u32 = 1
+pub const KEYMAP_FORMAT_NO_KEYMAP: i64 = 0
+pub const KEYMAP_FORMAT_XKB_V1: i64 = 1
+
+pub const EV_ACTIVATE: i64 = 1
+pub const EV_DEACTIVATE: i64 = 2
+pub const EV_SURROUNDING_TEXT: i64 = 3
+pub const EV_TEXT_CHANGE_CAUSE: i64 = 4
+pub const EV_CONTENT_TYPE: i64 = 5
+pub const EV_DONE: i64 = 6
+pub const EV_UNAVAILABLE: i64 = 7
+pub const EV_COMMIT: i64 = 8
+pub const EV_NEW_POPUP_SURFACE: i64 = 9
+pub const EV_GRAB_KEYBOARD: i64 = 10
+pub const EV_KEYMAP: i64 = 11
+pub const EV_REPEAT_INFO: i64 = 12
+pub const EV_KEY: i64 = 13
+pub const EV_MODIFIERS: i64 = 14
+pub const EV_TEXT_INPUT_RECTANGLE: i64 = 15
+pub const EV_NEW_INPUT_METHOD: i64 = 16
+pub const EV_POPUP_DESTROYED: i64 = 17
+pub const EV_DESTROY: i64 = 18
+
+pub struct Event {
+    pub kind: i64,
+    pub im_idx: u64,
+    pub serial: u64,
+    pub text: str,
+    pub cursor: u32,
+    pub anchor: u32,
+    pub cause: u32,
+    pub hint: u32,
+    pub purpose: u32,
+    pub time: u32,
+    pub key: u32,
+    pub state: u32,
+    pub depressed: u32,
+    pub latched: u32,
+    pub locked: u32,
+    pub group: u32,
+    pub format: i64,
+    pub size: i64,
+    pub rate: i64,
+    pub delay: i64,
+    pub surface_id: u64,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+fn blank(kind: i64, im_idx: u64) -> Event {
+    Event {
+        kind, im_idx, serial: 0, text: "".clone(), cursor: 0, anchor: 0,
+        cause: 0, hint: 0, purpose: 0, time: 0, key: 0, state: 0,
+        depressed: 0, latched: 0, locked: 0, group: 0, format: 0, size: 0,
+        rate: 0, delay: 0, surface_id: 0, x: 0, y: 0, width: 0, height: 0,
+    }
+}
+
+pub struct State {
+    pub commit_text: str,
+    pub preedit_text: str,
+    pub preedit_cursor_begin: i64,
+    pub preedit_cursor_end: i64,
+    pub delete_before: u32,
+    pub delete_after: u32,
+}
+
+pub fn blank_state() -> State {
+    State {
+        commit_text: "".clone(), preedit_text: "".clone(),
+        preedit_cursor_begin: 0, preedit_cursor_end: 0,
+        delete_before: 0, delete_after: 0,
+    }
+}
+
+fn clone_state(s: State) -> State {
+    State {
+        commit_text: s.commit_text.clone(), preedit_text: s.preedit_text.clone(),
+        preedit_cursor_begin: s.preedit_cursor_begin, preedit_cursor_end: s.preedit_cursor_end,
+        delete_before: s.delete_before, delete_after: s.delete_after,
+    }
+}
+
+pub struct Popup {
+    pub surface_id: u64,
+    pub mapped: bool,
+    pub has_buffer: bool,
+    pub destroyed: bool,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+pub struct Grab {
+    pub has: bool,
+    pub keyboard_id: u64,
+    pub has_keymap: bool,
+    pub keymap_size: i64,
+    pub repeat_rate: i64,
+    pub repeat_delay: i64,
+    pub serial_counter: u64,
+    pub destroyed: bool,
+}
+
+fn blank_grab() -> Grab {
+    Grab { has: false, keyboard_id: 0, has_keymap: false, keymap_size: 0, repeat_rate: 0, repeat_delay: 0, serial_counter: 0, destroyed: false }
+}
+
+pub struct InputMethod {
+    pub seat_id: u64,
+    pub client_id: u64,
+    pub inert: bool,
+    pub destroyed: bool,
+    pub active: bool,
+    pub client_active: bool,
+    pub current_serial: u64,
+    pub pending: State,
+    pub current: State,
+    pub grab: Grab,
+    pub popups: Vec<Popup>,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub input_methods: Vec<InputMethod>,
+    pub events: Vec<Event>,
+}
+
+pub fn new_manager() -> Manager {
+    Manager { valid: true, input_methods: std.Vec.new(), events: std.Vec.new() }
+}
+
+pub fn create_manager() -> Manager {
+    new_manager()
+}
+
+/// manager_get_input_method. Returns (index, inert).
+pub fn get_input_method(mut mgr: Manager, seat_id: u64, client_id: u64, seat_valid: bool) -> (u64, bool) {
+    let at = mgr.input_methods.len()
+    let inert = !seat_valid
+    mgr.input_methods.push(InputMethod {
+        seat_id, client_id, inert, destroyed: false, active: false,
+        client_active: false, current_serial: 0, pending: blank_state(),
+        current: blank_state(), grab: blank_grab(), popups: std.Vec.new(),
+    })
+    if inert {
+        let ev = blank(EV_UNAVAILABLE, at)
+        mgr.events.push(ev)
+    } else {
+        let ev = blank(EV_NEW_INPUT_METHOD, at)
+        mgr.events.push(ev)
+    }
+    (at, inert)
+}
+
+fn live(mgr: Manager, idx: u64) -> bool {
+    !mgr.input_methods[idx].inert && !mgr.input_methods[idx].destroyed
+}
+
+// --- client -> compositor state ---
+
+pub fn commit_string(mut mgr: Manager, idx: u64, text: str) {
+    if !live(mgr, idx) {
+        return
+    }
+    mgr.input_methods[idx].pending.commit_text = text.clone()
+}
+
+pub fn set_preedit_string(mut mgr: Manager, idx: u64, text: str, cursor_begin: i64, cursor_end: i64) {
+    if !live(mgr, idx) {
+        return
+    }
+    mgr.input_methods[idx].pending.preedit_text = text.clone()
+    mgr.input_methods[idx].pending.preedit_cursor_begin = cursor_begin
+    mgr.input_methods[idx].pending.preedit_cursor_end = cursor_end
+}
+
+pub fn delete_surrounding_text(mut mgr: Manager, idx: u64, before_length: u32, after_length: u32) {
+    if !live(mgr, idx) {
+        return
+    }
+    mgr.input_methods[idx].pending.delete_before = before_length
+    mgr.input_methods[idx].pending.delete_after = after_length
+}
+
+/// im_commit: applies pending only when serial matches the
+/// current serial (incremented by each send_done).
+pub fn commit(mut mgr: Manager, idx: u64, serial: u32) -> bool {
+    if !live(mgr, idx) {
+        return false
+    }
+    if serial.to_u64() != mgr.input_methods[idx].current_serial {
+        mgr.input_methods[idx].pending = blank_state()
+        return false
+    }
+    mgr.input_methods[idx].current = clone_state(mgr.input_methods[idx].pending)
+    mgr.input_methods[idx].pending = blank_state()
+    let ev = blank(EV_COMMIT, idx)
+    mgr.events.push(ev)
+    true
+}
+
+// --- compositor -> client sends ---
+
+pub fn send_activate(mut mgr: Manager, idx: u64) {
+    if !live(mgr, idx) {
+        return
+    }
+    mgr.input_methods[idx].active = true
+    let ev = blank(EV_ACTIVATE, idx)
+    mgr.events.push(ev)
+}
+
+pub fn send_deactivate(mut mgr: Manager, idx: u64) {
+    if !live(mgr, idx) {
+        return
+    }
+    mgr.input_methods[idx].active = false
+    let ev = blank(EV_DEACTIVATE, idx)
+    mgr.events.push(ev)
+}
+
+pub fn send_surrounding_text(mut mgr: Manager, idx: u64, text: str, cursor: u32, anchor: u32) {
+    if !live(mgr, idx) {
+        return
+    }
+    let ev = blank(EV_SURROUNDING_TEXT, idx)
+    ev.text = text.clone()
+    ev.cursor = cursor
+    ev.anchor = anchor
+    mgr.events.push(ev)
+}
+
+pub fn send_text_change_cause(mut mgr: Manager, idx: u64, cause: u32) {
+    if !live(mgr, idx) {
+        return
+    }
+    let ev = blank(EV_TEXT_CHANGE_CAUSE, idx)
+    ev.cause = cause
+    mgr.events.push(ev)
+}
+
+pub fn send_content_type(mut mgr: Manager, idx: u64, hint: u32, purpose: u32) {
+    if !live(mgr, idx) {
+        return
+    }
+    let ev = blank(EV_CONTENT_TYPE, idx)
+    ev.hint = hint
+    ev.purpose = purpose
+    mgr.events.push(ev)
+}
+
+fn popup_update_mapped_one(mut mgr: Manager, im_idx: u64, pop_idx: u64) {
+    let client_active = mgr.input_methods[im_idx].client_active
+    let has_buffer = mgr.input_methods[im_idx].popups[pop_idx].has_buffer
+    mgr.input_methods[im_idx].popups[pop_idx].mapped = client_active && has_buffer
+}
+
+fn update_all_popups(mut mgr: Manager, im_idx: u64) {
+    let i = 0u64
+    while i < mgr.input_methods[im_idx].popups.len() {
+        popup_update_mapped_one(mut mgr, im_idx, i)
+        i = i + 1
+    }
+}
+
+/// send_done: client_active = active, serial++, popups remapped.
+pub fn send_done(mut mgr: Manager, idx: u64) {
+    if !live(mgr, idx) {
+        return
+    }
+    let ev = blank(EV_DONE, idx)
+    mgr.events.push(ev)
+    mgr.input_methods[idx].client_active = mgr.input_methods[idx].active
+    mgr.input_methods[idx].current_serial = mgr.input_methods[idx].current_serial + 1
+    update_all_popups(mut mgr, idx)
+}
+
+// --- popup surfaces ---
+
+/// im_get_input_popup_surface. role_ok == false models the
+/// surface already having a role (creation fails).
+pub fn get_input_popup_surface(mut mgr: Manager, im_idx: u64, surface_id: u64, role_ok: bool) -> (bool, u64) {
+    if !live(mgr, im_idx) || !role_ok {
+        return (false, 0)
+    }
+    let at = mgr.input_methods[im_idx].popups.len()
+    mgr.input_methods[im_idx].popups.push(Popup {
+        surface_id, mapped: false, has_buffer: false, destroyed: false,
+        x: 0, y: 0, width: 0, height: 0,
+    })
+    popup_update_mapped_one(mut mgr, im_idx, at)
+    let ev = blank(EV_NEW_POPUP_SURFACE, im_idx)
+    ev.surface_id = surface_id
+    mgr.events.push(ev)
+    (true, at)
+}
+
+pub fn popup_set_has_buffer(mut mgr: Manager, im_idx: u64, pop_idx: u64, has_buffer: bool) {
+    mgr.input_methods[im_idx].popups[pop_idx].has_buffer = has_buffer
+}
+
+/// popup role commit: remap from client_active x has_buffer.
+pub fn popup_on_commit(mut mgr: Manager, im_idx: u64, pop_idx: u64) {
+    if mgr.input_methods[im_idx].popups[pop_idx].destroyed {
+        return
+    }
+    popup_update_mapped_one(mut mgr, im_idx, pop_idx)
+}
+
+pub fn popup_send_text_input_rectangle(mut mgr: Manager, im_idx: u64, pop_idx: u64, x: i64, y: i64, width: i64, height: i64) {
+    if mgr.input_methods[im_idx].popups[pop_idx].destroyed {
+        return
+    }
+    mgr.input_methods[im_idx].popups[pop_idx].x = x
+    mgr.input_methods[im_idx].popups[pop_idx].y = y
+    mgr.input_methods[im_idx].popups[pop_idx].width = width
+    mgr.input_methods[im_idx].popups[pop_idx].height = height
+    let ev = blank(EV_TEXT_INPUT_RECTANGLE, im_idx)
+    ev.surface_id = mgr.input_methods[im_idx].popups[pop_idx].surface_id
+    ev.x = x
+    ev.y = y
+    ev.width = width
+    ev.height = height
+    mgr.events.push(ev)
+}
+
+/// wlr_input_popup_surface_v2_try_from_wlr_surface.
+pub fn popup_try_from_surface(mgr: Manager, surface_id: u64) -> (i64, i64) {
+    let i = 0u64
+    while i < mgr.input_methods.len() {
+        let j = 0u64
+        while j < mgr.input_methods[i].popups.len() {
+            if mgr.input_methods[i].popups[j].surface_id == surface_id && !mgr.input_methods[i].popups[j].destroyed {
+                return (i.to_i64(), j.to_i64())
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    (-1, -1)
+}
+
+pub fn popup_destroy(mut mgr: Manager, im_idx: u64, pop_idx: u64) {
+    if mgr.input_methods[im_idx].popups[pop_idx].destroyed {
+        return
+    }
+    mgr.input_methods[im_idx].popups[pop_idx].destroyed = true
+    mgr.input_methods[im_idx].popups[pop_idx].mapped = false
+    let ev = blank(EV_POPUP_DESTROYED, im_idx)
+    ev.surface_id = mgr.input_methods[im_idx].popups[pop_idx].surface_id
+    mgr.events.push(ev)
+}
+
+/// popup surface role destroy.
+pub fn popup_on_surface_destroyed(mut mgr: Manager, im_idx: u64, pop_idx: u64) {
+    popup_destroy(mut mgr, im_idx, pop_idx)
+}
+
+// --- keyboard grab ---
+
+/// im_grab_keyboard: only the first grab creates the object.
+pub fn grab_keyboard(mut mgr: Manager, idx: u64) -> bool {
+    if !live(mgr, idx) || mgr.input_methods[idx].grab.has {
+        return false
+    }
+    mgr.input_methods[idx].grab.has = true
+    mgr.input_methods[idx].grab.destroyed = false
+    let ev = blank(EV_GRAB_KEYBOARD, idx)
+    mgr.events.push(ev)
+    true
+}
+
+pub fn grab_destroy(mut mgr: Manager, idx: u64) {
+    if !mgr.input_methods[idx].grab.has {
+        return
+    }
+    mgr.input_methods[idx].grab.has = false
+    mgr.input_methods[idx].grab.destroyed = true
+    mgr.input_methods[idx].grab.keyboard_id = 0
+}
+
+/// grab release request.
+pub fn grab_release(mut mgr: Manager, idx: u64) {
+    grab_destroy(mut mgr, idx)
+}
+
+/// set_keyboard: same keyboard is a no-op; a new keyboard sends
+/// keymap only when it changed, plus repeat info and modifiers.
+pub fn grab_set_keyboard(mut mgr: Manager, idx: u64, keyboard_id: u64, has_keymap: bool, keymap_size: i64, keymap_changed: bool, repeat_rate: i64, repeat_delay: i64, depressed: u32, latched: u32, locked: u32, group: u32) {
+    if !mgr.input_methods[idx].grab.has {
+        return
+    }
+    if mgr.input_methods[idx].grab.keyboard_id == keyboard_id && keyboard_id != 0 {
+        return
+    }
+    mgr.input_methods[idx].grab.keyboard_id = keyboard_id
+    if keyboard_id == 0 {
+        return
+    }
+    mgr.input_methods[idx].grab.has_keymap = has_keymap
+    mgr.input_methods[idx].grab.keymap_size = keymap_size
+    mgr.input_methods[idx].grab.repeat_rate = repeat_rate
+    mgr.input_methods[idx].grab.repeat_delay = repeat_delay
+    if keymap_changed {
+        let ev = blank(EV_KEYMAP, idx)
+        ev.format = if has_keymap { KEYMAP_FORMAT_XKB_V1 } else { KEYMAP_FORMAT_NO_KEYMAP }
+        ev.size = keymap_size
+        mgr.events.push(ev)
+    }
+    let evr = blank(EV_REPEAT_INFO, idx)
+    evr.rate = repeat_rate
+    evr.delay = repeat_delay
+    mgr.events.push(evr)
+    grab_send_modifiers_inner(mut mgr, idx, depressed, latched, locked, group)
+}
+
+fn grab_next_serial(mut mgr: Manager, idx: u64) -> u64 {
+    mgr.input_methods[idx].grab.serial_counter = mgr.input_methods[idx].grab.serial_counter + 1
+    mgr.input_methods[idx].grab.serial_counter
+}
+
+pub fn grab_send_key(mut mgr: Manager, idx: u64, time: u32, key: u32, state: u32) {
+    if !mgr.input_methods[idx].grab.has {
+        return
+    }
+    let serial = grab_next_serial(mut mgr, idx)
+    let ev = blank(EV_KEY, idx)
+    ev.serial = serial
+    ev.time = time
+    ev.key = key
+    ev.state = state
+    mgr.events.push(ev)
+}
+
+fn grab_send_modifiers_inner(mut mgr: Manager, idx: u64, depressed: u32, latched: u32, locked: u32, group: u32) {
+    if !mgr.input_methods[idx].grab.has {
+        return
+    }
+    let serial = grab_next_serial(mut mgr, idx)
+    let ev = blank(EV_MODIFIERS, idx)
+    ev.serial = serial
+    ev.depressed = depressed
+    ev.latched = latched
+    ev.locked = locked
+    ev.group = group
+    mgr.events.push(ev)
+}
+
+pub fn grab_send_modifiers(mut mgr: Manager, idx: u64, depressed: u32, latched: u32, locked: u32, group: u32) {
+    grab_send_modifiers_inner(mut mgr, idx, depressed, latched, locked, group)
+}
+
+/// keyboard destroyed: grab keyboard cleared.
+pub fn grab_on_keyboard_destroyed(mut mgr: Manager, idx: u64) {
+    mgr.input_methods[idx].grab.keyboard_id = 0
+}
+
+// --- teardown ---
+
+/// send_unavailable: event, then full destroy.
+pub fn send_unavailable(mut mgr: Manager, idx: u64) {
+    if mgr.input_methods[idx].destroyed {
+        return
+    }
+    let ev = blank(EV_UNAVAILABLE, idx)
+    mgr.events.push(ev)
+    destroy_input_method_inner(mut mgr, idx)
+}
+
+fn destroy_input_method_inner(mut mgr: Manager, idx: u64) {
+    let i = 0u64
+    while i < mgr.input_methods[idx].popups.len() {
+        if !mgr.input_methods[idx].popups[i].destroyed {
+            mgr.input_methods[idx].popups[i].destroyed = true
+            mgr.input_methods[idx].popups[i].mapped = false
+        }
+        i = i + 1
+    }
+    mgr.input_methods[idx].grab.has = false
+    mgr.input_methods[idx].grab.destroyed = true
+    mgr.input_methods[idx].grab.keyboard_id = 0
+    mgr.input_methods[idx].pending = blank_state()
+    mgr.input_methods[idx].current = blank_state()
+    mgr.input_methods[idx].destroyed = true
+    mgr.input_methods[idx].inert = true
+    let ev = blank(EV_DESTROY, idx)
+    mgr.events.push(ev)
+}
+
+pub fn destroy_input_method(mut mgr: Manager, idx: u64) {
+    if mgr.input_methods[idx].destroyed {
+        return
+    }
+    destroy_input_method_inner(mut mgr, idx)
+}
+
+/// seat_client_destroy listener.
+pub fn on_seat_client_destroyed(mut mgr: Manager, idx: u64) {
+    send_unavailable(mut mgr, idx)
+}
+
+pub fn drain_events(mut mgr: Manager) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    for e in mgr.events.view_of() {
+        out.push(Event {
+            kind: e.kind, im_idx: e.im_idx, serial: e.serial, text: e.text.clone(),
+            cursor: e.cursor, anchor: e.anchor, cause: e.cause, hint: e.hint,
+            purpose: e.purpose, time: e.time, key: e.key, state: e.state,
+            depressed: e.depressed, latched: e.latched, locked: e.locked, group: e.group,
+            format: e.format, size: e.size, rate: e.rate, delay: e.delay,
+            surface_id: e.surface_id, x: e.x, y: e.y, width: e.width, height: e.height,
+        })
+    }
+    mgr.events = std.Vec.new()
+    out
+}
+
+pub fn destroy_manager(mut mgr: Manager) {
+    mgr.valid = false
+    mgr.input_methods = std.Vec.new()
+}
+
+test "input method v2: commit serials, popups, grab, unavailable" {
+    let mgr = new_manager()
+    let (im, inert) = get_input_method(mut mgr, 5, 77, true)
+    assert !inert
+    let (bad, bad_inert) = get_input_method(mut mgr, 6, 78, false)
+    assert bad_inert
+    commit_string(mut mgr, bad, "x".clone())
+    assert mgr.input_methods[bad].pending.commit_text == "".clone()
+    // pending accumulates; stale serial discards it
+    commit_string(mut mgr, im, "hello".clone())
+    set_preedit_string(mut mgr, im, "he".clone(), 2, 2)
+    delete_surrounding_text(mut mgr, im, 1, 2)
+    assert !commit(mut mgr, im, 99)
+    assert mgr.input_methods[im].pending.commit_text == "".clone()
+    assert mgr.input_methods[im].current.commit_text == "".clone()
+    commit_string(mut mgr, im, "hello".clone())
+    set_preedit_string(mut mgr, im, "lo".clone(), 1, 2)
+    assert commit(mut mgr, im, 0)
+    assert mgr.input_methods[im].current.commit_text == "hello".clone()
+    assert mgr.input_methods[im].current.preedit_text == "lo".clone()
+    assert mgr.input_methods[im].pending.commit_text == "".clone()
+    // activate + done promotes client_active and bumps serial
+    send_activate(mut mgr, im)
+    assert mgr.input_methods[im].active && !mgr.input_methods[im].client_active
+    send_done(mut mgr, im)
+    assert mgr.input_methods[im].client_active && mgr.input_methods[im].current_serial == 1
+    commit_string(mut mgr, im, "second".clone())
+    assert !commit(mut mgr, im, 0)
+    // C resets pending on serial mismatch: re-stage before good commit
+    commit_string(mut mgr, im, "second".clone())
+    assert commit(mut mgr, im, 1)
+    assert mgr.input_methods[im].current.commit_text == "second".clone()
+    send_surrounding_text(mut mgr, im, "ctx".clone(), 3, 3)
+    send_text_change_cause(mut mgr, im, 2)
+    send_content_type(mut mgr, im, 1, 3)
+    // popups: role failure, mapping rules
+    let (pok_fail, _) = get_input_popup_surface(mut mgr, im, 100, false)
+    assert !pok_fail
+    let (pok, pop) = get_input_popup_surface(mut mgr, im, 100, true)
+    assert pok && !mgr.input_methods[im].popups[pop].mapped
+    popup_set_has_buffer(mut mgr, im, pop, true)
+    popup_on_commit(mut mgr, im, pop)
+    assert mgr.input_methods[im].popups[pop].mapped
+    popup_send_text_input_rectangle(mut mgr, im, pop, 10, 20, 30, 40)
+    assert mgr.input_methods[im].popups[pop].width == 30
+    let found = popup_try_from_surface(mgr, 100)
+    assert found.0 == im.to_i64() && found.1 == pop.to_i64()
+    // deactivate + done unmaps
+    send_deactivate(mut mgr, im)
+    send_done(mut mgr, im)
+    assert !mgr.input_methods[im].popups[pop].mapped
+    assert mgr.input_methods[im].current_serial == 2
+    // keyboard grab lifecycle
+    assert grab_keyboard(mut mgr, im)
+    assert !grab_keyboard(mut mgr, im)
+    grab_set_keyboard(mut mgr, im, 900, true, 1234, true, 25, 600, 8, 0, 0, 1)
+    assert mgr.input_methods[im].grab.keyboard_id == 900
+    drain_events(mut mgr)
+    // same keyboard: no re-send
+    grab_set_keyboard(mut mgr, im, 900, true, 1234, true, 25, 600, 8, 0, 0, 1)
+    assert drain_events(mut mgr).len() == 0
+    // new keyboard, keymap unchanged: repeat + modifiers only
+    grab_set_keyboard(mut mgr, im, 901, true, 1234, false, 30, 500, 0, 0, 2, 0)
+    let gevs = drain_events(mut mgr)
+    assert gevs.len() == 2 && gevs[0].kind == EV_REPEAT_INFO && gevs[1].kind == EV_MODIFIERS && gevs[1].locked == 2
+    grab_send_key(mut mgr, im, 100, 30, 1)
+    grab_send_modifiers(mut mgr, im, 1, 2, 3, 0)
+    let kevs = drain_events(mut mgr)
+    assert kevs.len() == 2 && kevs[0].key == 30 && kevs[0].serial < kevs[1].serial
+    grab_on_keyboard_destroyed(mut mgr, im)
+    assert mgr.input_methods[im].grab.keyboard_id == 0
+    grab_release(mut mgr, im)
+    assert !mgr.input_methods[im].grab.has
+    grab_send_key(mut mgr, im, 1, 1, 1)
+    assert drain_events(mut mgr).len() == 0
+    // seat client loss: unavailable + destroy everything
+    on_seat_client_destroyed(mut mgr, im)
+    assert mgr.input_methods[im].destroyed && mgr.input_methods[im].popups[pop].destroyed
+    assert !commit(mut mgr, im, 2)
+    destroy_manager(mut mgr)
+    assert !mgr.valid
+}

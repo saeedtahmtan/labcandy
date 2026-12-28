@@ -1,0 +1,379 @@
+/// Converted from wlroots `xwayland/selection/selection.c`
+/// (+ `include/xwayland/selection.h` structs):
+/// wlr_xwm_selection_transfer / wlr_xwm_selection state,
+/// mime<->atom conversion (UTF8_STRING/TEXT specials,
+/// otherwise interned), selection lookup by atom,
+/// selection window creation geometry (XdndSelection is
+/// 8192x8192 input-only and advertises XdndAware;
+/// clipboard also claims CLIPBOARD_MANAGER), owner
+/// claim/release, seat selection/drag hooks gating on
+/// xwayland-owned sources, and the property-notify
+/// dispatch that drives incoming INCR chunks and
+/// outgoing flush-on-delete.
+///
+/// Adaptations: one `XwmSelections` manager holds the
+/// three selections (wl_list incoming/outgoing become
+/// Vec<Transfer> with destroyed flags instead of removal,
+/// since Blood cannot move elements out of a Vec);
+/// atoms are deterministic model handles 1000+index into
+/// the xwm atom table (xwm.blood ATOM_* order), interned
+/// mimes extend from 5000. fd/event-source effects are
+/// recorded flags. Incoming/outgoing/dnd transfer logic
+/// lives in the sibling modules operating on this state.
+namespace wlood.xwayland.selection.selection
+
+pub const KIND_CLIPBOARD: i64 = 0
+pub const KIND_PRIMARY: i64 = 1
+pub const KIND_DND: i64 = 2
+
+pub const INCR_CHUNK_SIZE: i64 = 65536
+pub const XDND_VERSION: u32 = 5
+pub const ATOM_NONE: u32 = 0
+
+/// Indices into the xwm atom table (see xwm.blood).
+pub const ATOM_UTF8_STRING: i64 = 9
+pub const ATOM_CLIPBOARD: i64 = 41
+pub const ATOM_PRIMARY: i64 = 42
+pub const ATOM_WL_SELECTION: i64 = 43
+pub const ATOM_TARGETS: i64 = 44
+pub const ATOM_CLIPBOARD_MANAGER: i64 = 45
+pub const ATOM_INCR: i64 = 46
+pub const ATOM_TEXT: i64 = 47
+pub const ATOM_TIMESTAMP: i64 = 48
+pub const ATOM_DELETE: i64 = 49
+pub const ATOM_DND_SELECTION: i64 = 68
+pub const ATOM_DND_AWARE: i64 = 69
+pub const ATOM_DND_STATUS: i64 = 70
+pub const ATOM_DND_POSITION: i64 = 71
+pub const ATOM_DND_ENTER: i64 = 72
+pub const ATOM_DND_LEAVE: i64 = 73
+pub const ATOM_DND_DROP: i64 = 74
+pub const ATOM_DND_FINISHED: i64 = 75
+pub const ATOM_DND_TYPE_LIST: i64 = 77
+pub const ATOM_DND_ACTION_MOVE: i64 = 78
+pub const ATOM_DND_ACTION_COPY: i64 = 79
+pub const ATOM_DND_ACTION_ASK: i64 = 80
+pub const ATOM_DND_ACTION_PRIVATE: i64 = 81
+
+pub const PROP_NEW_VALUE: i64 = 0
+pub const PROP_DELETE: i64 = 1
+
+pub const EV_SELECTION_NOTIFY: i64 = 31
+pub const EV_PROPERTY_NOTIFY: i64 = 28
+pub const EV_SELECTION_REQUEST: i64 = 30
+
+pub fn atom_value(atom_idx: i64) -> u32 {
+    (1000 + atom_idx).to_u32()
+}
+
+pub struct Transfer {
+    pub incoming_window: u32,
+    pub wl_fd: i64,
+    pub fd_closed: bool,
+    pub incr: bool,
+    pub property_set: bool,
+    pub flush_on_delete: bool,
+    pub property: Vec<u8>,
+    pub property_start: u64,
+    pub has_property: bool,
+    pub source_data: Vec<u8>,
+    pub last_flushed: Vec<u8>,
+    pub requestor: u32,
+    pub req_property: u32,
+    pub req_target: u32,
+    pub req_selection: u32,
+    pub req_time: u32,
+    pub req_owner: u32,
+    pub has_event_source: bool,
+    pub destroyed: bool,
+}
+
+pub fn new_transfer() -> Transfer {
+    Transfer {
+        incoming_window: 0, wl_fd: -1, fd_closed: false, incr: false,
+        property_set: false, flush_on_delete: false,
+        property: std.Vec.new(), property_start: 0, has_property: false,
+        source_data: std.Vec.new(), last_flushed: std.Vec.new(),
+        requestor: 0, req_property: 0, req_target: 0, req_selection: 0,
+        req_time: 0, req_owner: 0, has_event_source: false, destroyed: false,
+    }
+}
+
+pub struct Selection {
+    pub kind: i64,
+    pub atom: u32,
+    pub window: u32,
+    pub owner: u32,
+    pub timestamp: u32,
+    pub width: i64,
+    pub height: i64,
+    pub input_only: bool,
+    pub dnd_aware: bool,
+    pub claims_clipboard_manager: bool,
+    pub window_alive: bool,
+    pub incoming: Vec<Transfer>,
+    pub outgoing: Vec<Transfer>,
+}
+
+pub struct XwmSelections {
+    pub clipboard: Selection,
+    pub primary: Selection,
+    pub dnd: Selection,
+    pub seat_present: bool,
+    pub focus_present: bool,
+    pub drag_focus_present: bool,
+    pub drop_focus_present: bool,
+    pub next_window: u32,
+    pub interned_names: Vec<str>,
+    pub interned_values: Vec<u32>,
+    pub wayland_cleared_kind: i64,
+    pub convert_targets_requested: bool,
+    pub notify_count: u64,
+    pub last_notify_success: bool,
+    pub last_notify_property: u32,
+    pub last_targets: Vec<u32>,
+    pub last_timestamp_sent: u32,
+    pub clipboard_source_present: bool,
+    pub primary_source_present: bool,
+    pub drag_source_present: bool,
+    pub clipboard_mimes: Vec<str>,
+    pub primary_mimes: Vec<str>,
+    pub drag_mimes: Vec<str>,
+}
+
+/// xwm_selection_init geometry/claims per selection kind.
+pub fn init_selection(kind: i64, window: u32) -> Selection {
+    let atom_idx = if kind == KIND_CLIPBOARD {
+        ATOM_CLIPBOARD
+    } else if kind == KIND_PRIMARY {
+        ATOM_PRIMARY
+    } else {
+        ATOM_DND_SELECTION
+    }
+    let is_dnd = kind == KIND_DND
+    Selection {
+        kind, atom: atom_value(atom_idx), window, owner: 0, timestamp: 0,
+        width: if is_dnd { 8192 } else { 10 },
+        height: if is_dnd { 8192 } else { 10 },
+        input_only: is_dnd, dnd_aware: is_dnd,
+        claims_clipboard_manager: kind == KIND_CLIPBOARD,
+        window_alive: true,
+        incoming: std.Vec.new(), outgoing: std.Vec.new(),
+    }
+}
+
+pub fn new_manager(base_window: u32) -> XwmSelections {
+    XwmSelections {
+        clipboard: init_selection(KIND_CLIPBOARD, base_window),
+        primary: init_selection(KIND_PRIMARY, base_window + 1),
+        dnd: init_selection(KIND_DND, base_window + 2),
+        seat_present: false, focus_present: false,
+        drag_focus_present: false, drop_focus_present: false,
+        next_window: base_window + 100,
+        interned_names: std.Vec.new(), interned_values: std.Vec.new(),
+        wayland_cleared_kind: -1, convert_targets_requested: false,
+        notify_count: 0, last_notify_success: false, last_notify_property: 0,
+        last_targets: std.Vec.new(), last_timestamp_sent: 0,
+        clipboard_source_present: false, primary_source_present: false,
+        drag_source_present: false,
+        clipboard_mimes: std.Vec.new(), primary_mimes: std.Vec.new(),
+        drag_mimes: std.Vec.new(),
+    }
+}
+
+pub fn kind_for_atom(mgr: XwmSelections, atom: u32) -> i64 {
+    if atom == mgr.clipboard.atom {
+        KIND_CLIPBOARD
+    } else if atom == mgr.primary.atom {
+        KIND_PRIMARY
+    } else if atom == mgr.dnd.atom {
+        KIND_DND
+    } else {
+        -1
+    }
+}
+
+/// xwm_mime_type_to_atom: specials, else intern (find or
+/// append to the intern table with the next model value).
+pub fn mime_to_atom(mut mgr: XwmSelections, mime_type: str) -> u32 {
+    if mime_type == "text/plain;charset=utf-8" {
+        return atom_value(ATOM_UTF8_STRING)
+    }
+    if mime_type == "text/plain" {
+        return atom_value(ATOM_TEXT)
+    }
+    let i = 0u64
+    while i < mgr.interned_names.len() {
+        if mgr.interned_names[i] == mime_type {
+            return mgr.interned_values[i]
+        }
+        i = i + 1
+    }
+    let v = (5000 + mgr.interned_names.len()).to_u32()
+    mgr.interned_names.push(mime_type.clone())
+    mgr.interned_values.push(v)
+    v
+}
+
+/// xwm_mime_type_from_atom via the intern table.
+/// Returns (found, mime).
+pub fn mime_from_atom(mgr: XwmSelections, atom: u32) -> (bool, str) {
+    if atom == atom_value(ATOM_UTF8_STRING) {
+        return (true, "text/plain;charset=utf-8".clone())
+    }
+    if atom == atom_value(ATOM_TEXT) {
+        return (true, "text/plain".clone())
+    }
+    let i = 0u64
+    while i < mgr.interned_values.len() {
+        if mgr.interned_values[i] == atom {
+            return (true, mgr.interned_names[i].clone())
+        }
+        i = i + 1
+    }
+    (false, "".clone())
+}
+
+pub fn transfer_remove_event_source(mut t: Transfer) {
+    t.has_event_source = false
+}
+
+pub fn transfer_close_fd(mut t: Transfer) {
+    if t.wl_fd >= 0 {
+        t.wl_fd = -1
+        t.fd_closed = true
+    }
+}
+
+pub fn transfer_destroy_property(mut t: Transfer) {
+    t.property = std.Vec.new()
+    t.has_property = false
+}
+
+/// xwm_selection_transfer_destroy (incoming flavor):
+/// reply freed, source removed, fd closed, incoming
+/// window destroyed; the record is marked destroyed.
+pub fn destroy_incoming(mut sel: Selection, idx: u64) {
+    transfer_destroy_property(mut sel.incoming[idx])
+    transfer_remove_event_source(mut sel.incoming[idx])
+    transfer_close_fd(mut sel.incoming[idx])
+    sel.incoming[idx].incoming_window = 0
+    sel.incoming[idx].destroyed = true
+}
+
+/// xwm_selection_finish: destroy pending outgoing and
+/// incoming transfers, then the selection window.
+pub fn finish_selection(mut sel: Selection) {
+    let i = 0u64
+    while i < sel.outgoing.len() {
+        transfer_remove_event_source(mut sel.outgoing[i])
+        transfer_close_fd(mut sel.outgoing[i])
+        sel.outgoing[i].source_data = std.Vec.new()
+        sel.outgoing[i].destroyed = true
+        i = i + 1
+    }
+    let j = 0u64
+    while j < sel.incoming.len() {
+        if !sel.incoming[j].destroyed {
+            destroy_incoming(mut sel, j)
+        }
+        j = j + 1
+    }
+    sel.window_alive = false
+}
+
+/// xwm_selection_set_owner.
+pub fn set_owner(mut sel: Selection, claim: bool) {
+    if claim {
+        sel.owner = sel.window
+    } else if sel.owner == sel.window {
+        sel.owner = ATOM_NONE
+    }
+}
+
+/// handle_seat_set_selection: xwayland-owned sources are
+/// ignored (they originate here); otherwise the clipboard
+/// proxy claims/releases ownership with source presence.
+pub fn on_seat_set_selection(mut mgr: XwmSelections, source_present: bool, source_is_xwayland: bool) {
+    if source_present && source_is_xwayland {
+        return
+    }
+    set_owner(mut mgr.clipboard, source_present)
+}
+
+pub fn on_seat_set_primary_selection(mut mgr: XwmSelections, source_present: bool, source_is_xwayland: bool) {
+    if source_present && source_is_xwayland {
+        return
+    }
+    set_owner(mut mgr.primary, source_present)
+}
+
+/// seat_handle_start_drag: claims the dnd selection when
+/// a drag starts (drag hooks live in dnd.blood).
+pub fn on_seat_start_drag(mut mgr: XwmSelections, drag_present: bool) {
+    set_owner(mut mgr.dnd, drag_present)
+}
+
+/// xwm_handle_selection_property_notify core: for each
+/// selection, WL_SELECTION new-value on an incoming
+/// window feeds an INCR chunk; a delete on an outgoing
+/// requestor property flushes the next INCR chunk.
+pub fn find_incoming_by_window(sel: Selection, window: u32) -> i64 {
+    let i = 0u64
+    while i < sel.incoming.len() {
+        if sel.incoming[i].incoming_window == window && !sel.incoming[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn find_outgoing_by_request(sel: Selection, window: u32, property: u32) -> i64 {
+    let i = 0u64
+    while i < sel.outgoing.len() {
+        let t = sel.outgoing[i]
+        if t.requestor == window && t.req_property == property && !t.destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+test "selection: init geometry, atoms, owner claim/release" {
+    let mgr = new_manager(500)
+    assert mgr.clipboard.width == 10 && mgr.clipboard.claims_clipboard_manager
+    assert mgr.dnd.width == 8192 && mgr.dnd.input_only && mgr.dnd.dnd_aware
+    assert mgr.primary.atom == atom_value(ATOM_PRIMARY)
+    assert kind_for_atom(mgr, atom_value(ATOM_CLIPBOARD)) == KIND_CLIPBOARD
+    assert kind_for_atom(mgr, 99999) == -1
+    assert mime_to_atom(mut mgr.clone(), "text/plain;charset=utf-8") == atom_value(ATOM_UTF8_STRING)
+    assert mime_to_atom(mut mgr.clone(), "text/plain") == atom_value(ATOM_TEXT)
+    let a1 = mime_to_atom(mut mgr, "text/html")
+    let a2 = mime_to_atom(mut mgr, "text/html")
+    assert a1 == a2 && mgr.interned_names.len() == 1
+    let (found, mime) = mime_from_atom(mgr, a1)
+    assert found && mime == "text/html"
+    let (found2, _) = mime_from_atom(mgr, 424242)
+    assert !found2
+    // owner claim/release rules
+    on_seat_set_selection(mut mgr, true, false)
+    assert mgr.clipboard.owner == mgr.clipboard.window
+    // xwayland-owned source: ignored, ownership kept
+    on_seat_set_selection(mut mgr, true, true)
+    assert mgr.clipboard.owner == mgr.clipboard.window
+    on_seat_set_selection(mut mgr, false, false)
+    assert mgr.clipboard.owner == 0
+    // release when not owner is a no-op
+    set_owner(mut mgr.dnd, false)
+    assert mgr.dnd.owner == 0
+    on_seat_start_drag(mut mgr, true)
+    assert mgr.dnd.owner == mgr.dnd.window
+    // finish destroys transfers and the window
+    mgr.clipboard.incoming.push(new_transfer())
+    mgr.clipboard.outgoing.push(new_transfer())
+    finish_selection(mut mgr.clipboard)
+    assert !mgr.clipboard.window_alive && mgr.clipboard.incoming[0].destroyed
+    assert mgr.clipboard.outgoing[0].destroyed && !mgr.clipboard.outgoing[0].has_event_source
+}

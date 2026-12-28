@@ -1,0 +1,713 @@
+/// Converted from wlroots `types/wlr_ext_workspace_v1.c`
+/// (ext_workspace_manager_v1): groups and workspaces with
+/// capabilities/name/id/coordinates/state (active=1, urgent=2,
+/// hidden=4), group membership with enter/leave and
+/// change-only setters, deduped group outputs, per-client
+/// queued requests (activate/deactivate/assign/remove/
+/// create_workspace) drained by commit (destroyed group/
+/// workspace references in queued requests are nullified),
+/// bind replay, and a coalesced done (done_pending) flushed
+/// explicitly instead of the C idle source.
+namespace wlood.types.wlr_ext_workspace_v1
+
+pub const VERSION: u32 = 1
+pub const GROUP_CAP_CREATE_WORKSPACE: u32 = 1
+pub const STATE_ACTIVE: u32 = 1
+pub const STATE_URGENT: u32 = 2
+pub const STATE_HIDDEN: u32 = 4
+pub const CAP_ACTIVATE: u32 = 1
+pub const CAP_DEACTIVATE: u32 = 2
+pub const CAP_REMOVE: u32 = 4
+pub const CAP_ASSIGN: u32 = 8
+
+pub const REQ_ACTIVATE: i64 = 1
+pub const REQ_DEACTIVATE: i64 = 2
+pub const REQ_ASSIGN: i64 = 3
+pub const REQ_REMOVE: i64 = 4
+pub const REQ_CREATE_WORKSPACE: i64 = 5
+
+pub const EV_GROUP: i64 = 1
+pub const EV_GROUP_CAPABILITIES: i64 = 2
+pub const EV_GROUP_OUTPUT_ENTER: i64 = 3
+pub const EV_GROUP_OUTPUT_LEAVE: i64 = 4
+pub const EV_GROUP_REMOVED: i64 = 5
+pub const EV_WORKSPACE: i64 = 6
+pub const EV_WORKSPACE_CAPABILITIES: i64 = 7
+pub const EV_WORKSPACE_COORDINATES: i64 = 8
+pub const EV_WORKSPACE_NAME: i64 = 9
+pub const EV_WORKSPACE_ID: i64 = 10
+pub const EV_WORKSPACE_STATE: i64 = 11
+pub const EV_WORKSPACE_ENTER: i64 = 12
+pub const EV_WORKSPACE_LEAVE: i64 = 13
+pub const EV_WORKSPACE_REMOVED: i64 = 14
+pub const EV_DONE: i64 = 15
+pub const EV_FINISHED: i64 = 16
+pub const EV_MANAGER_DESTROYED: i64 = 17
+
+pub struct Event {
+    pub kind: i64,
+    pub client_id: u64,
+    pub group_id: u64,
+    pub workspace_id: u64,
+    pub output_id: u64,
+    pub caps: u32,
+    pub state: u32,
+    pub name: str,
+    pub ext_id: str,
+    pub coordinates: Vec<u32>,
+}
+
+fn blank(kind: i64) -> Event {
+    Event {
+        kind, client_id: 0, group_id: 0, workspace_id: 0, output_id: 0,
+        caps: 0, state: 0, name: "".clone(), ext_id: "".clone(), coordinates: std.Vec.new(),
+    }
+}
+
+pub struct Request {
+    pub kind: i64,
+    pub client_id: u64,
+    pub workspace_id: u64,
+    pub group_id: u64,
+    pub name: str,
+}
+
+pub struct Group {
+    pub id: u64,
+    pub caps: u32,
+    pub outputs: Vec<u64>,
+    pub destroyed: bool,
+}
+
+pub struct Workspace {
+    pub id: u64,
+    pub group_id: u64,
+    pub caps: u32,
+    pub state: u32,
+    pub name: str,
+    pub has_name: bool,
+    pub ext_id: str,
+    pub has_ext_id: bool,
+    pub coordinates: Vec<u32>,
+    pub destroyed: bool,
+}
+
+fn clone_group(g: Group) -> Group {
+    Group { id: g.id, caps: g.caps, outputs: g.outputs.clone(), destroyed: g.destroyed }
+}
+
+fn clone_ws(w: Workspace) -> Workspace {
+    Workspace {
+        id: w.id, group_id: w.group_id, caps: w.caps, state: w.state,
+        name: w.name.clone(), has_name: w.has_name, ext_id: w.ext_id.clone(),
+        has_ext_id: w.has_ext_id, coordinates: w.coordinates.clone(), destroyed: w.destroyed,
+    }
+}
+
+fn clone_request(r: Request) -> Request {
+    Request { kind: r.kind, client_id: r.client_id, workspace_id: r.workspace_id, group_id: r.group_id, name: r.name.clone() }
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub version: u32,
+    pub next_id: u64,
+    pub clients: Vec<u64>,
+    pub groups: Vec<Group>,
+    pub workspaces: Vec<Workspace>,
+    pub requests: Vec<Request>,
+    pub done_pending: bool,
+}
+
+pub fn new_manager() -> Manager {
+    Manager {
+        valid: true, version: VERSION, next_id: 1, clients: std.Vec.new(),
+        groups: std.Vec.new(), workspaces: std.Vec.new(), requests: std.Vec.new(),
+        done_pending: false,
+    }
+}
+
+pub fn create_manager() -> Manager {
+    new_manager()
+}
+
+fn per_client(mgr: Manager, ev: Event) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    if mgr.clients.len() == 0 {
+        out.push(Event { kind: ev.kind, client_id: ev.client_id, group_id: ev.group_id, workspace_id: ev.workspace_id, output_id: ev.output_id, caps: ev.caps, state: ev.state, name: ev.name.clone(), ext_id: ev.ext_id.clone(), coordinates: ev.coordinates.clone() })
+        return out
+    }
+    for c in mgr.clients.view_of() {
+        let e = Event {
+            kind: ev.kind, client_id: c, group_id: ev.group_id, workspace_id: ev.workspace_id,
+            output_id: ev.output_id, caps: ev.caps, state: ev.state,
+            name: ev.name.clone(), ext_id: ev.ext_id.clone(), coordinates: ev.coordinates.clone(),
+        }
+        out.push(e)
+    }
+    out
+}
+
+fn schedule_done(mut mgr: Manager) {
+    mgr.done_pending = true
+}
+
+/// manager_schedule_done flush point (C idle callback).
+pub fn flush_done(mut mgr: Manager) -> Vec<Event> {
+    if !mgr.valid || !mgr.done_pending {
+        return std.Vec.new()
+    }
+    mgr.done_pending = false
+    per_client(mgr, blank(EV_DONE))
+}
+
+/// manager_bind replay: groups (with outputs), then workspaces
+/// (with group enter), then done.
+pub fn bind_client(mut mgr: Manager, client_id: u64) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    if !mgr.valid {
+        return out
+    }
+    mgr.clients.push(client_id)
+    let i = 0u64
+    while i < mgr.groups.len() {
+        if !mgr.groups[i].destroyed {
+            let ev = blank(EV_GROUP)
+            ev.client_id = client_id
+            ev.group_id = mgr.groups[i].id
+            out.push(ev)
+            let caps = blank(EV_GROUP_CAPABILITIES)
+            caps.client_id = client_id
+            caps.group_id = mgr.groups[i].id
+            caps.caps = mgr.groups[i].caps
+            out.push(caps)
+            for oid in mgr.groups[i].outputs.view_of() {
+                let e = blank(EV_GROUP_OUTPUT_ENTER)
+                e.client_id = client_id
+                e.group_id = mgr.groups[i].id
+                e.output_id = oid
+                out.push(e)
+            }
+        }
+        i = i + 1
+    }
+    let j = 0u64
+    while j < mgr.workspaces.len() {
+        if !mgr.workspaces[j].destroyed {
+            let w = clone_ws(mgr.workspaces[j])
+            let ev = blank(EV_WORKSPACE)
+            ev.client_id = client_id
+            ev.workspace_id = w.id
+            ev.group_id = w.group_id
+            out.push(ev)
+            let caps = blank(EV_WORKSPACE_CAPABILITIES)
+            caps.client_id = client_id
+            caps.workspace_id = w.id
+            caps.caps = w.caps
+            out.push(caps)
+            if w.coordinates.len() > 0 {
+                let e = blank(EV_WORKSPACE_COORDINATES)
+                e.client_id = client_id
+                e.workspace_id = w.id
+                e.coordinates = w.coordinates.clone()
+                out.push(e)
+            }
+            if w.has_name {
+                let e = blank(EV_WORKSPACE_NAME)
+                e.client_id = client_id
+                e.workspace_id = w.id
+                e.name = w.name.clone()
+                out.push(e)
+            }
+            if w.has_ext_id {
+                let e = blank(EV_WORKSPACE_ID)
+                e.client_id = client_id
+                e.workspace_id = w.id
+                e.ext_id = w.ext_id.clone()
+                out.push(e)
+            }
+            let st = blank(EV_WORKSPACE_STATE)
+            st.client_id = client_id
+            st.workspace_id = w.id
+            st.state = w.state
+            out.push(st)
+            if w.group_id != 0 {
+                let e = blank(EV_WORKSPACE_ENTER)
+                e.client_id = client_id
+                e.workspace_id = w.id
+                e.group_id = w.group_id
+                out.push(e)
+            }
+        }
+        j = j + 1
+    }
+    let done = blank(EV_DONE)
+    done.client_id = client_id
+    out.push(done)
+    out
+}
+
+pub fn stop_client(mut mgr: Manager, client_id: u64) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    let kept_clients: Vec<u64> = std.Vec.new()
+    for c in mgr.clients.view_of() {
+        if c != client_id {
+            kept_clients.push(c)
+        }
+    }
+    if kept_clients.len() == mgr.clients.len() {
+        return out
+    }
+    mgr.clients = kept_clients
+    // destroy that client's queued requests
+    let kept_reqs: Vec<Request> = std.Vec.new()
+    for r in mgr.requests.view_of() {
+        if r.client_id != client_id {
+            kept_reqs.push(clone_request(r))
+        }
+    }
+    mgr.requests = kept_reqs
+    let ev = blank(EV_FINISHED)
+    ev.client_id = client_id
+    out.push(ev)
+    out
+}
+
+pub fn find_group(mgr: Manager, id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.groups.len() {
+        if mgr.groups[i].id == id && !mgr.groups[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn find_workspace(mgr: Manager, id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.workspaces.len() {
+        if mgr.workspaces[i].id == id && !mgr.workspaces[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// wlr_ext_workspace_group_handle_v1_create.
+pub fn create_group(mut mgr: Manager, caps: u32) -> (u64, Vec<Event>) {
+    if !mgr.valid {
+        return (0, std.Vec.new())
+    }
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    mgr.groups.push(Group { id, caps, outputs: std.Vec.new(), destroyed: false })
+    schedule_done(mut mgr)
+    let ev = blank(EV_GROUP)
+    ev.group_id = id
+    (id, per_client(mgr, ev))
+}
+
+pub fn get_group(mgr: Manager, id: u64) -> Option<Group> {
+    let idx = find_group(mgr, id)
+    if idx < 0 {
+        return Option.None
+    }
+    Option.Some(clone_group(mgr.groups[idx.to_u64()]))
+}
+
+/// wlr_ext_workspace_handle_v1_create (group assigned silently
+/// at creation; enter events come from set_group/bind replay).
+pub fn create_workspace(mut mgr: Manager, group_id: u64, ext_id: str, has_ext_id: bool, caps: u32) -> (u64, Vec<Event>) {
+    if !mgr.valid {
+        return (0, std.Vec.new())
+    }
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    mgr.workspaces.push(Workspace {
+        id, group_id, caps, state: 0, name: "".clone(), has_name: false,
+        ext_id: ext_id.clone(), has_ext_id, coordinates: std.Vec.new(), destroyed: false,
+    })
+    schedule_done(mut mgr)
+    let ev = blank(EV_WORKSPACE)
+    ev.workspace_id = id
+    ev.group_id = group_id
+    (id, per_client(mgr, ev))
+}
+
+pub fn get_workspace(mgr: Manager, id: u64) -> Option<Workspace> {
+    let idx = find_workspace(mgr, id)
+    if idx < 0 {
+        return Option.None
+    }
+    Option.Some(clone_ws(mgr.workspaces[idx.to_u64()]))
+}
+
+fn ws_enter_leave(mgr: Manager, ws: Workspace, group_id: u64, enter: bool) -> Vec<Event> {
+    let ev = blank(if enter { EV_WORKSPACE_ENTER } else { EV_WORKSPACE_LEAVE })
+    ev.workspace_id = ws.id
+    ev.group_id = group_id
+    per_client(mgr, ev)
+}
+
+/// set_group: leave old (if any), enter new (if any); no-op when unchanged.
+pub fn set_group(mut mgr: Manager, workspace_id: u64, group_id: u64) -> Vec<Event> {
+    let idx = find_workspace(mgr, workspace_id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    let old = mgr.workspaces[u].group_id
+    if old == group_id {
+        return std.Vec.new()
+    }
+    let out: Vec<Event> = std.Vec.new()
+    if old != 0 {
+        let ws = clone_ws(mgr.workspaces[u])
+        for e in ws_enter_leave(mgr, ws, old, false).view_of() {
+            out.push(Event { kind: e.kind, client_id: e.client_id, group_id: e.group_id, workspace_id: e.workspace_id, output_id: e.output_id, caps: e.caps, state: e.state, name: e.name.clone(), ext_id: e.ext_id.clone(), coordinates: e.coordinates.clone() })
+        }
+    }
+    mgr.workspaces[u].group_id = group_id
+    if group_id != 0 {
+        let ws = clone_ws(mgr.workspaces[u])
+        for e in ws_enter_leave(mgr, ws, group_id, true).view_of() {
+            out.push(Event { kind: e.kind, client_id: e.client_id, group_id: e.group_id, workspace_id: e.workspace_id, output_id: e.output_id, caps: e.caps, state: e.state, name: e.name.clone(), ext_id: e.ext_id.clone(), coordinates: e.coordinates.clone() })
+        }
+    }
+    schedule_done(mut mgr)
+    out
+}
+
+pub fn set_name(mut mgr: Manager, workspace_id: u64, name: str) -> Vec<Event> {
+    let idx = find_workspace(mgr, workspace_id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    if mgr.workspaces[u].has_name && mgr.workspaces[u].name == name {
+        return std.Vec.new()
+    }
+    mgr.workspaces[u].name = name.clone()
+    mgr.workspaces[u].has_name = true
+    schedule_done(mut mgr)
+    let ev = blank(EV_WORKSPACE_NAME)
+    ev.workspace_id = workspace_id
+    ev.name = name.clone()
+    per_client(mgr, ev)
+}
+
+fn coords_equal(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn set_coordinates(mut mgr: Manager, workspace_id: u64, move coords: Vec<u32>) -> Vec<Event> {
+    let idx = find_workspace(mgr, workspace_id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    if coords_equal(mgr.workspaces[u].coordinates.clone(), coords.clone()) {
+        return std.Vec.new()
+    }
+    mgr.workspaces[u].coordinates = coords.clone()
+    schedule_done(mut mgr)
+    let ev = blank(EV_WORKSPACE_COORDINATES)
+    ev.workspace_id = workspace_id
+    ev.coordinates = coords
+    per_client(mgr, ev)
+}
+
+fn set_state_bit(mut mgr: Manager, workspace_id: u64, bit: u32, enabled: bool) -> Vec<Event> {
+    let idx = find_workspace(mgr, workspace_id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    let old = mgr.workspaces[u].state
+    let next = if enabled { old | bit } else { old & ~bit }
+    if next == old {
+        return std.Vec.new()
+    }
+    mgr.workspaces[u].state = next
+    schedule_done(mut mgr)
+    let ev = blank(EV_WORKSPACE_STATE)
+    ev.workspace_id = workspace_id
+    ev.state = next
+    per_client(mgr, ev)
+}
+
+pub fn set_active(mut mgr: Manager, workspace_id: u64, v: bool) -> Vec<Event> {
+    set_state_bit(mut mgr, workspace_id, STATE_ACTIVE, v)
+}
+
+pub fn set_urgent(mut mgr: Manager, workspace_id: u64, v: bool) -> Vec<Event> {
+    set_state_bit(mut mgr, workspace_id, STATE_URGENT, v)
+}
+
+pub fn set_hidden(mut mgr: Manager, workspace_id: u64, v: bool) -> Vec<Event> {
+    set_state_bit(mut mgr, workspace_id, STATE_HIDDEN, v)
+}
+
+fn clear_requests_by(mut mgr: Manager, group_id: u64, workspace_id: u64) {
+    let kept: Vec<Request> = std.Vec.new()
+    for r in mgr.requests.view_of() {
+        let nr = clone_request(r)
+        if nr.workspace_id == workspace_id && workspace_id != 0 {
+            nr.workspace_id = 0
+        }
+        if nr.group_id == group_id && group_id != 0 {
+            nr.group_id = 0
+        }
+        kept.push(nr)
+    }
+    mgr.requests = kept
+}
+
+/// wlr_ext_workspace_handle_v1_destroy.
+pub fn destroy_workspace(mut mgr: Manager, workspace_id: u64) -> Vec<Event> {
+    let idx = find_workspace(mgr, workspace_id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    let out: Vec<Event> = std.Vec.new()
+    let gid = mgr.workspaces[u].group_id
+    if gid != 0 {
+        let ws = clone_ws(mgr.workspaces[u])
+        for e in ws_enter_leave(mgr, ws, gid, false).view_of() {
+            out.push(Event { kind: e.kind, client_id: e.client_id, group_id: e.group_id, workspace_id: e.workspace_id, output_id: e.output_id, caps: e.caps, state: e.state, name: e.name.clone(), ext_id: e.ext_id.clone(), coordinates: e.coordinates.clone() })
+        }
+    }
+    let ev = blank(EV_WORKSPACE_REMOVED)
+    ev.workspace_id = workspace_id
+    for e in per_client(mgr, ev).view_of() {
+        out.push(Event { kind: e.kind, client_id: e.client_id, group_id: e.group_id, workspace_id: e.workspace_id, output_id: e.output_id, caps: e.caps, state: e.state, name: e.name.clone(), ext_id: e.ext_id.clone(), coordinates: e.coordinates.clone() })
+    }
+    mgr.workspaces[u].destroyed = true
+    clear_requests_by(mut mgr, 0, workspace_id)
+    schedule_done(mut mgr)
+    out
+}
+
+/// wlr_ext_workspace_group_handle_v1_destroy.
+pub fn destroy_group(mut mgr: Manager, group_id: u64) -> Vec<Event> {
+    let idx = find_group(mgr, group_id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let gu = idx.to_u64()
+    let out: Vec<Event> = std.Vec.new()
+    let i = 0u64
+    while i < mgr.workspaces.len() {
+        if mgr.workspaces[i].group_id == group_id && !mgr.workspaces[i].destroyed {
+            let ws = clone_ws(mgr.workspaces[i])
+            for e in ws_enter_leave(mgr, ws, group_id, false).view_of() {
+                out.push(Event { kind: e.kind, client_id: e.client_id, group_id: e.group_id, workspace_id: e.workspace_id, output_id: e.output_id, caps: e.caps, state: e.state, name: e.name.clone(), ext_id: e.ext_id.clone(), coordinates: e.coordinates.clone() })
+            }
+            mgr.workspaces[i].group_id = 0
+        }
+        i = i + 1
+    }
+    for oid in mgr.groups[gu].outputs.clone().view_of() {
+        let ev = blank(EV_GROUP_OUTPUT_LEAVE)
+        ev.group_id = group_id
+        ev.output_id = oid
+        for e in per_client(mgr, ev).view_of() {
+            out.push(Event { kind: e.kind, client_id: e.client_id, group_id: e.group_id, workspace_id: e.workspace_id, output_id: e.output_id, caps: e.caps, state: e.state, name: e.name.clone(), ext_id: e.ext_id.clone(), coordinates: e.coordinates.clone() })
+        }
+    }
+    let ev = blank(EV_GROUP_REMOVED)
+    ev.group_id = group_id
+    for e in per_client(mgr, ev).view_of() {
+        out.push(Event { kind: e.kind, client_id: e.client_id, group_id: e.group_id, workspace_id: e.workspace_id, output_id: e.output_id, caps: e.caps, state: e.state, name: e.name.clone(), ext_id: e.ext_id.clone(), coordinates: e.coordinates.clone() })
+    }
+    mgr.groups[gu].destroyed = true
+    mgr.groups[gu].outputs = std.Vec.new()
+    clear_requests_by(mut mgr, group_id, 0)
+    schedule_done(mut mgr)
+    out
+}
+
+pub fn output_enter(mut mgr: Manager, group_id: u64, output_id: u64) -> Vec<Event> {
+    let idx = find_group(mgr, group_id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    for o in mgr.groups[u].outputs.view_of() {
+        if o == output_id {
+            return std.Vec.new()
+        }
+    }
+    mgr.groups[u].outputs.push(output_id)
+    schedule_done(mut mgr)
+    let ev = blank(EV_GROUP_OUTPUT_ENTER)
+    ev.group_id = group_id
+    ev.output_id = output_id
+    per_client(mgr, ev)
+}
+
+pub fn output_leave(mut mgr: Manager, group_id: u64, output_id: u64) -> Vec<Event> {
+    let idx = find_group(mgr, group_id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    let kept: Vec<u64> = std.Vec.new()
+    for o in mgr.groups[u].outputs.view_of() {
+        if o != output_id {
+            kept.push(o)
+        }
+    }
+    if kept.len() == mgr.groups[u].outputs.len() {
+        return std.Vec.new()
+    }
+    mgr.groups[u].outputs = kept
+    schedule_done(mut mgr)
+    let ev = blank(EV_GROUP_OUTPUT_LEAVE)
+    ev.group_id = group_id
+    ev.output_id = output_id
+    per_client(mgr, ev)
+}
+
+// --- client requests (queued until commit) ---
+
+fn queue(mut mgr: Manager, client_id: u64, kind: i64, workspace_id: u64, group_id: u64, name: str) {
+    mgr.requests.push(Request { kind, client_id, workspace_id, group_id, name: name.clone() })
+}
+
+pub fn request_activate(mut mgr: Manager, client_id: u64, workspace_id: u64) -> bool {
+    if find_workspace(mgr, workspace_id) < 0 {
+        return false
+    }
+    queue(mut mgr, client_id, REQ_ACTIVATE, workspace_id, 0, "".clone())
+    true
+}
+
+pub fn request_deactivate(mut mgr: Manager, client_id: u64, workspace_id: u64) -> bool {
+    if find_workspace(mgr, workspace_id) < 0 {
+        return false
+    }
+    queue(mut mgr, client_id, REQ_DEACTIVATE, workspace_id, 0, "".clone())
+    true
+}
+
+pub fn request_remove(mut mgr: Manager, client_id: u64, workspace_id: u64) -> bool {
+    if find_workspace(mgr, workspace_id) < 0 {
+        return false
+    }
+    queue(mut mgr, client_id, REQ_REMOVE, workspace_id, 0, "".clone())
+    true
+}
+
+pub fn request_assign(mut mgr: Manager, client_id: u64, workspace_id: u64, group_id: u64) -> bool {
+    if find_workspace(mgr, workspace_id) < 0 || find_group(mgr, group_id) < 0 {
+        return false
+    }
+    queue(mut mgr, client_id, REQ_ASSIGN, workspace_id, group_id, "".clone())
+    true
+}
+
+pub fn request_create_workspace(mut mgr: Manager, client_id: u64, group_id: u64, name: str) -> bool {
+    if find_group(mgr, group_id) < 0 {
+        return false
+    }
+    queue(mut mgr, client_id, REQ_CREATE_WORKSPACE, 0, group_id, name.clone())
+    true
+}
+
+/// manager_handle_commit: drain this client's queue in order.
+pub fn commit_requests(mut mgr: Manager, client_id: u64) -> Vec<Request> {
+    let out: Vec<Request> = std.Vec.new()
+    let kept: Vec<Request> = std.Vec.new()
+    for r in mgr.requests.view_of() {
+        if r.client_id == client_id {
+            out.push(clone_request(r))
+        } else {
+            kept.push(clone_request(r))
+        }
+    }
+    mgr.requests = kept
+    out
+}
+
+pub fn destroy_manager(mut mgr: Manager) -> Vec<Event> {
+    if !mgr.valid {
+        return std.Vec.new()
+    }
+    mgr.valid = false
+    mgr.groups = std.Vec.new()
+    mgr.workspaces = std.Vec.new()
+    mgr.requests = std.Vec.new()
+    mgr.clients = std.Vec.new()
+    mgr.done_pending = false
+    let ev = blank(EV_MANAGER_DESTROYED)
+    let out: Vec<Event> = std.Vec.new()
+    out.push(ev)
+    out
+}
+
+test "ext workspace: groups/workspaces, change-only setters, requests, nullify" {
+    let mgr = new_manager()
+    let (g1, _) = create_group(mut mgr, GROUP_CAP_CREATE_WORKSPACE)
+    let (w1, _) = create_workspace(mut mgr, g1, "id-1".clone(), true, CAP_ACTIVATE)
+    let (_, _) = create_workspace(mut mgr, 0, "".clone(), false, 0)
+    assert g1 == 1 && w1 == 2
+    assert set_name(mut mgr, w1, "term".clone()).len() == 1
+    assert set_name(mut mgr, w1, "term".clone()).len() == 0
+    let coords: Vec<u32> = std.Vec.new()
+    coords.push(1)
+    coords.push(2)
+    assert set_coordinates(mut mgr, w1, coords.clone()).len() == 1
+    assert set_coordinates(mut mgr, w1, coords).len() == 0
+    assert set_active(mut mgr, w1, true).len() == 1
+    assert set_active(mut mgr, w1, true).len() == 0
+    assert set_urgent(mut mgr, w1, true).len() == 1
+    let w = get_workspace(mgr, w1)
+    assert w.is_some()
+    assert output_enter(mut mgr, g1, 77).len() == 1
+    assert output_enter(mut mgr, g1, 77).len() == 0
+    // done coalescing
+    assert flush_done(mut mgr).len() == 1
+    assert flush_done(mut mgr).len() == 0
+    // requests queue per client until commit
+    assert request_activate(mut mgr, 50, w1)
+    assert request_create_workspace(mut mgr, 50, g1, "new".clone())
+    assert request_assign(mut mgr, 50, w1, g1)
+    assert !request_activate(mut mgr, 50, 999)
+    // destroying the workspace nullifies its queued references
+    let devs = destroy_workspace(mut mgr, w1)
+    assert devs.len() >= 1
+    let reqs = commit_requests(mut mgr, 50)
+    assert reqs.len() == 3 && reqs[0].workspace_id == 0 && reqs[2].workspace_id == 0
+    assert reqs[1].kind == REQ_CREATE_WORKSPACE && reqs[1].name == "new".clone()
+    assert commit_requests(mut mgr, 50).len() == 0
+    // move second workspace into group then destroy group
+    let g2s = get_group(mgr, g1)
+    assert g2s.is_some()
+    let (wsrc, _) = (3u64, 0u64)
+    assert set_group(mut mgr, wsrc, g1).len() == 1
+    assert set_group(mut mgr, wsrc, g1).len() == 0
+    let replay = bind_client(mut mgr, 60)
+    assert replay.len() > 4 && replay[replay.len() - 1].kind == EV_DONE
+    let gdevs = destroy_group(mut mgr, g1)
+    assert gdevs.len() >= 2
+    let w2 = get_workspace(mgr, wsrc)
+    assert w2.is_some()
+    assert output_leave(mut mgr, g1, 77).len() == 0
+    assert stop_client(mut mgr, 60).len() == 1
+    assert destroy_manager(mut mgr).len() == 1
+    assert !mgr.valid
+}

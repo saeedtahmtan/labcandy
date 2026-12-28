@@ -1,0 +1,212 @@
+/// Converted from wlroots `types/xdg_shell/wlr_xdg_shell.c`:
+/// xdg_wm_base manager. create clamps/asserts version <= 7
+/// (WM_BASE_VERSION), default ping_timeout 10000ms. Bind
+/// creates a client (no-memory -> post_no_memory in C,
+/// modelled as ok=false). pong: matching serial disarms
+/// timer and clears ping_serial; mismatched ignored.
+/// destroy of wm_base resource with live surfaces posts
+/// DEFUNCT_SURFACES error and does NOT destroy the resource.
+/// Ping timeout (timer fires, returns 1 = rearm in C):
+/// emits ping_timeout on every surface, clears serial.
+/// Client resource destroy destroys all its surfaces and
+/// removes the client. display destroy frees shell.
+namespace wlood.types.xdg_shell.wlr_xdg_shell
+
+pub const WM_BASE_VERSION: u64 = 7
+pub const DEFAULT_PING_TIMEOUT_MS: u64 = 10000
+
+/// XDG_WM_BASE_ERROR_DEFUNCT_SURFACES.
+pub const ERR_DEFUNCT_SURFACES: i64 = 0
+
+pub struct XdgClient {
+    pub client_id: u64,
+    pub version: u64,
+    /// Surface ids owned by this client.
+    pub surface_ids: Vec<u64>,
+    pub ping_serial: u32,
+    pub ping_timer_active: bool,
+    pub destroyed: bool,
+}
+
+pub struct XdgShell {
+    pub version: u64,
+    pub ping_timeout: u64,
+    pub clients: Vec<XdgClient>,
+    pub destroyed: bool,
+}
+
+/// wlr_xdg_shell_create: version > WM_BASE_VERSION is an
+/// assert in C; modelled as failure (ok=false) here.
+pub fn create_shell(version: u64) -> (bool, XdgShell) {
+    if version > WM_BASE_VERSION {
+        return (false, XdgShell { version, ping_timeout: DEFAULT_PING_TIMEOUT_MS, clients: std.Vec.new(), destroyed: false })
+    }
+    (true, XdgShell { version, ping_timeout: DEFAULT_PING_TIMEOUT_MS, clients: std.Vec.new(), destroyed: false })
+}
+
+pub fn client_index(shell: XdgShell, client_id: u64) -> i64 {
+    let i = 0u64
+    while i < shell.clients.len() {
+        if shell.clients[i].client_id == client_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// xdg_shell_bind (alloc_ok models calloc + resource create).
+pub fn bind_client(mut shell: XdgShell, client_id: u64, version: u64, alloc_ok: bool) -> bool {
+    if !alloc_ok {
+        return false
+    }
+    if client_index(shell, client_id) >= 0 {
+        return false
+    }
+    shell.clients.push(XdgClient {
+        client_id, version, surface_ids: std.Vec.new(),
+        ping_serial: 0, ping_timer_active: true, destroyed: false,
+    })
+    true
+}
+
+/// Register a surface under a client (get_xdg_surface path).
+pub fn add_surface(mut shell: XdgShell, client_id: u64, surface_id: u64) -> bool {
+    let ci = client_index(shell, client_id)
+    if ci < 0 {
+        return false
+    }
+    shell.clients[ci.to_u64()].surface_ids.push(surface_id)
+    true
+}
+
+fn without_id(list: Vec<u64>, drop_id: u64) -> Vec<u64> {
+    let out: Vec<u64> = std.Vec.new()
+    for v in list.view_of() {
+        if v != drop_id {
+            out.push(v)
+        }
+    }
+    out
+}
+
+pub fn remove_surface(mut shell: XdgShell, client_id: u64, surface_id: u64) {
+    let ci = client_index(shell, client_id)
+    if ci < 0 {
+        return
+    }
+    let cur = shell.clients[ci.to_u64()].surface_ids.clone()
+    shell.clients[ci.to_u64()].surface_ids = without_id(cur, surface_id)
+}
+
+/// xdg_shell_handle_destroy: live surfaces -> post error,
+/// resource survives (returns (false, err)).
+pub fn client_handle_destroy(shell: XdgShell, client_id: u64) -> (bool, i64) {
+    let ci = client_index(shell, client_id)
+    if ci < 0 {
+        return (false, -1)
+    }
+    if shell.clients[ci.to_u64()].surface_ids.len() > 0 {
+        return (false, ERR_DEFUNCT_SURFACES)
+    }
+    (true, -1)
+}
+
+/// xdg_client_handle_resource_destroy: destroy surfaces,
+/// remove timer, remove client. Returns destroyed surface ids.
+pub fn client_resource_destroy(mut shell: XdgShell, client_id: u64) -> Vec<u64> {
+    let ci = client_index(shell, client_id)
+    if ci < 0 {
+        return std.Vec.new()
+    }
+    let gone = shell.clients[ci.to_u64()].surface_ids.clone()
+    let out: Vec<XdgClient> = std.Vec.new()
+    for c in shell.clients.view_of() {
+        if c.client_id != client_id {
+            out.push(XdgClient { client_id: c.client_id, version: c.version, surface_ids: c.surface_ids.clone(), ping_serial: c.ping_serial, ping_timer_active: c.ping_timer_active, destroyed: c.destroyed })
+        }
+    }
+    shell.clients = out
+    gone
+}
+
+/// pong: matching serial clears; mismatch ignored.
+pub fn handle_pong(mut shell: XdgShell, client_id: u64, serial: u32) {
+    let ci = client_index(shell, client_id)
+    if ci < 0 {
+        return
+    }
+    if shell.clients[ci.to_u64()].ping_serial != serial {
+        return
+    }
+    shell.clients[ci.to_u64()].ping_timer_active = false
+    shell.clients[ci.to_u64()].ping_serial = 0
+}
+
+/// Arm a ping (compositor side): sets serial + timer.
+pub fn send_ping(mut shell: XdgShell, client_id: u64, serial: u32) -> bool {
+    let ci = client_index(shell, client_id)
+    if ci < 0 {
+        return false
+    }
+    shell.clients[ci.to_u64()].ping_serial = serial
+    shell.clients[ci.to_u64()].ping_timer_active = true
+    true
+}
+
+/// xdg_client_ping_timeout: emits ping_timeout per surface
+/// (returns the surface ids notified), clears serial,
+/// timer rearms (C returns 1).
+pub fn ping_timeout(mut shell: XdgShell, client_id: u64) -> Vec<u64> {
+    let ci = client_index(shell, client_id)
+    if ci < 0 {
+        return std.Vec.new()
+    }
+    let notified = shell.clients[ci.to_u64()].surface_ids.clone()
+    shell.clients[ci.to_u64()].ping_serial = 0
+    notified
+}
+
+/// handle_display_destroy: shell freed.
+pub fn destroy_shell(mut shell: XdgShell) {
+    shell.clients = std.Vec.new()
+    shell.destroyed = true
+}
+
+test "xdg shell: version clamp, bind, defunct surfaces, pong serial, ping timeout, client destroy cascade" {
+    let (bad, _) = create_shell(WM_BASE_VERSION + 1)
+    assert !bad
+    let (ok, shell) = create_shell(7)
+    assert ok && shell.ping_timeout == 10000 && shell.version == 7
+    assert !bind_client(mut shell, 1, 7, false)
+    assert bind_client(mut shell, 1, 7, true)
+    assert !bind_client(mut shell, 1, 7, true)
+    assert add_surface(mut shell, 1, 101)
+    assert add_surface(mut shell, 1, 102)
+    // destroy with live surfaces: error, survives
+    let (d_ok, err) = client_handle_destroy(shell, 1)
+    assert !d_ok && err == ERR_DEFUNCT_SURFACES
+    assert client_index(shell, 1) >= 0
+    // ping/pong
+    assert send_ping(mut shell, 1, 555)
+    handle_pong(mut shell, 1, 999)
+    assert shell.clients[0].ping_serial == 555
+    handle_pong(mut shell, 1, 555)
+    assert shell.clients[0].ping_serial == 0 && !shell.clients[0].ping_timer_active
+    // ping timeout notifies all surfaces, clears serial
+    assert send_ping(mut shell, 1, 777)
+    let notified = ping_timeout(mut shell, 1)
+    assert notified.len() == 2 && shell.clients[0].ping_serial == 0
+    // remove surfaces then client destroy succeeds
+    remove_surface(mut shell, 1, 101)
+    remove_surface(mut shell, 1, 102)
+    let (d2_ok, _) = client_handle_destroy(shell, 1)
+    assert d2_ok
+    // resource destroy cascades (add one back first)
+    assert add_surface(mut shell, 1, 103)
+    let gone = client_resource_destroy(mut shell, 1)
+    assert gone.len() == 1 && gone[0] == 103
+    assert client_index(shell, 1) == -1
+    destroy_shell(mut shell)
+    assert shell.destroyed
+}

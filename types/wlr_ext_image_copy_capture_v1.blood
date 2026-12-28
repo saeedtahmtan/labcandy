@@ -1,0 +1,639 @@
+/// Converted from wlroots `types/wlr_ext_image_copy_capture_v1.c`:
+/// ext_image_copy_capture_manager_v1 sessions over capture
+/// sources (buffer_size/shm/dmabuf constraints + done on
+/// creation and updates; stopped for a NULL/inert source),
+/// one frame per session (DUPLICATE_FRAME), frame lifecycle
+/// attach_buffer/damage_buffer/capture with ALREADY_CAPTURED /
+/// NO_BUFFER / INVALID_BUFFER_DAMAGE errors, ready (damage +
+/// transform + presentation time) and failed paths, cursor
+/// sessions (enter/leave/position/hotspot diffing,
+/// DUPLICATE_SESSION), and source-frame fan-out into session
+/// damage with buffer-damage union.
+namespace wlood.types.wlr_ext_image_copy_capture_v1
+
+pub const VERSION: u32 = 1
+pub const OPTION_PAINT_CURSORS: u32 = 1
+
+pub const ERR_FRAME_ALREADY_CAPTURED: i64 = 0
+pub const ERR_FRAME_NO_BUFFER: i64 = 1
+pub const ERR_FRAME_INVALID_BUFFER_DAMAGE: i64 = 2
+pub const ERR_SESSION_DUPLICATE_FRAME: i64 = 0
+pub const ERR_CURSOR_DUPLICATE_SESSION: i64 = 0
+
+pub const FAIL_UNKNOWN: i64 = 0
+pub const FAIL_BUFFER_CONSTRAINTS: i64 = 1
+pub const FAIL_STOPPED: i64 = 2
+
+pub const EV_SESSION_CONSTRAINTS: i64 = 1
+pub const EV_SESSION_STOPPED: i64 = 2
+pub const EV_FRAME_DAMAGE: i64 = 3
+pub const EV_FRAME_TRANSFORM: i64 = 4
+pub const EV_FRAME_PRESENTATION_TIME: i64 = 5
+pub const EV_FRAME_READY: i64 = 6
+pub const EV_FRAME_FAILED: i64 = 7
+pub const EV_CURSOR_ENTER: i64 = 8
+pub const EV_CURSOR_LEAVE: i64 = 9
+pub const EV_CURSOR_POSITION: i64 = 10
+pub const EV_CURSOR_HOTSPOT: i64 = 11
+
+pub struct Event {
+    pub kind: i64,
+    pub session_id: u64,
+    pub frame_id: u64,
+    pub cursor_session_id: u64,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+    pub transform: i64,
+    pub reason: i64,
+    pub sec_hi: u64,
+    pub sec_lo: u32,
+    pub nsec: i64,
+}
+
+fn blank(kind: i64) -> Event {
+    Event {
+        kind, session_id: 0, frame_id: 0, cursor_session_id: 0,
+        x: 0, y: 0, width: 0, height: 0, transform: 0, reason: 0,
+        sec_hi: 0, sec_lo: 0, nsec: 0,
+    }
+}
+
+fn clone_region(r: wlood.util.region.Region) -> wlood.util.region.Region {
+    let out: Vec<wlood.util.region.Rect> = std.Vec.new()
+    for q in r.rects.view_of() {
+        out.push(q)
+    }
+    wlood.util.region.Region { rects: out }
+}
+
+fn region_union_rect(r: wlood.util.region.Region, x: i64, y: i64, w: i64, h: i64) -> wlood.util.region.Region {
+    wlood.util.region.add_rect(r, wlood.util.region.Rect { x0: x, y0: y, x1: x + w, y1: y + h })
+}
+
+pub struct Frame {
+    pub id: u64,
+    pub session_idx: u64,
+    pub buffer_id: i64,
+    pub buffer_width: i64,
+    pub buffer_height: i64,
+    pub buffer_dmabuf: bool,
+    pub capturing: bool,
+    pub destroyed: bool,
+    pub failed_reason: i64,
+    pub buffer_damage: wlood.util.region.Region,
+}
+
+pub struct Session {
+    pub id: u64,
+    pub source_idx: i64,
+    pub client_id: u64,
+    pub paint_cursors: bool,
+    pub stopped: bool,
+    pub destroyed: bool,
+    pub damage: wlood.util.region.Region,
+    pub frame_idx: i64,
+    pub started: bool,
+    pub source_running: bool,
+}
+
+pub struct CursorSession {
+    pub id: u64,
+    pub source_idx: i64,
+    pub client_id: u64,
+    pub inert: bool,
+    pub destroyed: bool,
+    pub capture_session_created: bool,
+    pub prev_entered: bool,
+    pub prev_x: i64,
+    pub prev_y: i64,
+    pub prev_hotspot_x: i64,
+    pub prev_hotspot_y: i64,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub next_id: u64,
+    pub sources: Vec<wlood.types.ext_image_capture_source_v1.base.Source>,
+    pub sessions: Vec<Session>,
+    pub frames: Vec<Frame>,
+    pub cursor_sessions: Vec<CursorSession>,
+    pub events: Vec<Event>,
+}
+
+pub fn new_manager() -> Manager {
+    Manager {
+        valid: true, next_id: 1, sources: std.Vec.new(), sessions: std.Vec.new(),
+        frames: std.Vec.new(), cursor_sessions: std.Vec.new(), events: std.Vec.new(),
+    }
+}
+
+pub fn create_manager() -> Manager {
+    new_manager()
+}
+
+/// Register a capture source (compositor-side); sessions refer
+/// to it by this index.
+pub fn register_source(mut mgr: Manager, move source: wlood.types.ext_image_capture_source_v1.base.Source) -> u64 {
+    let at = mgr.sources.len()
+    mgr.sources.push(move source)
+    at
+}
+
+fn clone_source(mgr: Manager, idx: u64) -> wlood.types.ext_image_capture_source_v1.base.Source {
+    wlood.types.ext_image_capture_source_v1.base.clone_source(mgr.sources[idx])
+}
+
+pub fn num_sessions(mgr: Manager) -> u64 {
+    mgr.sessions.len()
+}
+
+pub fn num_frames(mgr: Manager) -> u64 {
+    mgr.frames.len()
+}
+
+fn emit_constraints(mut mgr: Manager, session_idx: u64) {
+    let s = clone_source(mgr, mgr.sessions[session_idx].source_idx.to_u64())
+    let ev = blank(EV_SESSION_CONSTRAINTS)
+    ev.session_id = mgr.sessions[session_idx].id
+    ev.width = s.width
+    ev.height = s.height
+    mgr.events.push(ev)
+}
+
+/// session_create: a NULL/inert source (source_idx < 0 or a
+/// destroyed source) yields a stopped session. PAINT_CURSORS is
+/// the only defined option bit.
+pub fn create_session(mut mgr: Manager, source_idx: i64, client_id: u64, options: u32) -> u64 {
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    let at = mgr.sessions.len()
+    let valid_src = source_idx >= 0 && !mgr.sources[source_idx.to_u64()].destroyed
+    let paint = (options & OPTION_PAINT_CURSORS) != 0
+    let dmg = wlood.util.region.clear()
+    if valid_src {
+        let s = mgr.sources[source_idx.to_u64()]
+        dmg = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 0, y0: 0, x1: s.width, y1: s.height })
+    }
+    mgr.sessions.push(Session {
+        id, source_idx, client_id, paint_cursors: paint,
+        stopped: !valid_src, destroyed: false, damage: dmg,
+        frame_idx: -1, started: valid_src, source_running: valid_src,
+    })
+    if valid_src {
+        mgr.sources[source_idx.to_u64()].frame_pending = false
+        emit_constraints(mut mgr, at)
+    } else {
+        let ev = blank(EV_SESSION_STOPPED)
+        ev.session_id = id
+        mgr.events.push(ev)
+    }
+    at
+}
+
+pub fn session_is_stopped(mgr: Manager, idx: u64) -> bool {
+    mgr.sessions[idx].stopped || mgr.sessions[idx].destroyed
+}
+
+/// session_handle_create_frame. Returns (error_code, frame_idx);
+/// -1 frame_idx when the session is stopped (frame gets failed
+/// STOPPED in C) or on DUPLICATE_FRAME.
+pub fn create_frame(mut mgr: Manager, session_idx: u64) -> (i64, i64) {
+    if mgr.sessions[session_idx].destroyed {
+        return (0, -1)
+    }
+    if mgr.sessions[session_idx].frame_idx >= 0 {
+        return (ERR_SESSION_DUPLICATE_FRAME, -1)
+    }
+    if mgr.sessions[session_idx].stopped {
+        // inert frame that immediately fails STOPPED
+        let ev = blank(EV_FRAME_FAILED)
+        ev.session_id = mgr.sessions[session_idx].id
+        ev.reason = FAIL_STOPPED
+        mgr.events.push(ev)
+        return (0, -1)
+    }
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    let at = mgr.frames.len()
+    mgr.frames.push(Frame {
+        id, session_idx, buffer_id: -1, buffer_width: 0, buffer_height: 0,
+        buffer_dmabuf: false, capturing: false, destroyed: false,
+        failed_reason: -1, buffer_damage: wlood.util.region.clear(),
+    })
+    mgr.sessions[session_idx].frame_idx = at.to_i64()
+    (0, at.to_i64())
+}
+
+fn frame_destroy_inner(mut mgr: Manager, frame_idx: u64) {
+    mgr.frames[frame_idx].destroyed = true
+    let sess = mgr.frames[frame_idx].session_idx
+    if mgr.sessions[sess].frame_idx == frame_idx.to_i64() {
+        mgr.sessions[sess].frame_idx = -1
+    }
+}
+
+/// frame_handle_attach_buffer.
+pub fn attach_buffer(mut mgr: Manager, frame_idx: u64, buffer_id: i64, width: i64, height: i64, is_dmabuf: bool) -> i64 {
+    if mgr.frames[frame_idx].destroyed {
+        return -1
+    }
+    if mgr.frames[frame_idx].capturing {
+        return ERR_FRAME_ALREADY_CAPTURED
+    }
+    if buffer_id < 0 {
+        return -1
+    }
+    mgr.frames[frame_idx].buffer_id = buffer_id
+    mgr.frames[frame_idx].buffer_width = width
+    mgr.frames[frame_idx].buffer_height = height
+    mgr.frames[frame_idx].buffer_dmabuf = is_dmabuf
+    -1
+}
+
+/// frame_handle_damage_buffer.
+pub fn damage_buffer(mut mgr: Manager, frame_idx: u64, x: i64, y: i64, width: i64, height: i64) -> i64 {
+    if mgr.frames[frame_idx].destroyed {
+        return -1
+    }
+    if mgr.frames[frame_idx].capturing {
+        return ERR_FRAME_ALREADY_CAPTURED
+    }
+    if x < 0 || y < 0 || width <= 0 || height <= 0 {
+        return ERR_FRAME_INVALID_BUFFER_DAMAGE
+    }
+    mgr.frames[frame_idx].buffer_damage = region_union_rect(clone_region(mgr.frames[frame_idx].buffer_damage), x, y, width, height)
+    -1
+}
+
+/// frame_handle_capture: returns (error_code, schedule_frame)
+/// where schedule_frame means the session already has damage.
+pub fn capture(mut mgr: Manager, frame_idx: u64) -> (i64, bool) {
+    if mgr.frames[frame_idx].destroyed {
+        return (-1, false)
+    }
+    if mgr.frames[frame_idx].capturing {
+        return (ERR_FRAME_ALREADY_CAPTURED, false)
+    }
+    if mgr.frames[frame_idx].buffer_id < 0 {
+        return (ERR_FRAME_NO_BUFFER, false)
+    }
+    mgr.frames[frame_idx].capturing = true
+    let sess = mgr.frames[frame_idx].session_idx
+    let schedule = !wlood.util.region.is_empty(clone_region(mgr.sessions[sess].damage))
+    (-1, schedule)
+}
+
+/// frame fail: emits failed(reason) and destroys the frame.
+pub fn frame_fail(mut mgr: Manager, frame_idx: u64, reason: i64) {
+    if mgr.frames[frame_idx].destroyed {
+        return
+    }
+    mgr.frames[frame_idx].failed_reason = reason
+    let ev = blank(EV_FRAME_FAILED)
+    ev.frame_id = mgr.frames[frame_idx].id
+    ev.session_id = mgr.sessions[mgr.frames[frame_idx].session_idx].id
+    ev.reason = reason
+    mgr.events.push(ev)
+    frame_destroy_inner(mut mgr, frame_idx)
+}
+
+/// frame ready: damage rects (from session damage) then
+/// transform, presentation time, ready; destroys the frame.
+pub fn frame_ready(mut mgr: Manager, frame_idx: u64, transform: i64, pres_sec: u64, pres_nsec: i64) -> bool {
+    if mgr.frames[frame_idx].destroyed || !mgr.frames[frame_idx].capturing {
+        return false
+    }
+    let sess = mgr.frames[frame_idx].session_idx
+    let frame_id = mgr.frames[frame_idx].id
+    let session_id = mgr.sessions[sess].id
+    for q in clone_region(mgr.sessions[sess].damage).rects.view_of() {
+        let ev = blank(EV_FRAME_DAMAGE)
+        ev.frame_id = frame_id
+        ev.session_id = session_id
+        ev.x = q.x0
+        ev.y = q.y0
+        ev.width = q.x1 - q.x0
+        ev.height = q.y1 - q.y0
+        mgr.events.push(ev)
+    }
+    mgr.sessions[sess].damage = wlood.util.region.clear()
+    let ev1 = blank(EV_FRAME_TRANSFORM)
+    ev1.frame_id = frame_id
+    ev1.transform = transform
+    mgr.events.push(ev1)
+    let ev2 = blank(EV_FRAME_PRESENTATION_TIME)
+    ev2.frame_id = frame_id
+    ev2.sec_hi = pres_sec >> 32
+    ev2.sec_lo = pres_sec.to_u32()
+    ev2.nsec = pres_nsec
+    mgr.events.push(ev2)
+    let ev3 = blank(EV_FRAME_READY)
+    ev3.frame_id = frame_id
+    mgr.events.push(ev3)
+    frame_destroy_inner(mut mgr, frame_idx)
+    true
+}
+
+/// copy_buffer validation (the renderer copy itself is a
+/// compositor operation; `copy_ok` models its result): size
+/// mismatch or missing format class fails BUFFER_CONSTRAINTS.
+pub fn copy_buffer(mut mgr: Manager, frame_idx: u64, src_width: i64, src_height: i64, copy_ok: bool) -> bool {
+    if mgr.frames[frame_idx].destroyed {
+        return false
+    }
+    let sess = mgr.frames[frame_idx].session_idx
+    let src_idx = mgr.sessions[sess].source_idx
+    if src_width != mgr.frames[frame_idx].buffer_width || src_height != mgr.frames[frame_idx].buffer_height {
+        frame_fail(mut mgr, frame_idx, FAIL_BUFFER_CONSTRAINTS)
+        return false
+    }
+    if src_idx >= 0 {
+        let s = mgr.sources[src_idx.to_u64()]
+        if mgr.frames[frame_idx].buffer_dmabuf && s.dmabuf_formats.formats.len() == 0 {
+            frame_fail(mut mgr, frame_idx, FAIL_BUFFER_CONSTRAINTS)
+            return false
+        }
+        if !mgr.frames[frame_idx].buffer_dmabuf && s.shm_formats.len() == 0 {
+            frame_fail(mut mgr, frame_idx, FAIL_BUFFER_CONSTRAINTS)
+            return false
+        }
+    }
+    if !copy_ok {
+        frame_fail(mut mgr, frame_idx, FAIL_UNKNOWN)
+        return false
+    }
+    true
+}
+
+/// session_handle_source_frame: union damage into the session,
+/// and into the frame's buffer_damage while capturing.
+pub fn on_source_frame(mut mgr: Manager, session_idx: u64, damage: wlood.util.region.Region) {
+    if mgr.sessions[session_idx].destroyed || mgr.sessions[session_idx].stopped {
+        return
+    }
+    mgr.sessions[session_idx].damage = wlood.util.region.union(clone_region(mgr.sessions[session_idx].damage), clone_region(damage))
+    let fidx = mgr.sessions[session_idx].frame_idx
+    if fidx >= 0 {
+        let f = fidx.to_u64()
+        if !mgr.frames[f].destroyed && mgr.frames[f].capturing && !wlood.util.region.is_empty(clone_region(mgr.sessions[session_idx].damage)) {
+            mgr.frames[f].buffer_damage = clone_region(mgr.sessions[session_idx].damage)
+        }
+    }
+}
+
+/// Source constraints changed: re-send constraints (unless stopped).
+pub fn on_source_constraints_update(mut mgr: Manager, session_idx: u64) {
+    if mgr.sessions[session_idx].destroyed || mgr.sessions[session_idx].stopped {
+        return
+    }
+    emit_constraints(mut mgr, session_idx)
+}
+
+/// Session destroy (explicit or source destroyed): frame fails
+/// STOPPED, source stopped, stopped event emitted.
+pub fn destroy_session(mut mgr: Manager, session_idx: u64) {
+    if mgr.sessions[session_idx].destroyed {
+        return
+    }
+    let fidx = mgr.sessions[session_idx].frame_idx
+    if fidx >= 0 {
+        frame_fail(mut mgr, fidx.to_u64(), FAIL_STOPPED)
+    }
+    mgr.sessions[session_idx].source_running = false
+    mgr.sessions[session_idx].stopped = true
+    mgr.sessions[session_idx].destroyed = true
+    let ev = blank(EV_SESSION_STOPPED)
+    ev.session_id = mgr.sessions[session_idx].id
+    mgr.events.push(ev)
+}
+
+pub fn on_source_destroyed(mut mgr: Manager, source_idx: i64) {
+    let i = 0u64
+    while i < mgr.sessions.len() {
+        if mgr.sessions[i].source_idx == source_idx && !mgr.sessions[i].destroyed {
+            destroy_session(mut mgr, i)
+        }
+        i = i + 1
+    }
+    let j = 0u64
+    while j < mgr.cursor_sessions.len() {
+        if mgr.cursor_sessions[j].source_idx == source_idx && !mgr.cursor_sessions[j].destroyed {
+            destroy_cursor_session_for_source(mut mgr, j)
+        }
+        j = j + 1
+    }
+}
+
+// --- cursor sessions ---
+
+/// manager_handle_create_pointer_cursor_session. cursor_source_idx
+/// < 0 (or no cursor source) leaves the session inert.
+pub fn create_cursor_session(mut mgr: Manager, source_idx: i64, client_id: u64) -> u64 {
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    let at = mgr.cursor_sessions.len()
+    let inert = source_idx < 0
+    mgr.cursor_sessions.push(CursorSession {
+        id, source_idx, client_id, inert, destroyed: false,
+        capture_session_created: false, prev_entered: false,
+        prev_x: 0, prev_y: 0, prev_hotspot_x: 0, prev_hotspot_y: 0,
+    })
+    if !inert {
+        cursor_session_update(mut mgr, at)
+    }
+    at
+}
+
+fn cursor_session_update(mut mgr: Manager, idx: u64) {
+    if mgr.cursor_sessions[idx].inert || mgr.cursor_sessions[idx].destroyed {
+        return
+    }
+    let src_idx = mgr.cursor_sessions[idx].source_idx
+    if src_idx < 0 {
+        return
+    }
+    let cur = mgr.sources[src_idx.to_u64()].cursor
+    let cs_id = mgr.cursor_sessions[idx].id
+    if cur.entered && !mgr.cursor_sessions[idx].prev_entered {
+        let ev = blank(EV_CURSOR_ENTER)
+        ev.cursor_session_id = cs_id
+        mgr.events.push(ev)
+    }
+    if !cur.entered && mgr.cursor_sessions[idx].prev_entered {
+        let ev = blank(EV_CURSOR_LEAVE)
+        ev.cursor_session_id = cs_id
+        mgr.events.push(ev)
+    }
+    if cur.x != mgr.cursor_sessions[idx].prev_x || cur.y != mgr.cursor_sessions[idx].prev_y {
+        let ev = blank(EV_CURSOR_POSITION)
+        ev.cursor_session_id = cs_id
+        ev.x = cur.x
+        ev.y = cur.y
+        mgr.events.push(ev)
+    }
+    if cur.hotspot_x != mgr.cursor_sessions[idx].prev_hotspot_x || cur.hotspot_y != mgr.cursor_sessions[idx].prev_hotspot_y {
+        let ev = blank(EV_CURSOR_HOTSPOT)
+        ev.cursor_session_id = cs_id
+        ev.x = cur.hotspot_x
+        ev.y = cur.hotspot_y
+        mgr.events.push(ev)
+    }
+    mgr.cursor_sessions[idx].prev_entered = cur.entered
+    mgr.cursor_sessions[idx].prev_x = cur.x
+    mgr.cursor_sessions[idx].prev_y = cur.y
+    mgr.cursor_sessions[idx].prev_hotspot_x = cur.hotspot_x
+    mgr.cursor_sessions[idx].prev_hotspot_y = cur.hotspot_y
+}
+
+/// cursor_session_handle_source_update entry point.
+pub fn on_cursor_source_update(mut mgr: Manager, cursor_session_idx: u64) {
+    cursor_session_update(mut mgr, cursor_session_idx)
+}
+
+pub fn update_source_cursor(mut mgr: Manager, source_idx: u64, entered: bool, x: i64, y: i64, hx: i64, hy: i64, cursor_session_idx: u64) {
+    wlood.types.ext_image_capture_source_v1.base.cursor_update(mut mgr.sources[source_idx], entered, x, y, hx, hy)
+    on_cursor_source_update(mut mgr, cursor_session_idx)
+}
+
+/// cursor get_capture_session: once only; creates a real
+/// session over the cursor source (options 0).
+pub fn cursor_get_capture_session(mut mgr: Manager, idx: u64) -> (i64, u64) {
+    if mgr.cursor_sessions[idx].capture_session_created {
+        return (ERR_CURSOR_DUPLICATE_SESSION, 0)
+    }
+    if mgr.cursor_sessions[idx].inert || mgr.cursor_sessions[idx].destroyed {
+        // session_create with a NULL source -> stopped session
+        let at = create_session(mut mgr, -1, mgr.cursor_sessions[idx].client_id, 0)
+        return (-1, at)
+    }
+    mgr.cursor_sessions[idx].capture_session_created = true
+    let src = mgr.cursor_sessions[idx].source_idx
+    let client = mgr.cursor_sessions[idx].client_id
+    let at = create_session(mut mgr, src, client, 0)
+    (-1, at)
+}
+
+fn destroy_cursor_session_for_source(mut mgr: Manager, idx: u64) {
+    if mgr.cursor_sessions[idx].destroyed {
+        return
+    }
+    let src_idx = mgr.cursor_sessions[idx].source_idx
+    let entered = if src_idx >= 0 { mgr.sources[src_idx.to_u64()].cursor.entered } else { false }
+    if entered {
+        let ev = blank(EV_CURSOR_LEAVE)
+        ev.cursor_session_id = mgr.cursor_sessions[idx].id
+        mgr.events.push(ev)
+    }
+    mgr.cursor_sessions[idx].destroyed = true
+    mgr.cursor_sessions[idx].inert = true
+}
+
+pub fn destroy_cursor_session(mut mgr: Manager, idx: u64) {
+    destroy_cursor_session_for_source(mut mgr, idx)
+}
+
+pub fn drain_events(mut mgr: Manager) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    for e in mgr.events.view_of() {
+        out.push(Event {
+            kind: e.kind, session_id: e.session_id, frame_id: e.frame_id,
+            cursor_session_id: e.cursor_session_id, x: e.x, y: e.y,
+            width: e.width, height: e.height, transform: e.transform,
+            reason: e.reason, sec_hi: e.sec_hi, sec_lo: e.sec_lo, nsec: e.nsec,
+        })
+    }
+    mgr.events = std.Vec.new()
+    out
+}
+
+pub fn destroy_manager(mut mgr: Manager) {
+    mgr.valid = false
+    mgr.sessions = std.Vec.new()
+    mgr.frames = std.Vec.new()
+    mgr.cursor_sessions = std.Vec.new()
+}
+
+test "ext image copy capture: session/frame/cursor lifecycle" {
+    let mgr = new_manager()
+    // inert source -> stopped session; frame on it fails STOPPED
+    let dead = create_session(mut mgr, -1, 10, 0)
+    assert session_is_stopped(mgr, dead)
+    let (_de, df) = create_frame(mut mgr, dead)
+    assert df == -1
+    drain_events(mut mgr)
+    // real source 800x600 with one shm format
+    let src = wlood.types.ext_image_capture_source_v1.base.new_source(1)
+    src.width = 800
+    src.height = 600
+    src.shm_formats.push(wlood.render.drm_fourcc.XRGB8888)
+    let sidx = register_source(mut mgr, move src)
+    let sess = create_session(mut mgr, sidx.to_i64(), 10, OPTION_PAINT_CURSORS)
+    assert !session_is_stopped(mgr, sess) && mgr.sessions[sess].paint_cursors
+    let evs = drain_events(mut mgr)
+    assert evs.len() == 1 && evs[0].kind == EV_SESSION_CONSTRAINTS && evs[0].width == 800
+    // frame: capture without buffer, damage validation, duplicate
+    let (fe0, fr) = create_frame(mut mgr, sess)
+    assert fe0 == 0 && fr == 0
+    let (fe_dup, _) = create_frame(mut mgr, sess)
+    assert fe_dup == ERR_SESSION_DUPLICATE_FRAME
+    let f = fr.to_u64()
+    let (ce_nb, _) = capture(mut mgr, f)
+    assert ce_nb == ERR_FRAME_NO_BUFFER
+    assert damage_buffer(mut mgr, f, -1, 0, 10, 10) == ERR_FRAME_INVALID_BUFFER_DAMAGE
+    assert damage_buffer(mut mgr, f, 0, 0, 0, 10) == ERR_FRAME_INVALID_BUFFER_DAMAGE
+    assert damage_buffer(mut mgr, f, 5, 5, 100, 50) == -1
+    assert attach_buffer(mut mgr, f, 42, 800, 600, false) == -1
+    let (ce_ok, sched) = capture(mut mgr, f)
+    assert ce_ok == -1 && sched
+    let (ce_twice, _) = capture(mut mgr, f)
+    assert ce_twice == ERR_FRAME_ALREADY_CAPTURED
+    assert attach_buffer(mut mgr, f, 43, 800, 600, false) == ERR_FRAME_ALREADY_CAPTURED
+    // copy size mismatch fails BUFFER_CONSTRAINTS and destroys frame
+    assert !copy_buffer(mut mgr, f, 640, 480, true)
+    assert mgr.frames[f].destroyed && mgr.sessions[sess].frame_idx == -1
+    drain_events(mut mgr)
+    // happy path: source frame -> copy -> ready (damage+transform+time+ready)
+    let (_, fr2) = create_frame(mut mgr, sess)
+    let f2 = fr2.to_u64()
+    assert attach_buffer(mut mgr, f2, 44, 800, 600, false) == -1
+    let (ce2, _) = capture(mut mgr, f2)
+    assert ce2 == -1
+    let half = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 0, y0: 0, x1: 400, y1: 600 })
+    on_source_frame(mut mgr, sess, half)
+    assert copy_buffer(mut mgr, f2, 800, 600, true)
+    assert frame_ready(mut mgr, f2, 2, 8589934597u64, 123456789)
+    let evs2 = drain_events(mut mgr)
+    assert evs2.len() == 4
+    assert evs2[0].kind == EV_FRAME_DAMAGE && evs2[0].width == 800
+    assert evs2[1].transform == 2 && evs2[2].sec_hi == 2u64 && evs2[2].nsec == 123456789
+    assert evs2[3].kind == EV_FRAME_READY
+    assert mgr.frames[f2].destroyed
+    // cursor session diffing
+    let cs = create_cursor_session(mut mgr, sidx.to_i64(), 10)
+    assert drain_events(mut mgr).len() == 0
+    update_source_cursor(mut mgr, sidx, true, 30, 40, 2, 3, cs)
+    let cevs = drain_events(mut mgr)
+    assert cevs.len() == 3 && cevs[0].kind == EV_CURSOR_ENTER && cevs[1].kind == EV_CURSOR_POSITION && cevs[2].kind == EV_CURSOR_HOTSPOT
+    // same state again: no events
+    update_source_cursor(mut mgr, sidx, true, 30, 40, 2, 3, cs)
+    assert drain_events(mut mgr).len() == 0
+    update_source_cursor(mut mgr, sidx, true, 31, 40, 2, 3, cs)
+    assert drain_events(mut mgr).len() == 1
+    let (gce, gsess) = cursor_get_capture_session(mut mgr, cs)
+    assert gce == -1 && !session_is_stopped(mgr, gsess)
+    let (gce2, _) = cursor_get_capture_session(mut mgr, cs)
+    assert gce2 == ERR_CURSOR_DUPLICATE_SESSION
+    // inert cursor session
+    let cs_inert = create_cursor_session(mut mgr, -1, 10)
+    assert mgr.cursor_sessions[cs_inert].inert
+    // destroying the source stops sessions and leaves cursor session
+    on_source_destroyed(mut mgr, sidx.to_i64())
+    assert mgr.sessions[sess].destroyed && mgr.sessions[gsess].destroyed
+    assert mgr.cursor_sessions[cs].destroyed
+    let last = drain_events(mut mgr)
+    assert last.len() >= 1
+    destroy_manager(mut mgr)
+    assert !mgr.valid
+}

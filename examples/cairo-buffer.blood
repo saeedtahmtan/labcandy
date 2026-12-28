@@ -1,0 +1,306 @@
+/// Converted from wlroots `examples/cairo-buffer.c`: a
+/// wlr_buffer backed by a cairo ARGB32 image surface. Cairo
+/// itself is replaced by a small software rasterizer over a
+/// Vec<u32> ARGB pixel store implementing the ops main() uses
+/// (paint, move/line/curve path, stroke with line width,
+/// source-over blend); begin_data_ptr_access rejects WRITE
+/// and reports DRM_FORMAT_ARGB8888 + stride, exactly as C.
+namespace wlood.examples.cairo_buffer
+
+pub const ACCESS_READ: u64 = 1
+pub const ACCESS_WRITE: u64 = 2
+pub const FORMAT_ARGB8888: u32 = 0x34325241
+
+pub const SCENE_X: i64 = 50
+pub const SCENE_Y: i64 = 50
+
+pub struct CairoBuffer {
+    pub width: i64,
+    pub height: i64,
+    pub pixels: Vec<u32>,
+    pub destroyed: bool,
+}
+
+pub fn create_cairo_buffer(width: i64, height: i64) -> (bool, CairoBuffer) {
+    if width <= 0 || height <= 0 {
+        return (false, CairoBuffer { width, height, pixels: std.Vec.new(), destroyed: true })
+    }
+    let pixels: Vec<u32> = std.Vec.new()
+    let n = 0i64
+    while n < width * height {
+        pixels.push(0u32)
+        n = n + 1
+    }
+    (true, CairoBuffer { width, height, pixels, destroyed: false })
+}
+
+/// cairo_buffer_begin_data_ptr_access.
+pub fn begin_data_ptr_access(b: CairoBuffer, flags: u64) -> (bool, u32, i64) {
+    if b.destroyed || (flags & ACCESS_WRITE) != 0 {
+        return (false, 0, 0)
+    }
+    (true, FORMAT_ARGB8888, b.width * 4)
+}
+
+fn byte_of(v: f64) -> u32 {
+    let c = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    (c * 255.0 + 0.5).to_u32()
+}
+
+fn chan(px: u32, shift: u32) -> f64 {
+    ((px >> shift) & 0xff).to_f64() / 255.0
+}
+
+/// Source-over blend of straight-alpha RGBA (0..1) onto a texel.
+pub fn blend_over(dst: u32, sr: f64, sg: f64, sb: f64, sa: f64) -> u32 {
+    let da = chan(dst, 24)
+    let oa = sa + da * (1.0 - sa)
+    if oa <= 0.0 {
+        return 0
+    }
+    let orr = (sr * sa + chan(dst, 16) * da * (1.0 - sa)) / oa
+    let og = (sg * sa + chan(dst, 8) * da * (1.0 - sa)) / oa
+    let ob = (sb * sa + chan(dst, 0) * da * (1.0 - sa)) / oa
+    byte_of(oa) << 24 | byte_of(orr) << 16 | byte_of(og) << 8 | byte_of(ob)
+}
+
+pub fn pixel_at(b: CairoBuffer, x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= b.width || y >= b.height {
+        return 0
+    }
+    b.pixels[(y * b.width + x).to_u64()]
+}
+
+pub fn paint(mut b: CairoBuffer, r: f64, g: f64, bl: f64) {
+    let at = 0u64
+    while at < b.pixels.len() {
+        b.pixels[at] = blend_over(b.pixels[at], r, g, bl, 1.0)
+        at = at + 1
+    }
+}
+
+fn stamp(mut b: CairoBuffer, cx: f64, cy: f64, radius: f64, sr: f64, sg: f64, sb: f64, sa: f64) {
+    let r = std.f64.ceil(radius).to_i64()
+    let dy = -r
+    while dy <= r {
+        let dx = -r
+        while dx <= r {
+            if dx.to_f64() * dx.to_f64() + dy.to_f64() * dy.to_f64() <= radius * radius {
+                let x = std.f64.floor(cx).to_i64() + dx
+                let y = std.f64.floor(cy).to_i64() + dy
+                if x >= 0 && y >= 0 && x < b.width && y < b.height {
+                    let at = (y * b.width + x).to_u64()
+                    b.pixels[at] = blend_over(b.pixels[at], sr, sg, sb, sa)
+                }
+            }
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+}
+
+/// Minimal cairo context: current point, source color/alpha,
+/// line width, and stroked subpaths (line + cubic bezier).
+pub struct Drawing {
+    pub cur_x: f64,
+    pub cur_y: f64,
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+    pub line_width: f64,
+    pub has_current: bool,
+    pub seg_kind: Vec<i64>,
+    pub seg_pts: Vec<f64>,
+}
+
+pub fn new_drawing() -> Drawing {
+    Drawing {
+        cur_x: 0.0, cur_y: 0.0, r: 0.0, g: 0.0, b: 0.0, a: 1.0,
+        line_width: 1.0, has_current: false,
+        seg_kind: std.Vec.new(), seg_pts: std.Vec.new(),
+    }
+}
+
+pub fn set_source_rgb(mut d: Drawing, r: f64, g: f64, b: f64) {
+    d.r = r
+    d.g = g
+    d.b = b
+    d.a = 1.0
+}
+
+pub fn set_source_rgba(mut d: Drawing, r: f64, g: f64, b: f64, a: f64) {
+    d.r = r
+    d.g = g
+    d.b = b
+    d.a = a
+}
+
+pub fn set_line_width(mut d: Drawing, w: f64) {
+    d.line_width = w
+}
+
+pub fn move_to(mut d: Drawing, x: f64, y: f64) {
+    d.cur_x = x
+    d.cur_y = y
+    d.has_current = true
+    d.seg_kind.push(0)
+    d.seg_pts.push(x)
+    d.seg_pts.push(y)
+}
+
+pub fn line_to(mut d: Drawing, x: f64, y: f64) {
+    if !d.has_current {
+        move_to(mut d, x, y)
+        return
+    }
+    d.seg_kind.push(1)
+    d.seg_pts.push(x)
+    d.seg_pts.push(y)
+    d.cur_x = x
+    d.cur_y = y
+}
+
+pub fn curve_to(mut d: Drawing, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
+    d.seg_kind.push(2)
+    d.seg_pts.push(x1)
+    d.seg_pts.push(y1)
+    d.seg_pts.push(x2)
+    d.seg_pts.push(y2)
+    d.seg_pts.push(x3)
+    d.seg_pts.push(y3)
+    d.cur_x = x3
+    d.cur_y = y3
+}
+
+fn stroke_seg(mut b: CairoBuffer, d: Drawing, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let dist = std.f64.pow((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0), 0.5)
+    let steps = if dist < 1.0 { 1i64 } else { std.f64.ceil(dist * 2.0).to_i64() }
+    let i = 0i64
+    while i <= steps {
+        let t = i.to_f64() / steps.to_f64()
+        stamp(mut b, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, d.line_width / 2.0, d.r, d.g, d.b, d.a)
+        i = i + 1
+    }
+}
+
+fn bezier(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+/// cairo_stroke over recorded segments; subpath restarts at each move_to.
+pub fn stroke(mut b: CairoBuffer, d: Drawing) {
+    let px = 0.0
+    let py = 0.0
+    let i = 0u64
+    let pi = 0u64
+    let started = false
+    while i < d.seg_kind.len() {
+        let kind = d.seg_kind[i]
+        if kind == 0 {
+            px = d.seg_pts[pi]
+            py = d.seg_pts[pi + 1]
+            pi = pi + 2
+            started = true
+        } else if kind == 1 {
+            let nx = d.seg_pts[pi]
+            let ny = d.seg_pts[pi + 1]
+            pi = pi + 2
+            if started {
+                stroke_seg(mut b, d, px, py, nx, ny)
+            }
+            px = nx
+            py = ny
+            started = true
+        } else {
+            let x1 = d.seg_pts[pi]
+            let y1 = d.seg_pts[pi + 1]
+            let x2 = d.seg_pts[pi + 2]
+            let y2 = d.seg_pts[pi + 3]
+            let x3 = d.seg_pts[pi + 4]
+            let y3 = d.seg_pts[pi + 5]
+            pi = pi + 6
+            let steps = 200i64
+            let s = 0i64
+            while s <= steps {
+                let t = s.to_f64() / steps.to_f64()
+                stamp(mut b, bezier(px, x1, x2, x3, t), bezier(py, y1, y2, y3, t), d.line_width / 2.0, d.r, d.g, d.b, d.a)
+                s = s + 1
+            }
+            px = x3
+            py = y3
+            started = true
+        }
+        i = i + 1
+    }
+}
+
+/// main()'s drawing reproduced exactly (256x256 canvas).
+pub fn sample_drawing(mut b: CairoBuffer) -> bool {
+    let d = new_drawing()
+    set_source_rgb(mut d, 1.0, 1.0, 1.0)
+    paint(mut b, 1.0, 1.0, 1.0)
+    set_source_rgb(mut d, 0.0, 0.0, 0.0)
+    let x = 25.6
+    let y = 128.0
+    let x1 = 102.4
+    let y1 = 230.4
+    let x2 = 153.6
+    let y2 = 25.6
+    let x3 = 230.4
+    let y3 = 128.0
+    move_to(mut d, x, y)
+    curve_to(mut d, x1, y1, x2, y2, x3, y3)
+    set_line_width(mut d, 10.0)
+    stroke(mut b, d)
+    set_source_rgba(mut d, 1.0, 0.2, 0.2, 0.6)
+    set_line_width(mut d, 6.0)
+    move_to(mut d, x, y)
+    line_to(mut d, x1, y1)
+    move_to(mut d, x2, y2)
+    line_to(mut d, x3, y3)
+    stroke(mut b, d)
+    true
+}
+
+pub fn destroy_buffer(mut b: CairoBuffer) {
+    b.destroyed = true
+    b.pixels = std.Vec.new()
+}
+
+test "cairo-buffer: access flags, paint, bezier+line strokes" {
+    provide { std.os.Libc } {
+        let (ok, b) = create_cairo_buffer(256, 256)
+        assert ok && b.pixels.len() == 65536
+        let (bad, _) = create_cairo_buffer(0, 10)
+        assert !bad
+        let (rok, fmt, stride) = begin_data_ptr_access(b, ACCESS_READ)
+        assert rok && fmt == FORMAT_ARGB8888 && stride == 1024
+        assert !begin_data_ptr_access(b, ACCESS_WRITE).0
+        assert sample_drawing(mut b)
+        // corners remain the white paint
+        assert pixel_at(b, 0, 0) == 0xffffffffu32
+        assert pixel_at(b, 255, 255) == 0xffffffffu32
+        // curve start (25.6,128) stroked black then red-tinted line overlay
+        let start = pixel_at(b, 26, 128)
+        assert start != 0xffffffffu32
+        // count non-white texels: strokes drew something substantial
+        let n = 0u64
+        for px in b.pixels.view_of() {
+            if px != 0xffffffffu32 {
+                n = n + 1
+            }
+        }
+        assert n > 1000
+        // scene-buffer placement used by main: wlr_scene buffer at (50,50)
+        let s = wlood.types.scene.wlr_scene.create_scene(0u32)
+        let root = s.root
+        let copy: Vec<u32> = b.pixels.clone()
+        let node = wlood.types.scene.wlr_scene.add_buffer(mut s, root, SCENE_X, SCENE_Y, move copy, 256, 256, 0.0)
+        let (nx, ny) = wlood.types.scene.wlr_scene.abs_pos(s, node)
+        assert nx == 50 && ny == 50
+        destroy_buffer(mut b)
+        assert b.destroyed && !begin_data_ptr_access(b, ACCESS_READ).0
+    }
+}

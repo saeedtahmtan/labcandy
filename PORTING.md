@@ -39,17 +39,17 @@ glue modules are marked `extra`.
 | `backend/x11/backend.c` | `backend/x11/backend.blood` | converted (sub-agent): X11 backend create/start, extension probing, keymap acquisition, dispatch loop |
 | `backend/x11/input_device.c` | `backend/x11/input_device.blood` | converted (sub-agent): key/button/axis/motion/touch translation from X events |
 | `backend/x11/output.c` | `backend/x11/output.blood` | converted (sub-agent): X11 output create/test/commit (Present/SHM paths), cursor pictures |
-| `examples/cairo-buffer.c` | `examples/cairo-buffer.blood` | pending |
-| `examples/cat.c` | `examples/cat.blood` | pending |
-| `examples/embedded.c` | `examples/embedded.blood` | pending |
-| `examples/output-layers.c` | `examples/output-layers.blood` | pending |
-| `examples/output-layout.c` | `examples/output-layout.blood` | pending |
-| `examples/pointer.c` | `examples/pointer.blood` | pending |
-| `examples/rotation.c` | `examples/rotation.blood` | pending |
-| `examples/scene-graph.c` | `examples/scene-graph.blood` | pending |
-| `examples/simple.c` | `examples/simple.blood` | pending |
-| `examples/tablet.c` | `examples/tablet.blood` | pending |
-| `examples/touch.c` | `examples/touch.blood` | pending |
+| `examples/cairo-buffer.c` | `examples/cairo-buffer.blood` | converted (parallel batch): cairo-buffer example logic over ported modules |
+| `examples/cat.c` | `examples/cat.blood` | converted (parallel batch): cat example logic over ported modules |
+| `examples/embedded.c` | `examples/embedded.blood` | converted (parallel batch): embedded example logic over ported modules |
+| `examples/output-layers.c` | `examples/output-layers.blood` | converted (parallel batch): output-layers example logic over ported modules |
+| `examples/output-layout.c` | `examples/output-layout.blood` | converted (parallel batch): output-layout example logic over ported modules |
+| `examples/pointer.c` | `examples/pointer.blood` | converted (parallel batch): pointer example logic over ported modules |
+| `examples/rotation.c` | `examples/rotation.blood` | converted (parallel batch): rotation example logic over ported modules |
+| `examples/scene-graph.c` | `examples/scene-graph.blood` | converted (parallel batch): scene-graph example logic over ported modules |
+| `examples/simple.c` | `examples/simple.blood` | converted (parallel batch): simple example logic over ported modules |
+| `examples/tablet.c` | `examples/tablet.blood` | converted (parallel batch): tablet example logic over ported modules |
+| `examples/touch.c` | `examples/touch.blood` | converted (parallel batch): touch example logic over ported modules |
 | `render/allocator/allocator.c` | `render/allocator/allocator.blood` | converted: allocator kinds/caps, shm dispatch, autocreate selection order (DRM reopen pending backend/drm) |
 | `render/allocator/drm_dumb.c` | `render/allocator/drm_dumb.blood` | converted: dumb buffer create/prime-fd via libdrm shim (RAM copy synced by callers) |
 | `render/allocator/gbm.c` | `render/allocator/gbm.blood` | converted: GBM device/bo create via dlopen shim, dmabuf attrs from bo 0-plane |
@@ -57,8 +57,8 @@ glue modules are marked `extra`.
 | `render/allocator/udmabuf.c` | `render/allocator/udmabuf.blood` | converted: memfd-backed udmabuf buffers answering get_shm+get_dmabuf |
 | `render/color.c` | `render/color.blood` | converted: inverse EOTF evals, LUT/matrix/pipeline transforms + compose, primaries to XYZ |
 | `render/color_fallback.c` | `render/color_fallback.blood` | converted: LCMS2-disabled ICC init failure (logs ERROR) |
-| `render/color_lcms2.c` | `render/color_lcms2.blood` | pending |
-| `render/dmabuf.c` | `render/dmabuf.blood` | pending |
+| `render/color_lcms2.c` | `render/color_lcms2.blood` | converted: linear-to-ICC transform via direct ICC profile parse (validation gates mirror lcms2 errors, primaries matrix eval) |
+| `render/dmabuf.c` | `render/dmabuf.blood` | converted: dmabuf attrs finish (close plane fds) and copy (F_DUPFD_CLOEXEC with failure cleanup) |
 | `render/dmabuf_fallback.c` | `render/dmabuf_fallback.blood` | converted: sync_file import/export unavailable stubs with C log messages |
 | `render/dmabuf_linux.c` | `render/dmabuf_linux.blood` | converted: kernel>=5.20 sync_file availability check, import/export via shim ioctls |
 | `render/drm_format_set.c` | `render/drm_format_set.blood` | converted: format/set add/remove/copy/intersect/union |
@@ -85,25 +85,25 @@ glue modules are marked `extra`.
 | `render/vulkan/vulkan.c` | `render/vulkan/vulkan.blood` | converted (sub-agent): Vulkan instance/device selection via dlopen shim |
 | `render/wlr_renderer.c` | `render/wlr_renderer.blood` | converted: renderer dispatch + pixman create/formats (buffer-pass pending types/wlr_buffer) |
 | `render/wlr_texture.c` | `render/wlr_texture.blood` | converted: texture wrapper, src-box/data-offset helpers, pixman read_pixels/from_pixels (gles/vulkan impls pending their files) |
-| `test/bench_render_pass.c` | `test/bench_render_pass.blood` | pending |
-| `test/bench_scene.c` | `test/bench_scene.blood` | pending |
-| `test/test_box.c` | `test/test_box.blood` | pending |
-| `test/test_scene.c` | `test/test_scene.blood` | pending |
-| `test/test_vulkan_stage_buffer.c` | `test/test_vulkan_stage_buffer.blood` | pending |
-| `tinywl/tinywl.c` | `tinywl/tinywl.blood` | pending |
+| `test/bench_render_pass.c` | `test/bench_render_pass.blood` | converted (parallel batch): bench_render_pass test/bench port |
+| `test/bench_scene.c` | `test/bench_scene.blood` | converted (parallel batch): bench_scene test/bench port |
+| `test/test_box.c` | `test/test_box.blood` | converted (parallel batch): test_box test/bench port |
+| `test/test_scene.c` | `test/test_scene.blood` | converted (parallel batch): test_scene test/bench port |
+| `test/test_vulkan_stage_buffer.c` | `test/test_vulkan_stage_buffer.blood` | converted (parallel batch): test_vulkan_stage_buffer test/bench port |
+| `tinywl/tinywl.c` | `tinywl/tinywl.blood` | converted: reference compositor model (focus/keybindings, grab move/resize, cursor modes, output/toplevel/popup lifecycle, startup sequence) |
 | `types/buffer/buffer.c` | `types/buffer/buffer.blood` | converted: lock/drop/destroy deferral, data-ptr gating, release/destroy listener tokens, is_opaque, get_shm/dmabuf/format |
-| `types/buffer/client.c` | `types/buffer/client.blood` | pending |
+| `types/buffer/client.c` | `types/buffer/client.blood` | converted: client buffer wrapping source+texture, delegation gates, source/renderer destroy nulling, apply_damage lock gate |
 | `types/buffer/dmabuf.c` | `types/buffer/dmabuf.blood` | converted: dmabuf buffer create/drop, get_dmabuf plane gating |
 | `types/buffer/readonly_data.c` | `types/buffer/readonly_data.blood` | converted: readonly data buffer (owned copy; drop always ok) |
-| `types/buffer/resource.c` | `types/buffer/resource.blood` | pending |
+| `types/buffer/resource.c` | `types/buffer/resource.blood` | converted: buffer resource interface registry, dedupe register, wl_buffer class gate, locked try_from_resource |
 | `types/data_device/wlr_data_device.c` | `types/data_device/wlr_data_device.blood` | converted: manager + per-seat selection (serial validation, superseded rejection, source lifecycle) |
 | `types/data_device/wlr_data_offer.c` | `types/data_device/wlr_data_offer.blood` | converted: offers from sources, receive gating, set_actions selection, finish |
 | `types/data_device/wlr_data_source.c` | `types/data_device/wlr_data_source.blood` | converted: source mime/actions/accepted/dnd hooks |
 | `types/data_device/wlr_drag.c` | `types/data_device/wlr_drag.blood` | converted: drag lifecycle, focus enter/leave/motion, dnd negotiation, drop/cancel |
-| `types/ext_image_capture_source_v1/base.c` | `types/ext_image_capture_source_v1/base.blood` | pending |
-| `types/ext_image_capture_source_v1/foreign_toplevel.c` | `types/ext_image_capture_source_v1/foreign_toplevel.blood` | pending |
-| `types/ext_image_capture_source_v1/output.c` | `types/ext_image_capture_source_v1/output.blood` | pending |
-| `types/ext_image_capture_source_v1/scene.c` | `types/ext_image_capture_source_v1/scene.blood` | pending |
+| `types/ext_image_capture_source_v1/base.c` | `types/ext_image_capture_source_v1/base.blood` | converted (parallel batch) |
+| `types/ext_image_capture_source_v1/foreign_toplevel.c` | `types/ext_image_capture_source_v1/foreign_toplevel.blood` | converted (parallel batch) |
+| `types/ext_image_capture_source_v1/output.c` | `types/ext_image_capture_source_v1/output.blood` | converted (parallel batch) |
+| `types/ext_image_capture_source_v1/scene.c` | `types/ext_image_capture_source_v1/scene.blood` | converted (parallel batch) |
 | `types/output/cursor.c` | `types/output/cursor.blood` | converted (sub-agent): cursor state, hardware/software cursor paths, render-cursor damage clipping |
 | `types/output/output.c` | `types/output/output.blood` | converted: full output state application/compare/commit/bind/present-deferred (sub-agent batch A) |
 | `types/output/render.c` | `types/output/render.blood` | converted (sub-agent): init_render caps, pick_format, acquire_empty_buffer, ensure_buffer, begin_render_pass |
@@ -125,22 +125,22 @@ glue modules are marked `extra`.
 | `types/tablet_v2/wlr_tablet_v2_tablet.c` | `types/tablet_v2/wlr_tablet_v2_tablet.blood` | converted (sub-agent): per-client tablet objects |
 | `types/tablet_v2/wlr_tablet_v2_tool.c` | `types/tablet_v2/wlr_tablet_v2_tool.blood` | converted (sub-agent): tool proximity/axes/buttons/frame batching/grabs |
 | `types/wlr_alpha_modifier_v1.c` | `types/wlr_alpha_modifier_v1.blood` | converted: multiplier pending->current synced state, opacity query |
-| `types/wlr_color_management_v1.c` | `types/wlr_color_management_v1.blood` | pending |
+| `types/wlr_color_management_v1.c` | `types/wlr_color_management_v1.blood` | converted (parallel batch) |
 | `types/wlr_color_representation_v1.c` | `types/wlr_color_representation_v1.blood` | converted: supported alpha/coeffs-range validation, synced pending/current state, commit pixel-format consistency checks |
 | `types/wlr_compositor.c` | `types/wlr_compositor.blood` | converted (core): surface state machine, finalize/damage-update/commit, opaque/input regions, frame callbacks (wire dispatch pending protocol layer) |
 | `types/wlr_content_type_v1.c` | `types/wlr_content_type_v1.blood` | converted: synced content-type state, duplicate rejection |
-| `types/wlr_cursor.c` | `types/wlr_cursor.blood` | pending |
+| `types/wlr_cursor.c` | `types/wlr_cursor.blood` | converted: cursor position/attach/mappings, warp+closest+absolute coords, output-transform remap incl. tablet NaN axes, image state, xcursor animation, layout-change reclaim |
 | `types/wlr_cursor_shape_v1.c` | `types/wlr_cursor_shape_v1.blood` | converted: shape devices per pointer/tablet tool, set_shape validation v1 1..16, request event records |
 | `types/wlr_damage_ring.c` | `types/wlr_damage_ring.blood` | converted: DamageRing accumulate/commit on util/region algebra, tested |
 | `types/wlr_data_control_v1.c` | `types/wlr_data_control_v1.blood` | converted: control sources wrapping clipboard/primary sources, offer finalize rules, device offer sync, destroy cascade |
 | `types/wlr_drm.c` | `types/wlr_drm.blood` | converted: legacy wl_drm (authenticate, flink rejected, prime buffer wrap) |
 | `types/wlr_drm_lease_v1.c` | `types/wlr_drm_lease_v1.blood` | converted: lease request/submit/grant/revoke lifecycle over libdrm lease shim |
 | `types/wlr_export_dmabuf_v1.c` | `types/wlr_export_dmabuf_v1.blood` | converted: capture frames with frame/object/ready events, cancel on non-dmabuf |
-| `types/wlr_ext_background_effect_v1.c` | `types/wlr_ext_background_effect_v1.blood` | pending |
-| `types/wlr_ext_data_control_v1.c` | `types/wlr_ext_data_control_v1.blood` | pending |
+| `types/wlr_ext_background_effect_v1.c` | `types/wlr_ext_background_effect_v1.blood` | converted (parallel batch) |
+| `types/wlr_ext_data_control_v1.c` | `types/wlr_ext_data_control_v1.blood` | converted (parallel batch) |
 | `types/wlr_ext_foreign_toplevel_list_v1.c` | `types/wlr_ext_foreign_toplevel_list_v1.blood` | converted (sub-agent): identifier batching, update_string change detection |
-| `types/wlr_ext_image_copy_capture_v1.c` | `types/wlr_ext_image_copy_capture_v1.blood` | pending |
-| `types/wlr_ext_workspace_v1.c` | `types/wlr_ext_workspace_v1.blood` | pending |
+| `types/wlr_ext_image_copy_capture_v1.c` | `types/wlr_ext_image_copy_capture_v1.blood` | converted (parallel batch) |
+| `types/wlr_ext_workspace_v1.c` | `types/wlr_ext_workspace_v1.blood` | converted (parallel batch) |
 | `types/wlr_fixes.c` | `types/wlr_fixes.blood` | converted: wl_fixes create/bind/destroy_registry records (v1 gate) |
 | `types/wlr_foreign_toplevel_management_v1.c` | `types/wlr_foreign_toplevel_management_v1.blood` | converted (sub-agent): toplevel handles/states/outputs, request records, parent/destroy rules |
 | `types/wlr_fractional_scale_v1.c` | `types/wlr_fractional_scale_v1.blood` | converted: per-surface preferred scale (v120), notify dedupe, destroy on surface loss |
@@ -148,7 +148,7 @@ glue modules are marked `extra`.
 | `types/wlr_idle_inhibit_v1.c` | `types/wlr_idle_inhibit_v1.blood` | converted: inhibitor create/destroy/surface-destroy, global inhibited query |
 | `types/wlr_idle_notify_v1.c` | `types/wlr_idle_notify_v1.blood` | converted: per-seat idle deadlines, inhibited/obeying semantics, tick-driven records |
 | `types/wlr_input_device.c` | `types/wlr_input_device.blood` | converted (sub-agent): canonical input device base (seat seam documented) |
-| `types/wlr_input_method_v2.c` | `types/wlr_input_method_v2.blood` | pending |
+| `types/wlr_input_method_v2.c` | `types/wlr_input_method_v2.blood` | converted (parallel batch): commit serials with pending reset on mismatch, popups/grab lifecycle |
 | `types/wlr_keyboard.c` | `types/wlr_keyboard.blood` | converted: keyboard over libxkbcommon shim (keymap set/dump/shm fd, key/modifier/led updates, repeat info, keysym pointer helpers) |
 | `types/wlr_keyboard_group.c` | `types/wlr_keyboard_group.blood` | converted: device grouping, key dedupe counting, modifiers/keymap/repeat sync, enter/leave refresh |
 | `types/wlr_keyboard_shortcuts_inhibit_v1.c` | `types/wlr_keyboard_shortcuts_inhibit_v1.blood` | converted: focus-gated inhibitor create, focus-loss deactivation, destroy |
@@ -157,7 +157,7 @@ glue modules are marked `extra`.
 | `types/wlr_linux_drm_syncobj_v1.c` | `types/wlr_linux_drm_syncobj_v1.blood` | converted: per-surface acquire/release point synced state, client-commit validation (NO_BUFFER/NO_ACQUIRE/NO_RELEASE/CONFLICTING), commit locking |
 | `types/wlr_output_layer.c` | `types/wlr_output_layer.blood` | converted (sub-agent): output layers commit/reorder/damage/feedback records |
 | `types/wlr_output_layout.c` | `types/wlr_output_layout.blood` | converted: reconfigure auto-placement, contains/intersects/output_at/coords/closest_point/get_box/center/adjacent/farthest |
-| `types/wlr_output_management_v1.c` | `types/wlr_output_management_v1.blood` | pending |
+| `types/wlr_output_management_v1.c` | `types/wlr_output_management_v1.blood` | converted (parallel batch) |
 | `types/wlr_output_power_management_v1.c` | `types/wlr_output_power_management_v1.blood` | converted: per-output power objects, mode send on create/commit, set_mode validation + events, failed on destroy |
 | `types/wlr_output_swapchain_manager.c` | `types/wlr_output_swapchain_manager.blood` | converted: prepare explicit-then-implicit retry, reuse decisions, apply/finish swapchain records |
 | `types/wlr_pointer.c` | `types/wlr_pointer.blood` | converted (sub-agent): pointer device records, button set dedupe (util/set), finish releases |
@@ -189,7 +189,7 @@ glue modules are marked `extra`.
 | `types/wlr_xcursor_manager.c` | `types/wlr_xcursor_manager.blood` | converted: per-scale theme cache over wlr_xcursor themes |
 | `types/wlr_xdg_activation_v1.c` | `types/wlr_xdg_activation_v1.blood` | converted: token pool with deadlines, serial/focus validation, activate consumption |
 | `types/wlr_xdg_decoration_v1.c` | `types/wlr_xdg_decoration_v1.blood` | converted: requested/scheduled/pending modes with configure-list ack pruning |
-| `types/wlr_xdg_dialog_v1.c` | `types/wlr_xdg_dialog_v1.blood` | pending |
+| `types/wlr_xdg_dialog_v1.c` | `types/wlr_xdg_dialog_v1.blood` | converted (parallel batch) |
 | `types/wlr_xdg_foreign_registry.c` | `types/wlr_xdg_foreign_registry.blood` | converted: exported handle registry with token generation + collision retry + size-gated lookup |
 | `types/wlr_xdg_foreign_v1.c` | `types/wlr_xdg_foreign_v1.blood` | converted: exporter/importer by handle, inert unknown imports, set_parent_of children tracking, destroyed propagation |
 | `types/wlr_xdg_foreign_v2.c` | `types/wlr_xdg_foreign_v2.blood` | converted: like v1 with immediate destroyed on unknown-handle import |
@@ -199,7 +199,7 @@ glue modules are marked `extra`.
 | `types/wlr_xdg_toplevel_tag_v1.c` | `types/wlr_xdg_toplevel_tag_v1.blood` | converted: per-toplevel tag/description state |
 | `types/xdg_shell/wlr_xdg_popup.c` | `types/xdg_shell/wlr_xdg_popup.blood` | converted (sub-agent): popup state, positioner geometry, grab records, reposition |
 | `types/xdg_shell/wlr_xdg_positioner.c` | `types/xdg_shell/wlr_xdg_positioner.blood` | converted (sub-agent): validated setters, anchor/gravity geometry, flip/slide/resize unconstrain |
-| `types/xdg_shell/wlr_xdg_shell.c` | `types/xdg_shell/wlr_xdg_shell.blood` | pending |
+| `types/xdg_shell/wlr_xdg_shell.c` | `types/xdg_shell/wlr_xdg_shell.blood` | converted: xdg_wm_base manager, version clamp 7, ping/pong serial+timer, defunct-surfaces destroy error, client destroy cascade |
 | `types/xdg_shell/wlr_xdg_surface.c` | `types/xdg_shell/wlr_xdg_surface.blood` | converted (sub-agent): role/configure serials/ack pruning/geometry/popup tree ops |
 | `types/xdg_shell/wlr_xdg_toplevel.c` | `types/xdg_shell/wlr_xdg_toplevel.blood` | converted (sub-agent): toplevel state, request handlers, configure send with version gating, bounds |
 | `util/addon.c` | `util/addon.blood` | converted: addon set by (owner,impl) key |
@@ -222,15 +222,15 @@ glue modules are marked `extra`.
 | `util/version.c` | `util/version.blood` | converted: 0.21.0-dev getters |
 | `xcursor/wlr_xcursor.c` | `xcursor/wlr_xcursor.blood` | converted: theme manager (default fallback from cursor_data, legacy alias fallbacks, frame animation, resize names, image buffers) |
 | `xcursor/xcursor.c` | `xcursor/xcursor.blood` | converted: XCursor parser (best-size frames), library path, index.theme Inherits, recursive theme loading |
-| `xwayland/selection/dnd.c` | `xwayland/selection/dnd.blood` | pending |
-| `xwayland/selection/incoming.c` | `xwayland/selection/incoming.blood` | pending |
-| `xwayland/selection/outgoing.c` | `xwayland/selection/outgoing.blood` | pending |
-| `xwayland/selection/selection.c` | `xwayland/selection/selection.blood` | pending |
-| `xwayland/server.c` | `xwayland/server.blood` | pending |
-| `xwayland/shell.c` | `xwayland/shell.blood` | pending |
-| `xwayland/sockets.c` | `xwayland/sockets.blood` | pending |
-| `xwayland/xwayland.c` | `xwayland/xwayland.blood` | pending |
-| `xwayland/xwm.c` | `xwayland/xwm.blood` | pending |
+| `xwayland/selection/dnd.c` | `xwayland/selection/dnd.blood` | converted (parallel batch) |
+| `xwayland/selection/incoming.c` | `xwayland/selection/incoming.blood` | converted (parallel batch) |
+| `xwayland/selection/outgoing.c` | `xwayland/selection/outgoing.blood` | converted (parallel batch) |
+| `xwayland/selection/selection.c` | `xwayland/selection/selection.blood` | converted (parallel batch) |
+| `xwayland/server.c` | `xwayland/server.blood` | converted (parallel batch) |
+| `xwayland/shell.c` | `xwayland/shell.blood` | converted (parallel batch) |
+| `xwayland/sockets.c` | `xwayland/sockets.blood` | converted (parallel batch) |
+| `xwayland/xwayland.c` | `xwayland/xwayland.blood` | converted (parallel batch) |
+| `xwayland/xwm.c` | `xwayland/xwm.blood` | converted (parallel batch) |
 
 | (extra) | `util/eventloop.blood` | foundation: unified PollBatch poll over backend+client fds |
 | (extra) | `xcursor/cursor_data.blood` | embedded fallback cursor bitmaps converted from include/xcursor/cursor_data.h |

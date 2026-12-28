@@ -1,0 +1,120 @@
+/// Converted from wlroots `examples/touch.c`: draws the cat
+/// texture centered on each active touch point. Down inserts
+/// a point (head of list in C), motion updates it, up and
+/// cancel both remove it (first match). Draw position is
+/// (int)(x*out_w) - tex_w/2, (int)(y*out_h) - tex_h/2.
+namespace wlood.examples.touch
+
+pub const KEY_ESCAPE: i64 = 0xff1b
+
+@derive(Copy)
+pub struct TouchPoint {
+    pub touch_id: i64,
+    pub x: f64,
+    pub y: f64,
+}
+
+pub struct TouchState {
+    pub points: Vec<TouchPoint>,
+    pub devices: u64,
+    pub terminated: bool,
+}
+
+pub fn new_state() -> TouchState {
+    TouchState { points: std.Vec.new(), devices: 0, terminated: false }
+}
+
+pub fn new_touch_device(mut s: TouchState) -> u64 {
+    s.devices = s.devices + 1
+    s.devices
+}
+
+fn remove_point(mut s: TouchState, touch_id: i64) -> bool {
+    let kept: Vec<TouchPoint> = std.Vec.new()
+    let removed = false
+    for p in s.points.view_of() {
+        if p.touch_id == touch_id && !removed {
+            removed = true
+        } else {
+            kept.push(p)
+        }
+    }
+    s.points = kept
+    removed
+}
+
+pub fn touch_down(mut s: TouchState, touch_id: i64, x: f64, y: f64) {
+    // C wl_list_insert puts the new point at the head.
+    let next: Vec<TouchPoint> = std.Vec.new()
+    next.push(TouchPoint { touch_id, x, y })
+    for p in s.points.view_of() {
+        next.push(p)
+    }
+    s.points = next
+}
+
+pub fn touch_up(mut s: TouchState, touch_id: i64) -> bool {
+    remove_point(mut s, touch_id)
+}
+
+pub fn touch_cancel(mut s: TouchState, touch_id: i64) -> bool {
+    remove_point(mut s, touch_id)
+}
+
+pub fn touch_motion(mut s: TouchState, touch_id: i64, x: f64, y: f64) -> bool {
+    let found = false
+    let i = 0u64
+    while i < s.points.len() {
+        if s.points[i].touch_id == touch_id && !found {
+            s.points[i].x = x
+            s.points[i].y = y
+            found = true
+        }
+        i = i + 1
+    }
+    found
+}
+
+/// Draw origin of the texture centered on a point.
+pub fn point_draw_pos(p: TouchPoint, out_w: i64, out_h: i64, tex_w: i64, tex_h: i64) -> (i64, i64) {
+    ((p.x * out_w.to_f64()).to_i64() - tex_w / 2, (p.y * out_h.to_f64()).to_i64() - tex_h / 2)
+}
+
+pub fn frame_positions(s: TouchState, out_w: i64, out_h: i64, tex_w: i64, tex_h: i64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = std.Vec.new()
+    for p in s.points.view_of() {
+        out.push(point_draw_pos(p, out_w, out_h, tex_w, tex_h))
+    }
+    out
+}
+
+pub fn key_event(mut s: TouchState, keysym: i64) {
+    if keysym == KEY_ESCAPE {
+        s.terminated = true
+    }
+}
+
+test "touch: down/motion/up/cancel lifecycle + draw positions" {
+    provide { std.os.Libc } {
+        let s = new_state()
+        assert new_touch_device(mut s) == 1
+        touch_down(mut s, 7, 0.5, 0.25)
+        touch_down(mut s, 9, 0.0, 1.0)
+        // head insertion: newest first
+        assert s.points.len() == 2 && s.points[0].touch_id == 9 && s.points[1].touch_id == 7
+        let pos = frame_positions(s, 1920, 1080, 128, 128)
+        assert pos.len() == 2
+        assert pos[0].0 == -64 && pos[0].1 == 1080 - 64
+        assert pos[1].0 == 960 - 64 && pos[1].1 == 270 - 64
+        assert touch_motion(mut s, 7, 0.25, 0.5)
+        assert !touch_motion(mut s, 42, 0.0, 0.0)
+        let pos2 = frame_positions(s, 1920, 1080, 128, 128)
+        assert pos2[1].0 == 480 - 64 && pos2[1].1 == 540 - 64
+        assert touch_up(mut s, 9)
+        assert !touch_up(mut s, 9)
+        assert touch_cancel(mut s, 7)
+        assert s.points.len() == 0
+        key_event(mut s, KEY_ESCAPE)
+        assert s.terminated
+    }
+}

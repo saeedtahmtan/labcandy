@@ -1,0 +1,212 @@
+/// Converted from wlroots `examples/pointer.c`: cursor
+/// state machine. Relative motion moves the cursor, absolute
+/// motion sets cur_x/cur_y and warps; button press colors
+/// clear color red-ish (red[button%3]=1 over 0.25 grey),
+/// release restores default; axis scroll nudges default RGB
+/// by -/+0.05 clamped 0..1 and copies to clear; touch points
+/// warp the cursor to their centroid (touch_cancel is a TODO
+/// log in C and intentionally does nothing here too);
+/// tablet axis warps only when both X and Y updated.
+namespace wlood.examples.pointer
+
+pub const KEY_ESCAPE: i64 = 0xff1b
+pub const AXIS_X: u64 = 1
+pub const AXIS_Y: u64 = 2
+
+@derive(Copy)
+pub struct TouchPoint {
+    pub touch_id: i64,
+    pub x: f64,
+    pub y: f64,
+}
+
+pub struct SampleState {
+    pub cur_x: f64,
+    pub cur_y: f64,
+    pub cursor_x: f64,
+    pub cursor_y: f64,
+    pub def_r: f64,
+    pub def_g: f64,
+    pub def_b: f64,
+    pub def_a: f64,
+    pub clear_r: f64,
+    pub clear_g: f64,
+    pub clear_b: f64,
+    pub clear_a: f64,
+    pub touch_points: Vec<TouchPoint>,
+    pub terminated: bool,
+}
+
+pub fn new_state() -> SampleState {
+    SampleState {
+        cur_x: 0.0, cur_y: 0.0, cursor_x: 0.0, cursor_y: 0.0,
+        def_r: 0.25, def_g: 0.25, def_b: 0.25, def_a: 1.0,
+        clear_r: 0.25, clear_g: 0.25, clear_b: 0.25, clear_a: 1.0,
+        touch_points: std.Vec.new(), terminated: false,
+    }
+}
+
+fn clamp01(v: f64) -> f64 {
+    if v > 1.0 { 1.0 } else if v < 0.0 { 0.0 } else { v }
+}
+
+pub fn cursor_motion(mut s: SampleState, dx: f64, dy: f64) {
+    s.cursor_x = s.cursor_x + dx
+    s.cursor_y = s.cursor_y + dy
+}
+
+pub fn cursor_motion_absolute(mut s: SampleState, x: f64, y: f64) {
+    s.cur_x = x
+    s.cur_y = y
+    s.cursor_x = x
+    s.cursor_y = y
+}
+
+/// handle_cursor_button.
+pub fn cursor_button(mut s: SampleState, button: u64, released: bool) {
+    if released {
+        s.clear_r = s.def_r
+        s.clear_g = s.def_g
+        s.clear_b = s.def_b
+        s.clear_a = s.def_a
+        return
+    }
+    s.clear_r = 0.25
+    s.clear_g = 0.25
+    s.clear_b = 0.25
+    s.clear_a = 1.0
+    let ch = button % 3
+    if ch == 0 {
+        s.clear_r = 1.0
+    } else if ch == 1 {
+        s.clear_g = 1.0
+    } else {
+        s.clear_b = 1.0
+    }
+}
+
+/// handle_cursor_axis: delta>0 darkens, else lightens.
+pub fn cursor_axis(mut s: SampleState, delta: f64) {
+    let step = if delta > 0.0 { -0.05 } else { 0.05 }
+    s.def_r = clamp01(s.def_r + step)
+    s.def_g = clamp01(s.def_g + step)
+    s.def_b = clamp01(s.def_b + step)
+    s.clear_r = s.def_r
+    s.clear_g = s.def_g
+    s.clear_b = s.def_b
+    s.clear_a = s.def_a
+}
+
+/// warp_to_touch: centroid of active touch points.
+pub fn warp_to_touch(s: SampleState) -> (bool, f64, f64) {
+    if s.touch_points.len() == 0 {
+        return (false, 0.0, 0.0)
+    }
+    let sx = 0.0
+    let sy = 0.0
+    for p in s.touch_points.view_of() {
+        sx = sx + p.x
+        sy = sy + p.y
+    }
+    let n = s.touch_points.len().to_f64()
+    (true, sx / n, sy / n)
+}
+
+pub fn touch_down(mut s: SampleState, touch_id: i64, x: f64, y: f64) -> (bool, f64, f64) {
+    s.touch_points.push(TouchPoint { touch_id, x, y })
+    warp_to_touch(s)
+}
+
+pub fn touch_motion(mut s: SampleState, touch_id: i64, x: f64, y: f64) -> (bool, f64, f64) {
+    let i = 0u64
+    while i < s.touch_points.len() {
+        if s.touch_points[i].touch_id == touch_id {
+            s.touch_points[i].x = x
+            s.touch_points[i].y = y
+        }
+        i = i + 1
+    }
+    warp_to_touch(s)
+}
+
+pub fn touch_up(mut s: SampleState, touch_id: i64) -> (bool, f64, f64) {
+    let kept: Vec<TouchPoint> = std.Vec.new()
+    let mut_done = false
+    for p in s.touch_points.view_of() {
+        if p.touch_id == touch_id && !mut_done {
+            mut_done = true
+        } else {
+            kept.push(p)
+        }
+    }
+    s.touch_points = kept
+    warp_to_touch(s)
+}
+
+/// C handle_touch_cancel only logs TODO: no state change.
+pub fn touch_cancel(mut s: SampleState, touch_id: i64) {
+    let _unused = touch_id
+    let _n = s.touch_points.len()
+}
+
+/// handle_tablet_tool_axis: warp only when X and Y both updated.
+pub fn tablet_tool_axis(mut s: SampleState, updated_axes: u64, x: f64, y: f64) -> bool {
+    if (updated_axes & AXIS_X) != 0 && (updated_axes & AXIS_Y) != 0 {
+        s.cursor_x = x
+        s.cursor_y = y
+        return true
+    }
+    false
+}
+
+pub fn key_event(mut s: SampleState, keysym: i64) {
+    if keysym == KEY_ESCAPE {
+        s.terminated = true
+    }
+}
+
+test "pointer: motion, button/axis colors, touch centroid, tablet gate" {
+    provide { std.os.Libc } {
+        let s = new_state()
+        cursor_motion(mut s, 10.0, -4.0)
+        assert s.cursor_x == 10.0 && s.cursor_y == -4.0
+        cursor_motion_absolute(mut s, 100.0, 50.0)
+        assert s.cur_x == 100.0 && s.cursor_x == 100.0 && s.cursor_y == 50.0
+        // button 272%3==2 -> blue channel hot
+        cursor_button(mut s, 272, false)
+        assert s.clear_b == 1.0 && s.clear_r == 0.25 && s.clear_g == 0.25
+        cursor_button(mut s, 273, true)
+        assert s.clear_b == 0.25
+        // axis up (delta<0) lightens all RGB by 0.05; clamps at 1
+        cursor_axis(mut s, -1.0)
+        assert s.def_r > 0.29 && s.def_r < 0.31 && s.clear_r == s.def_r
+        cursor_axis(mut s, 5.0)
+        assert s.def_r > 0.24 && s.def_r < 0.26
+        let i = 0u64
+        while i < 30 {
+            cursor_axis(mut s, -1.0)
+            i = i + 1
+        }
+        assert s.def_r == 1.0 && s.def_g == 1.0 && s.def_b == 1.0
+        // touch centroid warp chain
+        let (h1, cx1, cy1) = touch_down(mut s, 1, 100.0, 200.0)
+        assert h1 && cx1 == 100.0 && cy1 == 200.0
+        let (h2, cx2, cy2) = touch_down(mut s, 2, 300.0, 400.0)
+        assert h2 && cx2 == 200.0 && cy2 == 300.0
+        let (h3, cx3, _) = touch_motion(mut s, 1, 200.0, 200.0)
+        assert h3 && cx3 == 250.0
+        touch_cancel(mut s, 1)
+        assert s.touch_points.len() == 2
+        let (h4, _, _) = touch_up(mut s, 2)
+        assert h4 && s.touch_points.len() == 1
+        let _gone = touch_up(mut s, 1)
+        assert !warp_to_touch(s).0
+        // tablet axis needs both axes
+        assert !tablet_tool_axis(mut s, AXIS_X, 9.0, 9.0)
+        assert s.cursor_x == 100.0
+        assert tablet_tool_axis(mut s, AXIS_X | AXIS_Y, 9.0, 8.0)
+        assert s.cursor_x == 9.0 && s.cursor_y == 8.0
+        key_event(mut s, KEY_ESCAPE)
+        assert s.terminated
+    }
+}

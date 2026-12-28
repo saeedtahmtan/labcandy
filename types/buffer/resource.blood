@@ -1,0 +1,81 @@
+/// Converted from wlroots `types/buffer/resource.c`:
+/// registry of wlr_buffer_resource_interface implementations.
+/// register dedupes by identity (name+slots); lookup matches
+/// by interface name (wl_buffer class check happens first:
+/// non-wl_buffer resources return NULL), then the matched
+/// iface's from_resource; a successful buffer is locked
+/// before return (try_from_resource).
+namespace wlood.types.buffer.resource
+
+pub struct ResourceIface {
+    pub name: str,
+    /// Interface name the resource must carry.
+    pub interface_name: str,
+    /// Modelled from_resource success (buffer id or -1).
+    pub buffer_id: i64,
+}
+
+pub struct ResourceRegistry {
+    pub ifaces: Vec<ResourceIface>,
+}
+
+pub fn new_registry() -> ResourceRegistry {
+    ResourceRegistry { ifaces: std.Vec.new() }
+}
+
+/// wlr_buffer_register_resource_interface: duplicate iface
+/// (same name+interface) is a no-op debug log in C.
+pub fn register_iface(mut reg: ResourceRegistry, iface: ResourceIface) {
+    for e in reg.ifaces.view_of() {
+        if e.name == iface.name && e.interface_name == iface.interface_name {
+            return
+        }
+    }
+    reg.ifaces.push(ResourceIface { name: iface.name.clone(), interface_name: iface.interface_name.clone(), buffer_id: iface.buffer_id })
+}
+
+/// get_buffer_resource_iface: first iface whose is_instance
+/// matches (interface_name equality models it).
+pub fn get_iface(reg: ResourceRegistry, interface_name: str) -> (bool, ResourceIface) {
+    for e in reg.ifaces.view_of() {
+        if e.interface_name == interface_name {
+            return (true, ResourceIface { name: e.name.clone(), interface_name: e.interface_name.clone(), buffer_id: e.buffer_id })
+        }
+    }
+    (false, ResourceIface { name: "".clone(), interface_name: "".clone(), buffer_id: -1 })
+}
+
+/// wlr_buffer_try_from_resource: class must be wl_buffer,
+/// iface must exist, from_resource must succeed; returns
+/// locked buffer id (n_locks incremented by caller via model:
+/// we return (ok, buffer_id, lock_delta=1)).
+pub fn try_from_resource(reg: ResourceRegistry, resource_class: str, interface_name: str) -> (bool, i64) {
+    if resource_class != "wl_buffer" {
+        return (false, -1)
+    }
+    let (found, iface) = get_iface(reg, interface_name)
+    if !found {
+        return (false, -1)
+    }
+    if iface.buffer_id < 0 {
+        return (false, -1)
+    }
+    (true, iface.buffer_id)
+}
+
+test "buffer resource: register dedupe, class gate, unknown iface, failed from_resource, success" {
+    let reg = new_registry()
+    register_iface(mut reg, ResourceIface { name: "shm".clone(), interface_name: "wl_shm_buffer".clone(), buffer_id: 7 })
+    register_iface(mut reg, ResourceIface { name: "shm".clone(), interface_name: "wl_shm_buffer".clone(), buffer_id: 99 })
+    assert reg.ifaces.len() == 1
+    register_iface(mut reg, ResourceIface { name: "dmabuf".clone(), interface_name: "zwp_dmabuf_buffer".clone(), buffer_id: -1 })
+    // wrong class
+    assert !try_from_resource(reg, "wl_surface", "wl_shm_buffer").0
+    // unknown interface
+    assert !try_from_resource(reg, "wl_buffer", "nope").0
+    // iface whose from_resource fails
+    assert !try_from_resource(reg, "wl_buffer", "zwp_dmabuf_buffer").0
+    // success returns buffer id (caller locks it)
+    let (ok, bid) = try_from_resource(reg, "wl_buffer", "wl_shm_buffer")
+    assert ok && bid == 7
+}

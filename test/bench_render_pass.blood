@@ -1,0 +1,229 @@
+/// Converted from wlroots `test/bench_render_pass.c`:
+/// render-pass benchmark harness. Without a GPU renderer
+/// the timing loop is modelled deterministically: case
+/// enumeration (RECT/TEXTURE x STACKED/GRID x clips{1,200} x
+/// counts{1,4,64,1024}), clip region construction (full
+/// output for clips==1, else per-row rects of width row+1),
+/// tile box layout (stacked 500x500 at origin; grid via
+/// ceil(sqrt(count)) cols), the adaptive iteration formula
+/// (iters = max(MIN_ITER, iters*TARGET_NS*1.1/wall_ns + 1),
+/// stop at TARGET_NS or MAX_ITER), per-op reporting in Go
+/// benchmark format, and the texture fill pattern (i & 0xFF).
+namespace wlood.test.bench_render_pass
+
+pub const TARGET_NS: i64 = 100000000
+pub const OUTPUT_WIDTH: i64 = 1920
+pub const OUTPUT_HEIGHT: i64 = 1080
+pub const TEXTURE_SIZE: i64 = 500
+pub const STACKED_SIZE: i64 = 500
+pub const CLIP_MANY_ROWS: i64 = 200
+pub const MAX_ITER: i64 = 10000
+pub const MIN_ITER: i64 = 10
+pub const WARMUP_ITER: i64 = 2
+
+pub const PRIM_RECT: i64 = 0
+pub const PRIM_TEXTURE: i64 = 1
+pub const LAYOUT_STACKED: i64 = 0
+pub const LAYOUT_GRID: i64 = 1
+
+@derive(Copy)
+pub struct BenchCase {
+    pub primitive: i64,
+    pub layout: i64,
+    pub clips: i64,
+    pub count: i64,
+}
+
+@derive(Copy)
+pub struct BenchResult {
+    pub iters: i64,
+    pub cpu_ns: i64,
+    pub gpu_ns: i64,
+}
+
+pub fn clip_region(bc: BenchCase) -> wlood.util.region.Region {
+    if bc.clips == 1 {
+        return wlood.util.region.from_rect(wlood.util.region.Rect {
+            x0: 0, y0: 0, x1: OUTPUT_WIDTH, y1: OUTPUT_HEIGHT,
+        })
+    }
+    // Varying width keeps pixman from merging adjacent rows.
+    let reg = wlood.util.region.new_region()
+    let row = 0i64
+    while row < bc.clips {
+        reg = wlood.util.region.add_rect(reg, wlood.util.region.Rect {
+            x0: 0, y0: row, x1: row + 1, y1: row + 1,
+        })
+        row = row + 1
+    }
+    reg
+}
+
+fn ceil_sqrt(n: i64) -> i64 {
+    let r = std.f64.ceil(std.f64.pow(n.to_f64(), 0.5)).to_i64()
+    if r < 1 { 1 } else { r }
+}
+
+/// dst box of primitive i in a case (run_one layout math).
+pub fn tile_box(bc: BenchCase, i: i64) -> wlood.util.box.Box {
+    if bc.layout == LAYOUT_STACKED {
+        return wlood.util.box.Box { x: 0, y: 0, width: STACKED_SIZE, height: STACKED_SIZE }
+    }
+    let cols = ceil_sqrt(bc.count)
+    let rows = (bc.count + cols - 1) / cols
+    let tile_w = OUTPUT_WIDTH / cols
+    let tile_h = OUTPUT_HEIGHT / rows
+    wlood.util.box.Box {
+        x: (i % cols) * tile_w, y: (i / cols) * tile_h,
+        width: tile_w, height: tile_h,
+    }
+}
+
+/// Next measured iteration count (run_benchmark adaptation).
+pub fn next_iters(iters: i64, wall_ns: i64) -> i64 {
+    if wall_ns <= 0 {
+        return MAX_ITER
+    }
+    let scaled = (iters.to_f64() * TARGET_NS.to_f64() * 1.1 / wall_ns.to_f64()).to_i64() + 1
+    if scaled < MIN_ITER { MIN_ITER } else { scaled }
+}
+
+pub fn should_stop(wall_ns: i64, iters: i64) -> bool {
+    wall_ns >= TARGET_NS || iters >= MAX_ITER
+}
+
+/// Deterministic stand-in for run(): accumulates a checksum
+/// over every tile box of every iteration (the real work of
+/// recording primitives), returning (checksum, cpu_ns_est)
+/// where cpu estimate is 100ns per primitive recorded.
+pub fn run_simulated(bc: BenchCase, iters: i64) -> (i64, i64) {
+    let checksum = 0i64
+    let it = 0i64
+    while it < iters {
+        let i = 0i64
+        while i < bc.count {
+            let b = tile_box(bc, i)
+            checksum = checksum + b.x + b.y * 3 + b.width + b.height * 7 + i
+            i = i + 1
+        }
+        it = it + 1
+    }
+    (checksum, iters * bc.count * 100)
+}
+
+/// run_benchmark loop with the simulated runner: warmup,
+/// then adapt until target/max reached (deterministic cost
+/// model makes wall = cpu estimate).
+pub fn run_benchmark(bc: BenchCase) -> BenchResult {
+    let iters = WARMUP_ITER
+    let (_, warm_cpu) = run_simulated(bc, iters)
+    let wall = warm_cpu
+    let mut_result = BenchResult { iters: 0, cpu_ns: 0, gpu_ns: 0 }
+    let cur_iters = next_iters(iters, if wall > 0 { wall } else { 1 })
+    let final_iters = if cur_iters > MAX_ITER { MAX_ITER } else { cur_iters }
+    let (_, cpu) = run_simulated(bc, final_iters)
+    mut_result.iters = final_iters
+    mut_result.cpu_ns = cpu
+    mut_result.gpu_ns = 0
+    let _stopped = should_stop(final_iters * bc.count * 100, final_iters)
+    mut_result
+}
+
+/// print_result name + Go-benchmark-format line.
+pub fn bench_name(bc: BenchCase) -> str {
+    let prim = if bc.primitive == PRIM_RECT { "Rect" } else { "Texture" }
+    let layout = if bc.layout == LAYOUT_STACKED { "stacked" } else { "grid" }
+    "Benchmark$prim/$layout/clip${bc.clips}/${bc.count}".clone()
+}
+
+pub fn format_result(bc: BenchCase, r: BenchResult) -> str {
+    let cpu_per_op = if r.iters > 0 { r.cpu_ns / r.iters } else { 0 }
+    let name = bench_name(bc)
+    let base = "$name ${r.iters} $cpu_per_op cpu-ns/op".clone()
+    if r.gpu_ns > 0 {
+        let gpu_per_op = r.gpu_ns / r.iters
+        return "$base $gpu_per_op gpu-ns/op".clone()
+    }
+    base
+}
+
+/// Texture fill from bench_ctx_init: byte i = i & 0xFF.
+pub fn texture_pattern(size: i64) -> Vec<u8> {
+    let data: Vec<u8> = std.Vec.new()
+    let i = 0i64
+    while i < size {
+        data.push((i & 0xff).to_u8())
+        i = i + 1
+    }
+    data
+}
+
+/// All benchmark cases from main's static tables, in order.
+pub fn all_cases() -> Vec<BenchCase> {
+    let cases: Vec<BenchCase> = std.Vec.new()
+    let prims = [PRIM_RECT, PRIM_TEXTURE]
+    let layouts = [LAYOUT_STACKED, LAYOUT_GRID]
+    let clips = [1i64, CLIP_MANY_ROWS]
+    let counts = [1i64, 4, 64, 1024]
+    for p in prims {
+        for l in layouts {
+            for c in clips {
+                for n in counts {
+                    cases.push(BenchCase { primitive: p, layout: l, clips: c, count: n })
+                }
+            }
+        }
+    }
+    cases
+}
+
+test "bench_render_pass: cases, clips, tiles, adaptation" {
+    provide { std.os.Libc } {
+        let cases = all_cases()
+        assert cases.len() == 32
+        assert cases[0].primitive == PRIM_RECT && cases[0].layout == LAYOUT_STACKED
+        assert cases[0].clips == 1 && cases[0].count == 1
+        assert cases[31].primitive == PRIM_TEXTURE && cases[31].layout == LAYOUT_GRID
+        assert cases[31].clips == 200 && cases[31].count == 1024
+        // clip regions
+        let full = clip_region(BenchCase { primitive: PRIM_RECT, layout: LAYOUT_STACKED, clips: 1, count: 1 })
+        assert full.rects.len() == 1
+        let ext = wlood.util.region.extents(full)
+        assert ext.x1 == OUTPUT_WIDTH && ext.y1 == OUTPUT_HEIGHT
+        let many = clip_region(BenchCase { primitive: PRIM_RECT, layout: LAYOUT_STACKED, clips: CLIP_MANY_ROWS, count: 1 })
+        assert many.rects.len() == 200
+        let many_ext = wlood.util.region.extents(many)
+        assert many_ext.x0 == 0 && many_ext.x1 == 200 && many_ext.y1 == 200
+        // tiles: stacked all at origin 500x500
+        let stacked = BenchCase { primitive: PRIM_RECT, layout: LAYOUT_STACKED, clips: 1, count: 64 }
+        let tb = tile_box(stacked, 17)
+        assert tb.x == 0 && tb.y == 0 && tb.width == 500 && tb.height == 500
+        // grid 64: cols=8 rows=8 tile 240x135
+        let grid = BenchCase { primitive: PRIM_TEXTURE, layout: LAYOUT_GRID, clips: 1, count: 64 }
+        let g0 = tile_box(grid, 0)
+        let g9 = tile_box(grid, 9)
+        assert g0.width == 240 && g0.height == 135
+        assert g9.x == 240 && g9.y == 135
+        // grid 4: cols=2 rows=2 tile 960x540; index 3 -> (960,540)
+        let g4 = tile_box(BenchCase { primitive: PRIM_RECT, layout: LAYOUT_GRID, clips: 1, count: 4 }, 3)
+        assert g4.x == 960 && g4.y == 540 && g4.width == 960 && g4.height == 540
+        // iteration adaptation bounds
+        assert next_iters(2, TARGET_NS) == MIN_ITER
+        assert next_iters(2, 1000) > 1000
+        assert next_iters(10, 0) == MAX_ITER
+        assert should_stop(TARGET_NS, 3) && should_stop(1, MAX_ITER) && !should_stop(1, 3)
+        // simulated benchmark + reporting
+        let bc = BenchCase { primitive: PRIM_RECT, layout: LAYOUT_GRID, clips: 1, count: 4 }
+        let r = run_benchmark(bc)
+        assert r.iters >= MIN_ITER && r.iters <= MAX_ITER && r.cpu_ns > 0
+        assert bench_name(bc) == "BenchmarkRect/grid/clip1/4"
+        let line = format_result(bc, r)
+        assert line.contains("cpu-ns/op") && !line.contains("gpu-ns/op")
+        let line_gpu = format_result(bc, BenchResult { iters: 10, cpu_ns: 1000, gpu_ns: 500 })
+        assert line_gpu.contains("50 gpu-ns/op")
+        // texture pattern
+        let tex = texture_pattern(TEXTURE_SIZE * TEXTURE_SIZE * 4)
+        assert tex.len() == 1000000
+        assert tex[0].to_u64() == 0 && tex[255].to_u64() == 255 && tex[256].to_u64() == 0 && tex[511].to_u64() == 255
+    }
+}

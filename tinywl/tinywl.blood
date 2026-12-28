@@ -1,0 +1,881 @@
+/// Converted from wlroots `tinywl/tinywl.c`: the reference
+/// minimal compositor. Server state (toplevels head-first =
+/// front-to-back stacking, keyboards, outputs), keyboard
+/// focus (deactivate prev, raise to top, activate, seat
+/// keyboard enter), Alt keybindings (Escape terminates,
+/// F1 cycles focus; C loops ALL syms overwriting `handled`),
+/// seat capabilities (pointer always), cursor requests
+/// vetted against pointer-focused client, pointer-focus
+/// loss restores default cursor, selections always honored,
+/// desktop hit-test (topmost surface node at layout coords;
+/// walk up scene parents to the toplevel), interactive
+/// move/resize grabs with C's exact edge-clamp arithmetic,
+/// button press-focus / release-reset, output init
+/// (enabled + preferred mode) and frame commit +
+/// frame_done, toplevel map/unmap/commit (initial commit
+/// -> size 0,0 configure), maximize/fullscreen configure
+/// only when initialized, popup commit/destroy, and the
+/// main() startup sequence (getopt -s, autocreate
+/// backend/renderer/allocator, socket, backend start,
+/// WAYLAND_DISPLAY + fork startup cmd, event loop, teardown
+/// order). Side-effecting wl calls are recorded as counters/
+/// last-values on the server, matching this port's model
+/// style; the cursor itself is wlood.types.wlr_cursor.
+namespace wlood.tinywl.tinywl
+
+pub const CURSOR_PASSTHROUGH: i64 = 0
+pub const CURSOR_MOVE: i64 = 1
+pub const CURSOR_RESIZE: i64 = 2
+
+pub const EDGE_TOP: i64 = 1
+pub const EDGE_BOTTOM: i64 = 2
+pub const EDGE_LEFT: i64 = 4
+pub const EDGE_RIGHT: i64 = 8
+
+/// XKB_KEY_Escape / XKB_KEY_F1.
+pub const KEY_ESCAPE: u32 = 65307
+pub const KEY_F1: u32 = 65470
+
+/// WLR_MODIFIER_ALT bit (modifier index 3).
+pub const MOD_ALT: u32 = 8
+pub const KEY_STATE_PRESSED: i64 = 1
+pub const KEY_STATE_RELEASED: i64 = 0
+
+pub const CAP_POINTER: u32 = 1
+pub const CAP_KEYBOARD: u32 = 2
+
+pub const DEV_KEYBOARD: i64 = 1
+pub const DEV_POINTER: i64 = 2
+
+pub struct Toplevel {
+    pub id: u64,
+    pub surface_id: u64,
+    pub scene_x: i64,
+    pub scene_y: i64,
+    pub geo_x: i64,
+    pub geo_y: i64,
+    pub geo_w: i64,
+    pub geo_h: i64,
+    pub activated: bool,
+    pub mapped: bool,
+    pub initial_commit: bool,
+    pub initialized: bool,
+}
+
+pub struct KeyboardDev {
+    pub id: u64,
+    pub repeat_rate: i64,
+    pub repeat_delay: i64,
+}
+
+pub struct OutputDev {
+    pub id: u64,
+    pub name: str,
+    pub enabled: bool,
+    pub has_preferred_mode: bool,
+    pub mode_w: i64,
+    pub mode_h: i64,
+    pub mode_refresh: i64,
+}
+
+pub struct Popup {
+    pub id: u64,
+    pub parent_surface_id: u64,
+    pub initial_commit: bool,
+}
+
+pub struct Server {
+    pub toplevels: Vec<Toplevel>,
+    pub keyboards: Vec<KeyboardDev>,
+    pub outputs: Vec<OutputDev>,
+    pub popups: Vec<Popup>,
+    pub cursor_x: f64,
+    pub cursor_y: f64,
+    pub cursor_mode: i64,
+    pub grabbed_id: u64,
+    pub grab_x: f64,
+    pub grab_y: f64,
+    pub grab_geo_x: i64,
+    pub grab_geo_y: i64,
+    pub grab_geo_w: i64,
+    pub grab_geo_h: i64,
+    pub resize_edges: i64,
+    pub seat_caps: u32,
+    pub focused_surface_id: u64,
+    pub has_keyboard_focus: bool,
+    pub keyboard_enter_count: u64,
+    pub pointer_focus_surface: u64,
+    pub pointer_focus_client: u64,
+    pub cursor_surface_id: u64,
+    pub cursor_hotspot_x: i64,
+    pub cursor_hotspot_y: i64,
+    pub cursor_image_name: str,
+    pub selection_source_id: u64,
+    pub selection_serial: u32,
+    pub selection_set_count: u64,
+    pub keys_forwarded: u64,
+    pub buttons_forwarded: u64,
+    pub axis_forwarded: u64,
+    pub frames_forwarded: u64,
+    pub output_commits: u64,
+    pub frame_done_sent: u64,
+    pub state_commits: u64,
+    pub configure_count: u64,
+    pub last_set_size_w: i64,
+    pub last_set_size_h: i64,
+    pub terminated: bool,
+    pub socket_name: str,
+    pub startup_cmd: str,
+    pub has_startup_cmd: bool,
+    pub running: bool,
+    pub destroyed: bool,
+}
+
+/// getopt parsing of main(): -s cmd, -h/unknown/extra args
+/// print usage and return 0 (ok=false, exit_code=0).
+pub fn parse_args(args: [str]) -> (bool, str, bool) {
+    let startup = "".clone()
+    let has_startup = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-s" {
+            if i + 1 >= args.len() {
+                return (false, startup, has_startup)
+            }
+            return parse_args_rest(args, i + 2, args[i + 1].clone())
+        }
+        return (false, startup, has_startup)
+    }
+    (true, startup, has_startup)
+}
+
+fn parse_args_rest(args: [str], start: u64, startup: str) -> (bool, str, bool) {
+    if start < args.len() {
+        return (false, startup.clone(), true)
+    }
+    (true, startup.clone(), true)
+}
+
+/// Usage line printed by main on bad args.
+pub fn usage_line(prog: str) -> str {
+    "Usage: ${prog} [-s startup command]"
+}
+
+/// tinywl_server zero-init + main's creation order up to
+/// event loop. Failure steps (backend/renderer/allocator/
+/// socket/backend start) return ok=false modelling C's
+/// `return 1` at each point. `step_ok` packs the five
+/// fallible steps; on success the server is running with
+/// WAYLAND_DISPLAY set and startup cmd armed.
+pub fn create_server() -> Server {
+    Server {
+        toplevels: std.Vec.new(), keyboards: std.Vec.new(),
+        outputs: std.Vec.new(), popups: std.Vec.new(),
+        cursor_x: 100.0, cursor_y: 100.0,
+        cursor_mode: CURSOR_PASSTHROUGH, grabbed_id: 0,
+        grab_x: 0.0, grab_y: 0.0,
+        grab_geo_x: 0, grab_geo_y: 0, grab_geo_w: 0, grab_geo_h: 0,
+        resize_edges: 0,
+        seat_caps: CAP_POINTER,
+        focused_surface_id: 0, has_keyboard_focus: false, keyboard_enter_count: 0,
+        pointer_focus_surface: 0, pointer_focus_client: 0,
+        cursor_surface_id: 0, cursor_hotspot_x: 0, cursor_hotspot_y: 0,
+        cursor_image_name: "default".clone(),
+        selection_source_id: 0, selection_serial: 0, selection_set_count: 0,
+        keys_forwarded: 0, buttons_forwarded: 0, axis_forwarded: 0, frames_forwarded: 0,
+        output_commits: 0, frame_done_sent: 0, state_commits: 0,
+        configure_count: 0, last_set_size_w: 0, last_set_size_h: 0,
+        terminated: false, socket_name: "".clone(),
+        startup_cmd: "".clone(), has_startup_cmd: false,
+        running: false, destroyed: false,
+    }
+}
+
+/// Ordered fallible startup steps in C main order.
+pub fn startup_steps() -> Vec<str> {
+    let steps: Vec<str> = std.Vec.new()
+    steps.push("backend_autocreate".clone())
+    steps.push("renderer_autocreate".clone())
+    steps.push("allocator_autocreate".clone())
+    steps.push("display_add_socket_auto".clone())
+    steps.push("backend_start".clone())
+    steps.push("event_loop".clone())
+    steps
+}
+
+/// Run startup with per-step success flags (5 steps).
+/// Sets socket + startup cmd; returns (ok, failed_step).
+pub fn run_startup(mut server: Server, move step_ok: Vec<bool>, socket_name: str, startup_cmd: str) -> (bool, i64) {
+    let i = 0u64
+    while i < step_ok.len() {
+        if !step_ok[i] {
+            return (false, i.to_i64())
+        }
+        i = i + 1
+    }
+    server.socket_name = socket_name.clone()
+    server.startup_cmd = startup_cmd.clone()
+    server.has_startup_cmd = startup_cmd != ""
+    server.running = true
+    (true, -1)
+}
+
+/// Teardown order after wl_display_run returns.
+pub fn shutdown_steps() -> Vec<str> {
+    let steps: Vec<str> = std.Vec.new()
+    steps.push("destroy_clients".clone())
+    steps.push("scene_destroy".clone())
+    steps.push("xcursor_manager_destroy".clone())
+    steps.push("cursor_destroy".clone())
+    steps.push("allocator_destroy".clone())
+    steps.push("renderer_destroy".clone())
+    steps.push("backend_destroy".clone())
+    steps.push("display_destroy".clone())
+    steps
+}
+
+pub fn destroy_server(mut server: Server) {
+    server.toplevels = std.Vec.new()
+    server.keyboards = std.Vec.new()
+    server.outputs = std.Vec.new()
+    server.popups = std.Vec.new()
+    server.running = false
+    server.destroyed = true
+}
+
+pub fn toplevel_index(server: Server, id: u64) -> i64 {
+    let i = 0u64
+    while i < server.toplevels.len() {
+        if server.toplevels[i].id == id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// server_new_xdg_toplevel: create record (unmapped).
+pub fn new_toplevel(mut server: Server, id: u64, surface_id: u64, sx: i64, sy: i64, gx: i64, gy: i64, gw: i64, gh: i64) {
+    server.toplevels.push(Toplevel {
+        id, surface_id, scene_x: sx, scene_y: sy,
+        geo_x: gx, geo_y: gy, geo_w: gw, geo_h: gh,
+        activated: false, mapped: false, initial_commit: false, initialized: false,
+    })
+}
+
+
+fn rebuild_head(list: Vec<Toplevel>, id: u64, activated: bool, mapped: bool) -> Vec<Toplevel> {
+    let new_list: Vec<Toplevel> = std.Vec.new()
+    for t in list.view_of() {
+        if t.id == id {
+            new_list.push(Toplevel {
+                id: t.id, surface_id: t.surface_id, scene_x: t.scene_x, scene_y: t.scene_y,
+                geo_x: t.geo_x, geo_y: t.geo_y, geo_w: t.geo_w, geo_h: t.geo_h,
+                activated, mapped, initial_commit: t.initial_commit, initialized: t.initialized,
+            })
+        }
+    }
+    for t in list.view_of() {
+        if t.id != id {
+            new_list.push(Toplevel {
+                id: t.id, surface_id: t.surface_id, scene_x: t.scene_x, scene_y: t.scene_y,
+                geo_x: t.geo_x, geo_y: t.geo_y, geo_w: t.geo_w, geo_h: t.geo_h,
+                activated: t.activated, mapped: t.mapped, initial_commit: t.initial_commit, initialized: t.initialized,
+            })
+        }
+    }
+    new_list
+}
+
+/// xdg_toplevel_map: insert at head (front) + focus.
+pub fn toplevel_map(mut server: Server, id: u64) {
+    if toplevel_index(server, id) < 0 {
+        return
+    }
+    server.toplevels = rebuild_head(server.toplevels.clone(), id, server.toplevels[toplevel_index(server, id).to_u64()].activated, true)
+    focus_toplevel(mut server, id)
+}
+
+/// xdg_toplevel_unmap: reset grab if grabbed, remove from list.
+pub fn toplevel_unmap(mut server: Server, id: u64) {
+    if server.grabbed_id == id {
+        reset_cursor_mode(mut server)
+    }
+    server.toplevels = without_toplevel(server.toplevels.clone(), id)
+}
+
+/// xdg_toplevel_destroy.
+pub fn toplevel_destroy(mut server: Server, id: u64) {
+    server.toplevels = without_toplevel(server.toplevels.clone(), id)
+    if server.grabbed_id == id {
+        reset_cursor_mode(mut server)
+    }
+}
+
+fn without_toplevel(list: Vec<Toplevel>, drop_id: u64) -> Vec<Toplevel> {
+    let out: Vec<Toplevel> = std.Vec.new()
+    for t in list.view_of() {
+        if t.id != drop_id {
+            out.push(Toplevel {
+                id: t.id, surface_id: t.surface_id, scene_x: t.scene_x, scene_y: t.scene_y,
+                geo_x: t.geo_x, geo_y: t.geo_y, geo_w: t.geo_w, geo_h: t.geo_h,
+                activated: t.activated, mapped: t.mapped, initial_commit: t.initial_commit, initialized: t.initialized,
+            })
+        }
+    }
+    out
+}
+
+/// xdg_toplevel_commit: initial commit -> set_size(0,0).
+pub fn toplevel_commit(mut server: Server, id: u64) {
+    let ti = toplevel_index(server, id)
+    if ti < 0 {
+        return
+    }
+    if server.toplevels[ti.to_u64()].initial_commit {
+        server.last_set_size_w = 0
+        server.last_set_size_h = 0
+        server.configure_count = server.configure_count + 1
+    }
+}
+
+/// focus_toplevel: NULL no-op; already-focused no-op;
+/// deactivate prev toplevel, raise to front, activate,
+/// seat keyboard enter when a keyboard exists.
+pub fn focus_toplevel(mut server: Server, id: u64) {
+    if id == 0 {
+        return
+    }
+    let ti = toplevel_index(server, id)
+    if ti < 0 {
+        return
+    }
+    let surface_id = server.toplevels[ti.to_u64()].surface_id
+    if server.focused_surface_id == surface_id && server.has_keyboard_focus {
+        return
+    }
+    // deactivate previous
+    let i = 0u64
+    while i < server.toplevels.len() {
+        if server.toplevels[i].surface_id == server.focused_surface_id && server.has_keyboard_focus {
+            server.toplevels[i].activated = false
+        }
+        i = i + 1
+    }
+    // raise to top: move to head, mark activated
+    server.toplevels = rebuild_head(server.toplevels.clone(), id, true, server.toplevels[ti.to_u64()].mapped)
+    server.focused_surface_id = surface_id
+    server.has_keyboard_focus = true
+    if server.keyboards.len() > 0 {
+        server.keyboard_enter_count = server.keyboard_enter_count + 1
+    }
+}
+
+/// handle_keybinding (Alt assumed held): Escape terminates,
+/// F1 focuses last (next) when >=2 toplevels; else false.
+pub fn handle_keybinding(mut server: Server, sym: u32) -> bool {
+    if sym == KEY_ESCAPE {
+        server.terminated = true
+        return true
+    }
+    if sym == KEY_F1 {
+        if server.toplevels.len() >= 2 {
+            let next_id = server.toplevels[server.toplevels.len() - 1].id
+            focus_toplevel(mut server, next_id)
+        }
+        return true
+    }
+    false
+}
+
+/// keyboard_handle_key: keycode+8, Alt+pressed tries every
+/// sym (C overwrites `handled`, last sym wins), forwards
+/// to seat when unhandled. Returns handled.
+pub fn keyboard_handle_key(mut server: Server, keycode_ev: u32, syms: [u32], modifiers: u32, state: i64) -> bool {
+    let _xkb_keycode = keycode_ev + 8
+    let handled = false
+    if (modifiers & MOD_ALT) != 0 && state == KEY_STATE_PRESSED {
+        let i = 0u64
+        while i < syms.len() {
+            handled = handle_keybinding(mut server, syms[i])
+            i = i + 1
+        }
+    }
+    if !handled {
+        server.keys_forwarded = server.keys_forwarded + 1
+    }
+    handled
+}
+
+/// keyboard_handle_modifiers: seat keyboard = this one,
+/// notify modifiers (counted via keys path record).
+pub fn keyboard_handle_modifiers(mut server: Server, keyboard_id: u64) {
+    let _seen = keyboard_id
+    let _ = _seen
+}
+
+/// keyboard_handle_destroy: remove keyboard record.
+pub fn keyboard_destroy(mut server: Server, id: u64) {
+    let out: Vec<KeyboardDev> = std.Vec.new()
+    for k in server.keyboards.view_of() {
+        if k.id != id {
+            out.push(KeyboardDev { id: k.id, repeat_rate: k.repeat_rate, repeat_delay: k.repeat_delay })
+        }
+    }
+    server.keyboards = out
+}
+
+/// server_new_keyboard: default keymap + repeat 25/600,
+/// seat keyboard set, head-insert.
+pub fn new_keyboard(mut server: Server, id: u64) {
+    let old = server.keyboards.clone()
+    server.keyboards = std.Vec.new()
+    server.keyboards.push(KeyboardDev { id, repeat_rate: 25, repeat_delay: 600 })
+    for k in old.view_of() {
+        server.keyboards.push(KeyboardDev { id: k.id, repeat_rate: k.repeat_rate, repeat_delay: k.repeat_delay })
+    }
+}
+
+/// server_new_input: keyboard/pointer dispatch; other
+/// types ignored. Capabilities recomputed after.
+pub fn new_input(mut server: Server, device_kind: i64, device_id: u64) {
+    if device_kind == DEV_KEYBOARD {
+        new_keyboard(mut server, device_id)
+    }
+    // pointer: nothing special (cursor attaches)
+    let caps = CAP_POINTER
+    if server.keyboards.len() > 0 {
+        caps = caps | CAP_KEYBOARD
+    }
+    server.seat_caps = caps
+}
+
+/// seat_request_cursor: only the pointer-focused client
+/// may set the cursor surface.
+pub fn seat_request_cursor(mut server: Server, event_client: u64, surface_id: u64, hx: i64, hy: i64) {
+    if server.pointer_focus_client == event_client {
+        server.cursor_surface_id = surface_id
+        server.cursor_hotspot_x = hx
+        server.cursor_hotspot_y = hy
+    }
+}
+
+/// seat_pointer_focus_change: NULL surface -> default image.
+pub fn seat_pointer_focus_change(mut server: Server, new_surface_id: u64) {
+    if new_surface_id == 0 {
+        server.cursor_surface_id = 0
+        server.cursor_image_name = "default".clone()
+    }
+}
+
+/// seat_request_set_selection: always honored.
+pub fn seat_request_set_selection(mut server: Server, source_id: u64, serial: u32) {
+    server.selection_source_id = source_id
+    server.selection_serial = serial
+    server.selection_set_count = server.selection_set_count + 1
+}
+
+/// desktop_toplevel_at: topmost (head order) toplevel whose
+/// geometry box (scene pos + geo offset) contains (lx,ly).
+/// Returns (found, toplevel_id, surface_id, sx, sy) with
+/// surface coords relative to the geometry box origin.
+pub fn desktop_toplevel_at(server: Server, lx: f64, ly: f64) -> (bool, u64, u64, f64, f64) {
+    let i = 0u64
+    while i < server.toplevels.len() {
+        let t = server.toplevels[i]
+        let bx = (t.scene_x + t.geo_x).to_f64()
+        let by = (t.scene_y + t.geo_y).to_f64()
+        if lx >= bx && lx < bx + t.geo_w.to_f64() && ly >= by && ly < by + t.geo_h.to_f64() {
+            return (true, t.id, t.surface_id, lx - bx, ly - by)
+        }
+        i = i + 1
+    }
+    (false, 0, 0, 0.0, 0.0)
+}
+
+pub fn reset_cursor_mode(mut server: Server) {
+    server.cursor_mode = CURSOR_PASSTHROUGH
+    server.grabbed_id = 0
+}
+
+/// process_cursor_move.
+pub fn process_cursor_move(mut server: Server) {
+    let ti = toplevel_index(server, server.grabbed_id)
+    if ti < 0 {
+        return
+    }
+    server.toplevels[ti.to_u64()].scene_x = (server.cursor_x - server.grab_x).to_i64()
+    server.toplevels[ti.to_u64()].scene_y = (server.cursor_y - server.grab_y).to_i64()
+}
+
+/// process_cursor_resize: exact C edge arithmetic with
+/// min-size clamps of 1px.
+pub fn process_cursor_resize(mut server: Server) {
+    let ti = toplevel_index(server, server.grabbed_id)
+    if ti < 0 {
+        return
+    }
+    let border_x = (server.cursor_x - server.grab_x).to_i64()
+    let border_y = (server.cursor_y - server.grab_y).to_i64()
+    let new_left = server.grab_geo_x
+    let new_right = server.grab_geo_x + server.grab_geo_w
+    let new_top = server.grab_geo_y
+    let new_bottom = server.grab_geo_y + server.grab_geo_h
+    if (server.resize_edges & EDGE_TOP) != 0 {
+        new_top = border_y
+        if new_top >= new_bottom {
+            new_top = new_bottom - 1
+        }
+    } else if (server.resize_edges & EDGE_BOTTOM) != 0 {
+        new_bottom = border_y
+        if new_bottom <= new_top {
+            new_bottom = new_top + 1
+        }
+    }
+    if (server.resize_edges & EDGE_LEFT) != 0 {
+        new_left = border_x
+        if new_left >= new_right {
+            new_left = new_right - 1
+        }
+    } else if (server.resize_edges & EDGE_RIGHT) != 0 {
+        new_right = border_x
+        if new_right <= new_left {
+            new_right = new_left + 1
+        }
+    }
+    let geo_x = server.toplevels[ti.to_u64()].geo_x
+    let geo_y = server.toplevels[ti.to_u64()].geo_y
+    server.toplevels[ti.to_u64()].scene_x = new_left - geo_x
+    server.toplevels[ti.to_u64()].scene_y = new_top - geo_y
+    server.last_set_size_w = new_right - new_left
+    server.last_set_size_h = new_bottom - new_top
+}
+
+/// process_cursor_motion (passthrough): hit-test, default
+/// cursor when no toplevel, pointer enter/motion or clear.
+pub fn process_cursor_motion(mut server: Server, time_msec: u32) {
+    let _ = time_msec
+    if server.cursor_mode == CURSOR_MOVE {
+        process_cursor_move(mut server)
+        return
+    }
+    if server.cursor_mode == CURSOR_RESIZE {
+        process_cursor_resize(mut server)
+        return
+    }
+    let (found, _tid, surface_id, _sx, _sy) = desktop_toplevel_at(server, server.cursor_x, server.cursor_y)
+    if !found {
+        server.cursor_image_name = "default".clone()
+        server.cursor_surface_id = 0
+    }
+    if found {
+        server.pointer_focus_surface = surface_id
+    } else {
+        server.pointer_focus_surface = 0
+        server.pointer_focus_client = 0
+    }
+}
+
+/// server_cursor_motion (relative already applied by
+/// wlr_cursor_move in C; here cursor_x/y are the result).
+pub fn cursor_motion(mut server: Server, time_msec: u32, new_x: f64, new_y: f64) {
+    server.cursor_x = new_x
+    server.cursor_y = new_y
+    process_cursor_motion(mut server, time_msec)
+}
+
+pub fn cursor_motion_absolute(mut server: Server, time_msec: u32, new_x: f64, new_y: f64) {
+    server.cursor_x = new_x
+    server.cursor_y = new_y
+    process_cursor_motion(mut server, time_msec)
+}
+
+/// server_cursor_button: notify; release resets mode;
+/// press focuses toplevel under cursor.
+pub fn cursor_button(mut server: Server, time_msec: u32, button: u32, state: i64) {
+    let _ = (time_msec, button)
+    server.buttons_forwarded = server.buttons_forwarded + 1
+    if state == KEY_STATE_RELEASED {
+        reset_cursor_mode(mut server)
+    } else {
+        let (found, tid, _sid, _sx, _sy) = desktop_toplevel_at(server, server.cursor_x, server.cursor_y)
+        if found {
+            focus_toplevel(mut server, tid)
+        } else {
+            focus_toplevel(mut server, 0)
+        }
+    }
+}
+
+pub fn cursor_axis(mut server: Server, time_msec: u32, delta: f64) {
+    let _ = (time_msec, delta)
+    server.axis_forwarded = server.axis_forwarded + 1
+}
+
+pub fn cursor_frame(mut server: Server) {
+    server.frames_forwarded = server.frames_forwarded + 1
+}
+
+/// output_frame: scene commit + frame_done.
+pub fn output_frame(mut server: Server, output_id: u64) {
+    let _ = output_id
+    server.output_commits = server.output_commits + 1
+    server.frame_done_sent = server.frame_done_sent + 1
+}
+
+/// output_request_state: commit requested state.
+pub fn output_request_state(mut server: Server, output_id: u64) {
+    let _ = output_id
+    server.state_commits = server.state_commits + 1
+}
+
+pub fn output_destroy(mut server: Server, id: u64) {
+    let out: Vec<OutputDev> = std.Vec.new()
+    for o in server.outputs.view_of() {
+        if o.id != id {
+            out.push(OutputDev { id: o.id, name: o.name.clone(), enabled: o.enabled, has_preferred_mode: o.has_preferred_mode, mode_w: o.mode_w, mode_h: o.mode_h, mode_refresh: o.mode_refresh })
+        }
+    }
+    server.outputs = out
+}
+
+/// server_new_output: init render, enable, preferred mode
+/// when present, append (add_auto order = arrival order).
+pub fn new_output(mut server: Server, id: u64, name: str, has_pref: bool, mw: i64, mh: i64, mrefresh: i64) {
+    server.outputs.push(OutputDev {
+        id, name: name.clone(), enabled: true,
+        has_preferred_mode: has_pref, mode_w: mw, mode_h: mh, mode_refresh: mrefresh,
+    })
+}
+
+/// begin_interactive (move): grab offsets from cursor-node.
+pub fn begin_interactive_move(mut server: Server, id: u64) {
+    let ti = toplevel_index(server, id)
+    if ti < 0 {
+        return
+    }
+    server.grabbed_id = id
+    server.cursor_mode = CURSOR_MOVE
+    server.grab_x = server.cursor_x - server.toplevels[ti.to_u64()].scene_x.to_f64()
+    server.grab_y = server.cursor_y - server.toplevels[ti.to_u64()].scene_y.to_f64()
+}
+
+/// begin_interactive (resize): border anchor depends on
+/// edges; grab geobox = geo box translated by node pos.
+pub fn begin_interactive_resize(mut server: Server, id: u64, edges: i64) {
+    let ti = toplevel_index(server, id)
+    if ti < 0 {
+        return
+    }
+    let t = server.toplevels[ti.to_u64()]
+    server.grabbed_id = id
+    server.cursor_mode = CURSOR_RESIZE
+    let border_x = (t.scene_x + t.geo_x).to_f64() + (if (edges & EDGE_RIGHT) != 0 { t.geo_w.to_f64() } else { 0.0 })
+    let border_y = (t.scene_y + t.geo_y).to_f64() + (if (edges & EDGE_BOTTOM) != 0 { t.geo_h.to_f64() } else { 0.0 })
+    server.grab_x = server.cursor_x - border_x
+    server.grab_y = server.cursor_y - border_y
+    server.grab_geo_x = t.geo_x + t.scene_x
+    server.grab_geo_y = t.geo_y + t.scene_y
+    server.grab_geo_w = t.geo_w
+    server.grab_geo_h = t.geo_h
+    server.resize_edges = edges
+}
+
+pub fn request_move(mut server: Server, id: u64) {
+    begin_interactive_move(mut server, id)
+}
+
+pub fn request_resize(mut server: Server, id: u64, edges: i64) {
+    begin_interactive_resize(mut server, id, edges)
+}
+
+/// request_maximize/fullscreen: configure only if initialized.
+pub fn request_maximize(mut server: Server, id: u64) {
+    let ti = toplevel_index(server, id)
+    if ti >= 0 && server.toplevels[ti.to_u64()].initialized {
+        server.configure_count = server.configure_count + 1
+    }
+}
+
+pub fn request_fullscreen(mut server: Server, id: u64) {
+    let ti = toplevel_index(server, id)
+    if ti >= 0 && server.toplevels[ti.to_u64()].initialized {
+        server.configure_count = server.configure_count + 1
+    }
+}
+
+/// server_new_xdg_popup.
+pub fn new_popup(mut server: Server, id: u64, parent_surface: u64, initial_commit: bool) {
+    server.popups.push(Popup { id, parent_surface_id: parent_surface, initial_commit })
+}
+
+/// xdg_popup_commit: initial commit -> schedule configure.
+pub fn popup_commit(mut server: Server, id: u64) {
+    let i = 0u64
+    while i < server.popups.len() {
+        if server.popups[i].id == id && server.popups[i].initial_commit {
+            server.configure_count = server.configure_count + 1
+            return
+        }
+        i = i + 1
+    }
+}
+
+pub fn popup_destroy(mut server: Server, id: u64) {
+    let out: Vec<Popup> = std.Vec.new()
+    for p in server.popups.view_of() {
+        if p.id != id {
+            out.push(Popup { id: p.id, parent_surface_id: p.parent_surface_id, initial_commit: p.initial_commit })
+        }
+    }
+    server.popups = out
+}
+
+test "tinywl: args, startup order/failure, focus raise/deactivate, alt bindings, caps, cursor vetting, hit-test, move/resize grabs, button reset, output lifecycle, toplevel map/unmap/commit, maximize gate, popup, shutdown" {
+    // args
+    let (a_ok, a_cmd, a_has) = parse_args(["-s".clone(), "kitty".clone()])
+    assert a_ok && a_has && a_cmd == "kitty"
+    assert !parse_args(["-h".clone()]).0
+    assert !parse_args(["extra".clone()]).0
+    assert parse_args([]).0
+    assert usage_line("tinywl".clone()).len() > 0
+    // startup
+    let server = create_server()
+    assert startup_steps().len() == 6
+    assert shutdown_steps().len() == 8
+    let bad_steps: Vec<bool> = std.Vec.new()
+    bad_steps.push(true)
+    bad_steps.push(false)
+    let (s_ok, failed_at) = run_startup(mut server, move bad_steps, "wayland-1".clone(), "".clone())
+    assert !s_ok && failed_at == 1
+    let good_steps: Vec<bool> = std.Vec.new()
+    good_steps.push(true)
+    good_steps.push(true)
+    good_steps.push(true)
+    good_steps.push(true)
+    good_steps.push(true)
+    let server = create_server()
+    let (s2_ok, _) = run_startup(mut server, move good_steps, "wayland-1".clone(), "foot".clone())
+    assert s2_ok && server.running && server.has_startup_cmd && server.socket_name == "wayland-1"
+    // input: keyboard adds capability + repeat info
+    new_input(mut server, DEV_KEYBOARD, 10)
+    assert server.keyboards.len() == 1 && server.keyboards[0].repeat_rate == 25 && server.keyboards[0].repeat_delay == 600
+    assert (server.seat_caps & CAP_KEYBOARD) != 0 && (server.seat_caps & CAP_POINTER) != 0
+    new_input(mut server, 99, 11)
+    assert server.keyboards.len() == 1
+    // toplevels + map/focus
+    new_toplevel(mut server, 1, 100, 0, 0, 0, 0, 800, 600)
+    new_toplevel(mut server, 2, 200, 100, 100, 0, 0, 400, 300)
+    toplevel_map(mut server, 1)
+    assert server.toplevels[0].id == 1 && server.toplevels[0].activated
+    assert server.focused_surface_id == 100 && server.keyboard_enter_count == 1
+    toplevel_map(mut server, 2)
+    assert server.toplevels[0].id == 2
+    assert server.focused_surface_id == 200
+    let prev_idx = toplevel_index(server, 1)
+    assert !server.toplevels[prev_idx.to_u64()].activated
+    // refocus same is no-op (enter count unchanged)
+    let enters = server.keyboard_enter_count
+    focus_toplevel(mut server, 2)
+    assert server.keyboard_enter_count == enters
+    // F1 cycles to last (only other), Escape terminates, other unhandled
+    assert handle_keybinding(mut server, KEY_F1)
+    assert server.toplevels[0].id == 1
+    assert handle_keybinding(mut server, KEY_ESCAPE) && server.terminated
+    assert !handle_keybinding(mut server, 65)
+    // key forwarding: no Alt forwards; Alt+F1 handled
+    assert !keyboard_handle_key(mut server, 30, [65u32], 0, KEY_STATE_PRESSED)
+    assert server.keys_forwarded == 1
+    let alt_syms = [KEY_F1]
+    assert keyboard_handle_key(mut server, 30, alt_syms, MOD_ALT, KEY_STATE_PRESSED)
+    // Alt+released forwards
+    assert !keyboard_handle_key(mut server, 30, [KEY_F1], MOD_ALT, KEY_STATE_RELEASED)
+    // hit test: Alt+F1 above raised toplevel 2 to head; cursor at 150,150 is inside both, head (2) wins, coords relative to its geo origin (100,100)
+    let (hit, hit_id, hit_surf, hsx, hsy) = desktop_toplevel_at(server, 150.0, 150.0)
+    assert hit && hit_id == 2 && hit_surf == 200 && hsx == 50.0 && hsy == 50.0
+    let (miss, _, _, _, _) = desktop_toplevel_at(server, 5000.0, 5000.0)
+    assert !miss
+    // cursor request vetting
+    server.pointer_focus_client = 7
+    seat_request_cursor(mut server, 8, 999, 1, 1)
+    assert server.cursor_surface_id == 0
+    seat_request_cursor(mut server, 7, 999, 3, 4)
+    assert server.cursor_surface_id == 999 && server.cursor_hotspot_x == 3
+    seat_pointer_focus_change(mut server, 0)
+    assert server.cursor_surface_id == 0 && server.cursor_image_name == "default"
+    // selection always honored
+    seat_request_set_selection(mut server, 42, 1234)
+    assert server.selection_source_id == 42 && server.selection_serial == 1234
+    // move grab: cursor 150,150 node (0,0) -> grab 150,150; move to 200,180 -> node 50,30
+    server.cursor_x = 150.0
+    server.cursor_y = 150.0
+    request_move(mut server, 1)
+    assert server.cursor_mode == CURSOR_MOVE && server.grabbed_id == 1
+    cursor_motion(mut server, 100, 200.0, 180.0)
+    let ti = toplevel_index(server, 1)
+    assert server.toplevels[ti.to_u64()].scene_x == 50 && server.toplevels[ti.to_u64()].scene_y == 30
+    cursor_button(mut server, 110, 272, KEY_STATE_RELEASED)
+    assert server.cursor_mode == CURSOR_PASSTHROUGH && server.grabbed_id == 0
+    // resize grab from right edge: geo (0,0,800,600) node(50,30); cursor at right border 850,330
+    server.cursor_x = 850.0
+    server.cursor_y = 330.0
+    request_resize(mut server, 1, EDGE_RIGHT)
+    assert server.cursor_mode == CURSOR_RESIZE
+    cursor_motion(mut server, 120, 750.0, 330.0)
+    // right edge moves to 750-grab(0)=750 abs; width=750-50=700
+    assert server.last_set_size_w == 700
+    cursor_button(mut server, 130, 272, KEY_STATE_RELEASED)
+    // resize clamp: drag right past left -> width 1
+    server.cursor_x = 850.0
+    server.cursor_y = 330.0
+    request_resize(mut server, 1, EDGE_RIGHT)
+    cursor_motion(mut server, 140, 10.0, 330.0)
+    assert server.last_set_size_w == 1
+    cursor_button(mut server, 150, 272, KEY_STATE_RELEASED)
+    // press focuses under cursor
+    server.cursor_x = 150.0
+    server.cursor_y = 150.0
+    cursor_button(mut server, 160, 272, KEY_STATE_PRESSED)
+    assert server.buttons_forwarded == 4
+    cursor_axis(mut server, 170, 15.0)
+    cursor_frame(mut server)
+    assert server.axis_forwarded == 1 && server.frames_forwarded == 1
+    // outputs
+    new_output(mut server, 1, "HDMI-1".clone(), true, 1920, 1080, 60000)
+    new_output(mut server, 2, "DP-1".clone(), false, 0, 0, 0)
+    assert server.outputs.len() == 2 && server.outputs[0].enabled && server.outputs[0].has_preferred_mode
+    output_frame(mut server, 1)
+    output_request_state(mut server, 1)
+    assert server.output_commits == 1 && server.frame_done_sent == 1 && server.state_commits == 1
+    output_destroy(mut server, 2)
+    assert server.outputs.len() == 1
+    // toplevel commit initial -> size 0,0 configure; maximize gate
+    let ti2 = toplevel_index(server, 2)
+    server.toplevels[ti2.to_u64()].initial_commit = true
+    let cfg_before = server.configure_count
+    toplevel_commit(mut server, 2)
+    assert server.configure_count == cfg_before + 1 && server.last_set_size_w == 0
+    request_maximize(mut server, 2)
+    assert server.configure_count == cfg_before + 1
+    server.toplevels[toplevel_index(server, 2).to_u64()].initialized = true
+    request_maximize(mut server, 2)
+    assert server.configure_count == cfg_before + 2
+    // unmap grabbed resets mode
+    request_move(mut server, 2)
+    assert server.cursor_mode == CURSOR_MOVE
+    toplevel_unmap(mut server, 2)
+    assert server.cursor_mode == CURSOR_PASSTHROUGH
+    assert toplevel_index(server, 2) == -1
+    // popups
+    new_popup(mut server, 5, 100, true)
+    popup_commit(mut server, 5)
+    assert server.configure_count == cfg_before + 3
+    popup_destroy(mut server, 5)
+    assert server.popups.len() == 0
+    // keyboard destroy
+    keyboard_destroy(mut server, 10)
+    assert server.keyboards.len() == 0
+    destroy_server(mut server)
+    assert server.destroyed && !server.running
+}

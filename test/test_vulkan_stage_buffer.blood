@@ -1,0 +1,130 @@
+/// Converted from wlroots `test/test_vulkan_stage_buffer.c`:
+/// assert-for-assert port against the StageBuffer ring in
+/// wlood.render.vulkan.renderer (stage_buffer_alloc returns
+/// offset or -1; alloc does not advance head in the module,
+/// the caller does `head = offset + size`, mirrored by
+/// alloc_advance here, exactly as renderer.blood does).
+namespace wlood.test.test_vulkan_stage_buffer
+
+pub const BUF_SIZE: u64 = 1024
+pub const ALLOC_FAIL: i64 = -1
+
+fn new_buf() -> wlood.render.vulkan.renderer.StageBuffer {
+    wlood.render.vulkan.renderer.StageBuffer {
+        buffer: 0, memory: 0, buf_size: BUF_SIZE, head: 0, tail: 0,
+        watermarks: std.Vec.new(), empty_gc_cnt: 0,
+    }
+}
+
+fn alloc_advance(mut b: wlood.render.vulkan.renderer.StageBuffer, size: u64, alignment: u64) -> i64 {
+    let off = wlood.render.vulkan.renderer.stage_buffer_alloc(b, size, alignment)
+    if off >= 0 {
+        b.head = off.to_u64() + size
+    }
+    off
+}
+
+fn push_watermark(mut b: wlood.render.vulkan.renderer.StageBuffer, timeline_point: u64) {
+    let head = b.head
+    b.watermarks.push(wlood.render.vulkan.renderer.StageWatermark { head, timeline_point })
+}
+
+fn watermark_count(b: wlood.render.vulkan.renderer.StageBuffer) -> u64 {
+    b.watermarks.len()
+}
+
+test "test_alloc_simple" {
+    provide { std.os.Libc } {
+        let b = new_buf()
+        assert alloc_advance(mut b, 100, 1) == 0
+        assert b.head == 100
+        assert alloc_advance(mut b, 200, 1) == 100
+        assert b.head == 300 && b.tail == 0
+    }
+}
+
+test "test_alloc_alignment" {
+    provide { std.os.Libc } {
+        let b = new_buf()
+        assert alloc_advance(mut b, 7, 1) == 0 && b.head == 7
+        assert alloc_advance(mut b, 4, 16) == 16 && b.head == 20
+        assert alloc_advance(mut b, 8, 8) == 24 && b.head == 32
+    }
+}
+
+test "test_alloc_limit" {
+    provide { std.os.Libc } {
+        let b = new_buf()
+        // allocations must not make head == tail
+        assert alloc_advance(mut b, BUF_SIZE, 1) == ALLOC_FAIL && b.head == 0
+        assert alloc_advance(mut b, BUF_SIZE - 1, 1) == 0 && b.head == BUF_SIZE - 1
+    }
+}
+
+test "test_alloc_wrap" {
+    provide { std.os.Libc } {
+        let b = new_buf()
+        assert alloc_advance(mut b, BUF_SIZE - 100, 1) == 0
+        push_watermark(mut b, 1)
+        assert alloc_advance(mut b, 50, 1) == 924
+        push_watermark(mut b, 2)
+        // no premature wrap
+        assert alloc_advance(mut b, 50, 1) == ALLOC_FAIL
+        assert alloc_advance(mut b, 100, 1) == ALLOC_FAIL
+        // reclaiming the first watermark frees the buffer head
+        wlood.render.vulkan.renderer.stage_buffer_reclaim(mut b, 1)
+        assert alloc_advance(mut b, 50, 1) == 0
+        assert b.tail == 924 && b.head == 50
+        // freeing from the end still works
+        wlood.render.vulkan.renderer.stage_buffer_reclaim(mut b, 2)
+        assert b.tail == 974 && b.head == 50
+        assert alloc_advance(mut b, 100, 1) == 50
+        assert b.tail == 974 && b.head == 150
+    }
+}
+
+test "test_reclaim_empty" {
+    provide { std.os.Libc } {
+        let b = new_buf()
+        wlood.render.vulkan.renderer.stage_buffer_reclaim(mut b, 0)
+        assert b.head == b.tail && b.tail == 0
+    }
+}
+
+test "test_reclaim_pending_not_completed" {
+    provide { std.os.Libc } {
+        let b = new_buf()
+        assert alloc_advance(mut b, 100, 1) == 0
+        push_watermark(mut b, 1)
+        wlood.render.vulkan.renderer.stage_buffer_reclaim(mut b, 0)
+        assert b.head != b.tail && b.tail == 0 && watermark_count(b) == 1
+    }
+}
+
+test "test_reclaim_partial" {
+    provide { std.os.Libc } {
+        let b = new_buf()
+        assert alloc_advance(mut b, 100, 1) == 0
+        push_watermark(mut b, 1)
+        assert alloc_advance(mut b, 100, 1) == 100
+        push_watermark(mut b, 2)
+        wlood.render.vulkan.renderer.stage_buffer_reclaim(mut b, 1)
+        assert b.head != b.tail && b.tail == 100 && watermark_count(b) == 1
+        let rem = b.watermarks[0]
+        assert rem.head == 200 && rem.timeline_point == 2
+    }
+}
+
+test "test_reclaim_all" {
+    provide { std.os.Libc } {
+        let b = new_buf()
+        assert alloc_advance(mut b, 100, 1) == 0
+        push_watermark(mut b, 1)
+        assert alloc_advance(mut b, 100, 1) == 100
+        push_watermark(mut b, 2)
+        assert alloc_advance(mut b, 100, 1) == 200
+        push_watermark(mut b, 3)
+        wlood.render.vulkan.renderer.stage_buffer_reclaim(mut b, 100)
+        assert b.head == b.tail && b.tail == 300 && watermark_count(b) == 0
+    }
+}

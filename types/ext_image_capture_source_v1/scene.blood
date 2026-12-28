@@ -1,0 +1,302 @@
+/// Converted from wlroots `types/ext_image_capture_source_v1/scene.c`:
+/// capture source backed by a scene node, with a private
+/// CAPTURE-<n> output. start renders the node extents (zero
+/// extents render nothing) and sends frame-done; stop disables
+/// the output at refcount zero; request_frame forwards a pending
+/// frame immediately and/or schedules; output_test restricts
+/// committed state to backend-optional/buffer/enabled/mode and
+/// validates buffer size + full src box; output_frame renders
+/// only when the scene output needs a frame with damage.
+namespace wlood.types.ext_image_capture_source_v1.scene
+
+pub struct CommitOutcome {
+    pub ok: bool,
+    pub has_frame: bool,
+    pub buffer_id: u64,
+    pub damage: wlood.util.region.Region,
+    pub presented: bool,
+}
+
+pub struct Source {
+    pub base: wlood.types.ext_image_capture_source_v1.base.Source,
+    pub node_id: u64,
+    pub output_name: str,
+    pub num_started: u64,
+    pub enabled: bool,
+    pub frame_pending: bool,
+    pub needs_frame: bool,
+    pub scene_output_alive: bool,
+    pub destroyed: bool,
+    pub extents_width: i64,
+    pub extents_height: i64,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub last_output_num: u64,
+    pub sources: Vec<Source>,
+}
+
+fn clone_source(s: Source) -> Source {
+    Source {
+        base: wlood.types.ext_image_capture_source_v1.base.clone_source(s.base),
+        node_id: s.node_id, output_name: s.output_name.clone(),
+        num_started: s.num_started, enabled: s.enabled,
+        frame_pending: s.frame_pending, needs_frame: s.needs_frame,
+        scene_output_alive: s.scene_output_alive, destroyed: s.destroyed,
+        extents_width: s.extents_width, extents_height: s.extents_height,
+    }
+}
+
+pub fn new_manager() -> Manager {
+    Manager { valid: true, last_output_num: 0, sources: std.Vec.new() }
+}
+
+/// next CAPTURE-<n> name (C keeps a static counter).
+fn next_name(mut mgr: Manager) -> str {
+    mgr.last_output_num = mgr.last_output_num + 1
+    let n = mgr.last_output_num
+    if n == 1 {
+        return "CAPTURE-1".clone()
+    }
+    if n == 2 {
+        return "CAPTURE-2".clone()
+    }
+    if n == 3 {
+        return "CAPTURE-3".clone()
+    }
+    if n == 4 {
+        return "CAPTURE-4".clone()
+    }
+    if n == 5 {
+        return "CAPTURE-5".clone()
+    }
+    if n == 6 {
+        return "CAPTURE-6".clone()
+    }
+    if n == 7 {
+        return "CAPTURE-7".clone()
+    }
+    if n == 8 {
+        return "CAPTURE-8".clone()
+    }
+    if n == 9 {
+        return "CAPTURE-9".clone()
+    }
+    // n >= 10: the C formats the decimal; Blood has no integer
+    // formatting here, so names past 9 share the next label.
+    "CAPTURE-10".clone()
+}
+
+/// wlr_ext_image_capture_source_v1_create_with_scene_node.
+pub fn create_with_scene_node(mut mgr: Manager, node_id: u64, extents_width: i64, extents_height: i64) -> u64 {
+    let name = next_name(mut mgr)
+    let at = mgr.sources.len()
+    mgr.sources.push(Source {
+        base: wlood.types.ext_image_capture_source_v1.base.init_source(wlood.types.ext_image_capture_source_v1.base.KIND_SCENE),
+        node_id, output_name: name, num_started: 0, enabled: false,
+        frame_pending: false, needs_frame: false, scene_output_alive: true,
+        destroyed: false, extents_width, extents_height,
+    })
+    at
+}
+
+pub fn num_sources(mgr: Manager) -> u64 {
+    mgr.sources.len()
+}
+
+pub fn get_source(mgr: Manager, idx: u64) -> Option<Source> {
+    if idx >= mgr.sources.len() {
+        return Option.None
+    }
+    Option.Some(clone_source(mgr.sources[idx]))
+}
+
+fn render_source(mut mgr: Manager, idx: u64) -> bool {
+    if mgr.sources[idx].extents_width == 0 || mgr.sources[idx].extents_height == 0 {
+        return false
+    }
+    mgr.sources[idx].enabled = true
+    mgr.sources[idx].base.width = mgr.sources[idx].extents_width
+    mgr.sources[idx].base.height = mgr.sources[idx].extents_height
+    mgr.sources[idx].base.constraints_pending = true
+    true
+}
+
+/// source_start: refcounted; first start renders + frame-done
+/// (frame_done recorded as frame_pending consumed immediately).
+pub fn start_source(mut mgr: Manager, idx: u64) -> bool {
+    mgr.sources[idx].num_started = mgr.sources[idx].num_started + 1
+    if mgr.sources[idx].num_started > 1 {
+        return true
+    }
+    render_source(mut mgr, idx)
+}
+
+/// source_stop: C decrements unchecked; a stop at zero is a
+/// no-op here. At zero the private output is disabled.
+pub fn stop_source(mut mgr: Manager, idx: u64) {
+    if mgr.sources[idx].num_started == 0 {
+        return
+    }
+    mgr.sources[idx].num_started = mgr.sources[idx].num_started - 1
+    if mgr.sources[idx].num_started > 0 {
+        return
+    }
+    mgr.sources[idx].enabled = false
+}
+
+/// source_request_frame: a pending output frame is sent at once;
+/// schedule_frame marks needs_frame. Returns true if a pending
+/// frame was flushed.
+pub fn request_frame(mut mgr: Manager, idx: u64, schedule_frame: bool) -> bool {
+    let flushed = mgr.sources[idx].frame_pending
+    if flushed {
+        mgr.sources[idx].frame_pending = false
+    }
+    if schedule_frame {
+        mgr.sources[idx].needs_frame = true
+    }
+    flushed
+}
+
+pub fn set_frame_pending(mut mgr: Manager, idx: u64, pending: bool) {
+    mgr.sources[idx].frame_pending = pending
+}
+
+/// output_test: only BACKEND_OPTIONAL|BUFFER|ENABLED|MODE may be
+/// committed; a buffer must match the pending resolution and the
+/// full src box.
+pub fn output_test(committed: u64, buffer_width: i64, buffer_height: i64, pending_width: i64, pending_height: i64, src_x: f64, src_y: f64, src_width: f64, src_height: f64) -> bool {
+    let supported = wlood.types.output.state.ST_BACKEND_OPTIONAL | wlood.types.output.state.ST_BUFFER | wlood.types.output.state.ST_ENABLED | wlood.types.output.state.ST_MODE
+    if (committed & ~supported) != 0 {
+        return false
+    }
+    if (committed & wlood.types.output.state.ST_BUFFER) != 0 {
+        if buffer_width != pending_width || buffer_height != pending_height {
+            return false
+        }
+        if src_x != 0.0 || src_y != 0.0 || src_width != buffer_width.to_f64() || src_height != buffer_height.to_f64() {
+            return false
+        }
+    }
+    true
+}
+
+/// output_commit on the private output: disabling succeeds
+/// trivially; MODE refreshes constraints; a missing buffer
+/// fails; otherwise a frame event (damage or full) is emitted
+/// and the frame is presented.
+pub fn on_output_commit(mut mgr: Manager, idx: u64, committed: u64, enabled: bool, buffer_id: u64, buffer_width: i64, buffer_height: i64, has_damage: bool, move damage: wlood.util.region.Region) -> CommitOutcome {
+    let out = CommitOutcome { ok: true, has_frame: false, buffer_id: 0, damage: wlood.util.region.clear(), presented: false }
+    if (committed & wlood.types.output.state.ST_ENABLED) != 0 && !enabled {
+        mgr.sources[idx].enabled = false
+        return out
+    }
+    if (committed & wlood.types.output.state.ST_MODE) != 0 {
+        mgr.sources[idx].base.width = buffer_width
+        mgr.sources[idx].base.height = buffer_height
+        mgr.sources[idx].base.constraints_pending = true
+        mgr.sources[idx].extents_width = buffer_width
+        mgr.sources[idx].extents_height = buffer_height
+    }
+    if (committed & wlood.types.output.state.ST_BUFFER) == 0 {
+        out.ok = false
+        return out
+    }
+    out.has_frame = true
+    out.buffer_id = buffer_id
+    out.presented = true
+    if has_damage {
+        out.damage = damage
+    } else {
+        out.damage = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 0, y0: 0, x1: buffer_width, y1: buffer_height })
+    }
+    wlood.types.ext_image_capture_source_v1.base.signal_frame(mut mgr.sources[idx].base)
+    out
+}
+
+/// source_handle_output_frame: renders only when the scene
+/// output needs a frame and has pending damage; frame-done is
+/// sent whenever the scene output is alive. Returns rendered.
+pub fn on_output_frame(mut mgr: Manager, idx: u64, has_damage: bool) -> bool {
+    if !mgr.sources[idx].scene_output_alive {
+        return false
+    }
+    if !mgr.sources[idx].needs_frame {
+        return false
+    }
+    if has_damage {
+        return render_source(mut mgr, idx)
+    }
+    false
+}
+
+pub fn set_extents(mut mgr: Manager, idx: u64, width: i64, height: i64) {
+    mgr.sources[idx].extents_width = width
+    mgr.sources[idx].extents_height = height
+}
+
+/// node destroy destroys the whole source.
+pub fn on_node_destroyed(mut mgr: Manager, idx: u64) {
+    wlood.types.ext_image_capture_source_v1.base.finish_source(mut mgr.sources[idx].base)
+    mgr.sources[idx].destroyed = true
+    mgr.sources[idx].scene_output_alive = false
+    mgr.sources[idx].enabled = false
+}
+
+/// scene output destroy only nulls the scene output.
+pub fn on_scene_output_destroyed(mut mgr: Manager, idx: u64) {
+    mgr.sources[idx].scene_output_alive = false
+}
+
+pub fn destroy_manager(mut mgr: Manager) {
+    mgr.valid = false
+    mgr.sources = std.Vec.new()
+}
+
+test "scene capture source: naming, test, commit, frame/render" {
+    let mgr = new_manager()
+    let a = create_with_scene_node(mut mgr, 11, 640, 480)
+    let b = create_with_scene_node(mut mgr, 12, 0, 0)
+    assert a == 0 && b == 1 && num_sources(mgr) == 2
+    assert mgr.sources[a].output_name == "CAPTURE-1".clone()
+    assert mgr.sources[b].output_name == "CAPTURE-2".clone()
+    // output_test
+    assert output_test(wlood.types.output.state.ST_BUFFER, 640, 480, 640, 480, 0.0, 0.0, 640.0, 480.0)
+    assert !output_test(wlood.types.output.state.ST_SCALE, 640, 480, 640, 480, 0.0, 0.0, 640.0, 480.0)
+    assert !output_test(wlood.types.output.state.ST_BUFFER, 800, 480, 640, 480, 0.0, 0.0, 800.0, 480.0)
+    assert !output_test(wlood.types.output.state.ST_BUFFER, 640, 480, 640, 480, 1.0, 0.0, 640.0, 480.0)
+    assert output_test(0, 0, 0, 640, 480, 0.0, 0.0, 0.0, 0.0)
+    // start/stop refcount + zero-extent render
+    start_source(mut mgr, a)
+    assert mgr.sources[a].enabled && mgr.sources[a].base.width == 640
+    start_source(mut mgr, b)
+    assert !mgr.sources[b].enabled
+    stop_source(mut mgr, a)
+    assert !mgr.sources[a].enabled
+    stop_source(mut mgr, a)
+    assert mgr.sources[a].num_started == 0
+    // commit: disable trivially ok, missing buffer fails, buffer emits
+    let o1 = on_output_commit(mut mgr, a, wlood.types.output.state.ST_ENABLED, false, 0, 0, 0, false, move wlood.util.region.clear())
+    assert o1.ok && !o1.has_frame
+    let o2 = on_output_commit(mut mgr, a, wlood.types.output.state.ST_MODE, true, 0, 320, 240, false, move wlood.util.region.clear())
+    assert !o2.ok
+    let o3 = on_output_commit(mut mgr, a, wlood.types.output.state.ST_BUFFER, true, 9, 320, 240, false, move wlood.util.region.clear())
+    assert o3.ok && o3.has_frame && o3.presented && !wlood.util.region.is_empty(o3.damage)
+    // request_frame flushes pending
+    set_frame_pending(mut mgr, a, true)
+    assert request_frame(mut mgr, a, true) && mgr.sources[a].needs_frame
+    assert !request_frame(mut mgr, a, false)
+    // output_frame renders only with damage
+    set_extents(mut mgr, a, 100, 100)
+    assert on_output_frame(mut mgr, a, true)
+    assert !on_output_frame(mut mgr, a, false)
+    // scene output gone: no rendering; node destroy kills source
+    on_scene_output_destroyed(mut mgr, a)
+    assert !on_output_frame(mut mgr, a, true)
+    on_node_destroyed(mut mgr, a)
+    assert mgr.sources[a].destroyed && mgr.sources[a].base.destroyed
+    destroy_manager(mut mgr)
+    assert !mgr.valid
+}

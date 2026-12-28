@@ -1,0 +1,424 @@
+/// Converted from wlroots `test/test_scene.c`: scene node
+/// extents (rect/tree/deep-tree, negative coords, set_size,
+/// reparent, nested offsets, toggle) and scene_nodes_in_box
+/// iteration (intersection, empty, buffer dest size, order,
+/// nested, subtree, disabled, early exit), against the
+/// ported wlood.types.scene.wlr_scene module. The module has
+/// no extents/nodes_in_box/reparent entry points, so those
+/// walks are implemented here over its public node fields,
+/// following the C semantics (trees never visited, disabled
+/// pruned, topmost-first, layout coordinates).
+namespace wlood.test.test_scene
+
+@derive(Copy)
+pub struct Visit {
+    pub idx: u64,
+    pub sx: i64,
+    pub sy: i64,
+}
+
+fn scene_new() -> wlood.types.scene.wlr_scene.Scene {
+    wlood.types.scene.wlr_scene.create_scene(0u32)
+}
+
+fn add_rect_node(mut s: wlood.types.scene.wlr_scene.Scene, parent: u64, w: i64, h: i64) -> u64 {
+    wlood.types.scene.wlr_scene.add_rect(mut s, parent, 0, 0, w, h, 0u32)
+}
+
+/// create_scene_rect / _tree_with_rect / _deep_tree_with_rect.
+fn create_variant_node(mut s: wlood.types.scene.wlr_scene.Scene, parent: u64, w: i64, h: i64, kind: i64) -> u64 {
+    if kind == 0 {
+        return add_rect_node(mut s, parent, w, h)
+    }
+    let root = s.root
+    let tree = wlood.types.scene.wlr_scene.add_tree(mut s, parent, 0, 0)
+    if kind == 2 {
+        let inner = wlood.types.scene.wlr_scene.add_tree(mut s, tree, 0, 0)
+        add_rect_node(mut s, inner, w, h)
+        let _r = root
+        return tree
+    }
+    add_rect_node(mut s, tree, w, h)
+    tree
+}
+
+/// scene_node_get_extents over a subtree: (found, x0,y0,x1,y1).
+fn get_extents(s: wlood.types.scene.wlr_scene.Scene, root: u64) -> (bool, i64, i64, i64, i64) {
+    let stack: Vec<u64> = std.Vec.new()
+    stack.push(root)
+    let found = false
+    let x0 = 0i64
+    let y0 = 0i64
+    let x1 = 0i64
+    let y1 = 0i64
+    while stack.len() > 0 {
+        let cur = stack[stack.len() - 1]
+        stack = stack.slice(0, stack.len() - 1)
+        let n = s.nodes[cur]
+        if n.destroyed {
+            continue
+        }
+        for c in n.children.view_of() {
+            stack.push(c)
+        }
+        let is_tree = match n.kind {
+            wlood.types.scene.wlr_scene.NodeKind.Tree => true,
+            _ => false,
+        }
+        if is_tree {
+            continue
+        }
+        if !wlood.types.scene.wlr_scene.is_visible_chain(s, cur) {
+            continue
+        }
+        let r = wlood.types.scene.wlr_scene.node_rect(s, cur)
+        if r.x1 <= r.x0 || r.y1 <= r.y0 {
+            continue
+        }
+        if !found {
+            x0 = r.x0
+            y0 = r.y0
+            x1 = r.x1
+            y1 = r.y1
+            found = true
+        } else {
+            if r.x0 < x0 { x0 = r.x0 }
+            if r.y0 < y0 { y0 = r.y0 }
+            if r.x1 > x1 { x1 = r.x1 }
+            if r.y1 > y1 { y1 = r.y1 }
+        }
+    }
+    (found, x0, y0, x1, y1)
+}
+
+fn check_extents(s: wlood.types.scene.wlr_scene.Scene, root: u64, x_min: i64, y_min: i64, x_max: i64, y_max: i64) -> bool {
+    let (found, ex0, ey0, ex1, ey1) = get_extents(s, root)
+    found && ex0 == x_min && ey0 == y_min && ex1 == x_max && ey1 == y_max
+}
+
+fn reparent(mut s: wlood.types.scene.wlr_scene.Scene, idx: u64, new_parent: u64) {
+    let old = s.nodes[idx].parent
+    if old >= 0 {
+        let op = old.to_u64()
+        let kept: Vec<u64> = std.Vec.new()
+        for c in s.nodes[op].children.view_of() {
+            if c != idx {
+                kept.push(c)
+            }
+        }
+        s.nodes[op].children = kept
+    }
+    s.nodes[new_parent].children.push(idx)
+    s.nodes[idx].parent = new_parent.to_i64()
+    wlood.types.scene.wlr_scene.touch_node(mut s, idx)
+}
+
+fn extents_scenario(kind: i64) {
+    let s = scene_new()
+    let root = s.root
+    assert !get_extents(s, root).0
+    let node = create_variant_node(mut s, root, 5, 7, kind)
+    assert check_extents(s, root, 0, 0, 5, 7)
+    wlood.types.scene.wlr_scene.set_position(mut s, node, 1, 2)
+    assert check_extents(s, root, 1, 2, 6, 9)
+    let second = create_variant_node(mut s, root, 11, 23, kind)
+    assert check_extents(s, root, 0, 0, 11, 23)
+    wlood.types.scene.wlr_scene.set_position(mut s, second, 10, 10)
+    assert check_extents(s, root, 1, 2, 21, 33)
+    wlood.types.scene.wlr_scene.destroy_node(mut s, second)
+    assert check_extents(s, root, 1, 2, 6, 9)
+    wlood.types.scene.wlr_scene.set_enabled(mut s, node, false)
+    assert !get_extents(s, root).0
+    wlood.types.scene.wlr_scene.set_enabled(mut s, node, true)
+    assert check_extents(s, root, 1, 2, 6, 9)
+    wlood.types.scene.wlr_scene.destroy_node(mut s, node)
+    assert !get_extents(s, root).0
+}
+
+fn visit_walk(s: wlood.types.scene.wlr_scene.Scene, idx: u64, b: wlood.util.box.Box, stop_at: i64, mut visits: Vec<Visit>, mut stopped: bool) {
+    if stopped {
+        return
+    }
+    let n = s.nodes[idx]
+    if n.destroyed || !n.enabled {
+        return
+    }
+    let is_tree2 = match n.kind {
+        wlood.types.scene.wlr_scene.NodeKind.Tree => true,
+        _ => false,
+    }
+    if !is_tree2 {
+        let r = wlood.types.scene.wlr_scene.node_rect(s, idx)
+        let nb = wlood.util.box.Box { x: r.x0, y: r.y0, width: r.x1 - r.x0, height: r.y1 - r.y0 }
+        if wlood.util.box.intersects(nb, b) {
+            visits.push(Visit { idx, sx: r.x0, sy: r.y0 })
+            if stop_at >= 0 && idx == stop_at.to_u64() {
+                stopped = true
+                return
+            }
+        }
+    }
+    // children topmost-first (last added first)
+    let mut_i = n.children.len()
+    while mut_i > 0 {
+        mut_i = mut_i - 1
+        let c = n.children[mut_i]
+        visit_walk(s, c, b, stop_at, mut visits, mut stopped)
+        if stopped {
+            return
+        }
+    }
+    if stop_at >= 0 && visits.len() > 0 && visits[visits.len() - 1].idx == stop_at.to_u64() {
+        stopped = true
+    }
+}
+
+/// scene_nodes_in_box: (stopped, visits).
+fn nodes_in_box(s: wlood.types.scene.wlr_scene.Scene, root: u64, b: wlood.util.box.Box, stop_at: i64) -> (bool, Vec<Visit>) {
+    let visits: Vec<Visit> = std.Vec.new()
+    let stopped = false
+    visit_walk(s, root, b, stop_at, mut visits, mut stopped)
+    if stop_at >= 0 && visits.len() > 0 {
+        let i = 0u64
+        while i < visits.len() {
+            if visits[i].idx == stop_at.to_u64() {
+                return (true, visits)
+            }
+            i = i + 1
+        }
+    }
+    (stopped, visits)
+}
+
+fn tbox(x: i64, y: i64, w: i64, h: i64) -> wlood.util.box.Box {
+    wlood.util.box.Box { x, y, width: w, height: h }
+}
+
+test "test_scene_rect_extents" {
+    provide { std.os.Libc } {
+        extents_scenario(0)
+    }
+}
+
+test "test_scene_tree_extents" {
+    provide { std.os.Libc } {
+        extents_scenario(1)
+    }
+}
+
+test "test_deep_scene_tree_extents" {
+    provide { std.os.Libc } {
+        extents_scenario(2)
+    }
+}
+
+test "test_scene_extents_negative_coords" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        add_rect_node(mut s, root, 10, 10)
+        let lt = add_rect_node(mut s, root, 10, 10)
+        wlood.types.scene.wlr_scene.set_position(mut s, lt, -5, -8)
+        let rb = add_rect_node(mut s, root, 10, 10)
+        wlood.types.scene.wlr_scene.set_position(mut s, rb, 20, 25)
+        assert check_extents(s, root, -5, -8, 30, 35)
+    }
+}
+
+test "test_scene_extents_rect_set_size" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        let rect = add_rect_node(mut s, root, 5, 5)
+        assert check_extents(s, root, 0, 0, 5, 5)
+        s.nodes[rect].w = 20
+        s.nodes[rect].h = 30
+        wlood.types.scene.wlr_scene.touch_node(mut s, rect)
+        assert check_extents(s, root, 0, 0, 20, 30)
+        s.nodes[rect].w = 2
+        s.nodes[rect].h = 3
+        wlood.types.scene.wlr_scene.touch_node(mut s, rect)
+        assert check_extents(s, root, 0, 0, 2, 3)
+    }
+}
+
+test "test_scene_extents_reparent" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        let tree_a = wlood.types.scene.wlr_scene.add_tree(mut s, root, 100, 100)
+        let tree_b = wlood.types.scene.wlr_scene.add_tree(mut s, root, 0, 0)
+        let rect = add_rect_node(mut s, tree_a, 10, 10)
+        assert check_extents(s, root, 100, 100, 110, 110)
+        assert check_extents(s, tree_a, 100, 100, 110, 110)
+        reparent(mut s, rect, tree_b)
+        assert check_extents(s, root, 0, 0, 10, 10)
+        assert check_extents(s, tree_b, 0, 0, 10, 10)
+        assert !get_extents(s, tree_a).0
+    }
+}
+
+test "test_scene_extents_nested_offset" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        let tree = wlood.types.scene.wlr_scene.add_tree(mut s, root, 10, 20)
+        let rect = add_rect_node(mut s, tree, 5, 5)
+        wlood.types.scene.wlr_scene.set_position(mut s, rect, 3, 4)
+        assert check_extents(s, root, 13, 24, 18, 29)
+        assert check_extents(s, tree, 13, 24, 18, 29)
+        wlood.types.scene.wlr_scene.set_position(mut s, tree, 0, 0)
+        assert check_extents(s, root, 3, 4, 8, 9)
+    }
+}
+
+test "test_scene_extents_toggle_nested" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        let outer = wlood.types.scene.wlr_scene.add_tree(mut s, root, 0, 0)
+        let inner = wlood.types.scene.wlr_scene.add_tree(mut s, outer, 0, 0)
+        add_rect_node(mut s, root, 3, 3)
+        add_rect_node(mut s, inner, 50, 60)
+        assert check_extents(s, root, 0, 0, 50, 60)
+        wlood.types.scene.wlr_scene.set_enabled(mut s, inner, false)
+        assert check_extents(s, root, 0, 0, 3, 3)
+        assert !get_extents(s, outer).0
+        wlood.types.scene.wlr_scene.set_enabled(mut s, inner, true)
+        assert check_extents(s, root, 0, 0, 50, 60)
+    }
+}
+
+test "test_nodes_in_box_intersection" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        let inside = add_rect_node(mut s, root, 10, 10)
+        let outside = add_rect_node(mut s, root, 10, 10)
+        wlood.types.scene.wlr_scene.set_position(mut s, outside, 100, 100)
+        let (st1, v1) = nodes_in_box(s, root, tbox(0, 0, 10, 10), -1)
+        assert !st1 && v1.len() == 1 && v1[0].idx == inside && v1[0].sx == 0 && v1[0].sy == 0
+        let (_, v2) = nodes_in_box(s, root, tbox(10, 0, 10, 10), -1)
+        assert v2.len() == 0
+        let (_, v3) = nodes_in_box(s, root, tbox(9, 9, 1, 1), -1)
+        assert v3.len() == 1 && v3[0].idx == inside
+        let (_, v4) = nodes_in_box(s, root, tbox(0, 0, 0, 0), -1)
+        assert v4.len() == 0
+        let (_, v5) = nodes_in_box(s, root, tbox(0, 0, 200, 200), -1)
+        assert v5.len() == 2
+    }
+}
+
+test "test_nodes_in_box_empty_node" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        add_rect_node(mut s, root, 0, 0)
+        let (_, v) = nodes_in_box(s, root, tbox(0, 0, 10, 10), -1)
+        assert v.len() == 0
+    }
+}
+
+test "test_nodes_in_box_buffer" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        let buffer = wlood.types.scene.wlr_scene.add_buffer(mut s, root, 0, 0, std.Vec.new(), 0, 0, 0.0)
+        let (_, v1) = nodes_in_box(s, root, tbox(0, 0, 100, 100), -1)
+        assert v1.len() == 0
+        wlood.types.scene.wlr_scene.set_dest_size(mut s, buffer, 10, 10)
+        wlood.types.scene.wlr_scene.set_position(mut s, buffer, 5, 5)
+        let (_, v2) = nodes_in_box(s, root, tbox(0, 0, 100, 100), -1)
+        assert v2.len() == 1 && v2[0].idx == buffer && v2[0].sx == 5 && v2[0].sy == 5
+        let (_, v3) = nodes_in_box(s, root, tbox(0, 0, 5, 5), -1)
+        assert v3.len() == 0
+    }
+}
+
+test "test_nodes_in_box_order" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        let bottom = add_rect_node(mut s, root, 10, 10)
+        let middle = add_rect_node(mut s, root, 10, 10)
+        let top = add_rect_node(mut s, root, 10, 10)
+        let (_, v1) = nodes_in_box(s, root, tbox(0, 0, 10, 10), -1)
+        assert v1.len() == 3 && v1[0].idx == top && v1[1].idx == middle && v1[2].idx == bottom
+        wlood.types.scene.wlr_scene.raise_to_top(mut s, bottom)
+        let (_, v2) = nodes_in_box(s, root, tbox(0, 0, 10, 10), -1)
+        assert v2.len() == 3 && v2[0].idx == bottom && v2[1].idx == top && v2[2].idx == middle
+    }
+}
+
+test "test_nodes_in_box_nested" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        let outer = wlood.types.scene.wlr_scene.add_tree(mut s, root, 10, 20)
+        let inner = wlood.types.scene.wlr_scene.add_tree(mut s, outer, 3, 4)
+        let rect = add_rect_node(mut s, inner, 5, 5)
+        wlood.types.scene.wlr_scene.set_position(mut s, rect, 1, 1)
+        let (_, v1) = nodes_in_box(s, root, tbox(0, 0, 100, 100), -1)
+        assert v1.len() == 1 && v1[0].idx == rect && v1[0].sx == 14 && v1[0].sy == 25
+        let (_, v2) = nodes_in_box(s, root, tbox(0, 0, 14, 25), -1)
+        assert v2.len() == 0
+        let (_, v3) = nodes_in_box(s, inner, tbox(0, 0, 100, 100), -1)
+        assert v3.len() == 1 && v3[0].idx == rect && v3[0].sx == 14 && v3[0].sy == 25
+    }
+}
+
+test "test_nodes_in_box_subtree" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        add_rect_node(mut s, root, 10, 10)
+        let tree = wlood.types.scene.wlr_scene.add_tree(mut s, root, 0, 0)
+        let child = add_rect_node(mut s, tree, 10, 10)
+        let (_, v1) = nodes_in_box(s, tree, tbox(0, 0, 10, 10), -1)
+        assert v1.len() == 1 && v1[0].idx == child && v1[0].sx == 0 && v1[0].sy == 0
+        let (_, v2) = nodes_in_box(s, child, tbox(0, 0, 10, 10), -1)
+        assert v2.len() == 1 && v2[0].idx == child
+    }
+}
+
+test "test_nodes_in_box_disabled" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        let rect = add_rect_node(mut s, root, 10, 10)
+        let tree = wlood.types.scene.wlr_scene.add_tree(mut s, root, 0, 0)
+        let child = add_rect_node(mut s, tree, 10, 10)
+        let b = tbox(0, 0, 10, 10)
+        wlood.types.scene.wlr_scene.set_enabled(mut s, rect, false)
+        let (_, v1) = nodes_in_box(s, root, b, -1)
+        assert v1.len() == 1 && v1[0].idx == child
+        wlood.types.scene.wlr_scene.set_enabled(mut s, tree, false)
+        let (_, v2) = nodes_in_box(s, root, b, -1)
+        assert v2.len() == 0
+        let (_, v3) = nodes_in_box(s, tree, b, -1)
+        assert v3.len() == 0
+        let (_, v4) = nodes_in_box(s, rect, b, -1)
+        assert v4.len() == 0
+        wlood.types.scene.wlr_scene.set_enabled(mut s, tree, true)
+        let (_, v5) = nodes_in_box(s, root, b, -1)
+        assert v5.len() == 1 && v5[0].idx == child
+    }
+}
+
+test "test_nodes_in_box_early_exit" {
+    provide { std.os.Libc } {
+        let s = scene_new()
+        let root = s.root
+        let tree = wlood.types.scene.wlr_scene.add_tree(mut s, root, 0, 0)
+        let bottom = add_rect_node(mut s, tree, 10, 10)
+        let middle = add_rect_node(mut s, tree, 10, 10)
+        let top = add_rect_node(mut s, tree, 10, 10)
+        let b = tbox(0, 0, 10, 10)
+        let (st1, v1) = nodes_in_box(s, root, b, top.to_i64())
+        assert st1 && v1.len() == 1 && v1[0].idx == top
+        let (st2, v2) = nodes_in_box(s, root, b, middle.to_i64())
+        assert st2 && v2.len() == 2 && v2[0].idx == top && v2[1].idx == middle
+        let (st3, v3) = nodes_in_box(s, root, b, bottom.to_i64())
+        assert st3 && v3.len() == 3 && v3[2].idx == bottom
+    }
+}

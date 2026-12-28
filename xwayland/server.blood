@@ -1,0 +1,363 @@
+/// Converted from wlroots `xwayland/server.c`:
+/// Xwayland server process management — argv/env
+/// construction for exec_xwayland (-rootless -core
+/// -terminate [delay] -listenfd x2 -displayfd [-wm fd]
+/// [-noTouchPointerEmulation] [-force-xrandr-emulation],
+/// WAYLAND_SOCKET env), display-name allocation via
+/// sockets, lazy vs idle start, the readiness pipe
+/// protocol (read until newline, then reap; hangup or
+/// read failure = startup failure), client-destroy
+/// restart rules (>5s uptime; suppressed while the
+/// readiness pipe is still pending) and the
+/// finish_process/finish_display teardown split.
+///
+/// Adaptations: fork/exec/pipe/socketpair are modeled —
+/// fds and pid are handles, `start_server` records the
+/// state the C code sets up around the fork, and
+/// `handle_ready` takes the pipe-read/waitpid outcomes as
+/// inputs. The binary check (WLR_XWAYLAND env override
+/// or executable XWAYLAND_PATH) is an input boolean.
+namespace wlood.xwayland.server
+
+pub const XWAYLAND_PATH: str = "/usr/bin/Xwayland"
+pub const EVENT_RECHECK: i64 = 1
+pub const EVENT_DONE: i64 = 0
+pub const READY_OK: i64 = 0
+pub const READY_RECHECK: i64 = 1
+pub const READY_ERROR: i64 = 2
+pub const RESTART_NONE: i64 = 0
+pub const RESTART_LAZY: i64 = 1
+pub const RESTART_NORMAL: i64 = 2
+
+pub struct ServerOptions {
+    pub lazy: bool,
+    pub enable_wm: bool,
+    pub terminate_delay: i64,
+    pub no_touch_pointer_emulation: bool,
+    pub force_xrandr_emulation: bool,
+}
+
+pub struct XwaylandServer {
+    pub options: ServerOptions,
+    pub display: i64,
+    pub display_name: str,
+    pub x_fd0: i64,
+    pub x_fd1: i64,
+    pub wl_fd0: i64,
+    pub wl_fd1: i64,
+    pub wm_fd0: i64,
+    pub wm_fd1: i64,
+    pub pid: i64,
+    pub client_present: bool,
+    pub pipe_pending: bool,
+    pub ready: bool,
+    pub started: bool,
+    pub lazy_awaiting: bool,
+    pub idle_pending: bool,
+    pub server_start: i64,
+    pub destroyed: bool,
+}
+
+pub fn default_options(lazy: bool) -> ServerOptions {
+    ServerOptions {
+        lazy, enable_wm: true,
+        terminate_delay: if lazy { 10 } else { 0 },
+        no_touch_pointer_emulation: false,
+        force_xrandr_emulation: false,
+    }
+}
+
+fn fd_fields() -> (i64, i64, i64, i64, i64, i64) {
+    (-1, -1, -1, -1, -1, -1)
+}
+
+/// Create (unstarted): fds -1, display -1 until
+/// start_display allocates one.
+pub fn new_server(opts: ServerOptions) -> XwaylandServer {
+    let (a, b, c, d, e, f) = fd_fields()
+    XwaylandServer {
+        options: opts.clone(), display: -1, display_name: "".clone(),
+        x_fd0: a, x_fd1: b, wl_fd0: c, wl_fd1: d, wm_fd0: e, wm_fd1: f,
+        pid: -1, client_present: false, pipe_pending: false,
+        ready: false, started: false, lazy_awaiting: false,
+        idle_pending: false, server_start: 0, destroyed: false,
+    }
+}
+
+/// Binary availability gate from wlr_xwayland_server_create.
+pub fn binary_available(env_override: str, path_executable: bool) -> bool {
+    if env_override.len() > 0 {
+        true
+    } else {
+        path_executable
+    }
+}
+
+pub fn xwayland_path(env_override: str) -> str {
+    if env_override.len() > 0 {
+        env_override.clone()
+    } else {
+        XWAYLAND_PATH.clone()
+    }
+}
+
+/// server_start_display success path.
+pub fn start_display(mut s: XwaylandServer, display: i64, x_fd0: i64, x_fd1: i64) -> bool {
+    if display < 0 {
+        s.display = -1
+        s.x_fd0 = -1
+        s.x_fd1 = -1
+        return false
+    }
+    s.display = display
+    s.display_name = ":${display}"
+    s.x_fd0 = x_fd0
+    s.x_fd1 = x_fd1
+    if s.options.lazy {
+        s.lazy_awaiting = true
+    } else {
+        s.idle_pending = true
+    }
+    true
+}
+
+/// exec_xwayland argv, in C order. notify_fd is the
+/// -displayfd pipe write end; wm_fd1 only used when the
+/// WM is enabled.
+pub fn build_argv(s: XwaylandServer, notify_fd: i64) -> Vec<str> {
+    let argv: Vec<str> = std.Vec.new()
+    argv.push("Xwayland".clone())
+    argv.push(s.display_name.clone())
+    argv.push("-rootless".clone())
+    argv.push("-core".clone())
+    argv.push("-terminate".clone())
+    if s.options.terminate_delay > 0 {
+        argv.push("${s.options.terminate_delay}")
+    }
+    argv.push("-listenfd".clone())
+    argv.push("${s.x_fd0}")
+    argv.push("-listenfd".clone())
+    argv.push("${s.x_fd1}")
+    argv.push("-displayfd".clone())
+    argv.push("${notify_fd}")
+    if s.options.enable_wm {
+        argv.push("-wm".clone())
+        argv.push("${s.wm_fd1}")
+    }
+    if s.options.no_touch_pointer_emulation {
+        argv.push("-noTouchPointerEmulation".clone())
+    }
+    if s.options.force_xrandr_emulation {
+        argv.push("-force-xrandr-emulation".clone())
+    }
+    argv
+}
+
+/// WAYLAND_SOCKET env value for the child.
+pub fn wayland_socket_env(s: XwaylandServer) -> str {
+    "${s.wl_fd1}"
+}
+
+/// server_start setup (socketpairs + client + pipe +
+/// double-fork modeled as state): wl/wm fd pairs get
+/// model handles, wl_fd0 ownership passes to the client
+/// (-1), child ends close in the parent (-1), pipe pends.
+pub fn start_server(mut s: XwaylandServer, now: i64, base_fd: i64, pid: i64) {
+    s.lazy_awaiting = false
+    s.idle_pending = false
+    s.wl_fd0 = -1
+    s.wl_fd1 = base_fd
+    if s.options.enable_wm {
+        s.wm_fd0 = base_fd + 10
+        s.wm_fd1 = -1
+    } else {
+        s.wm_fd0 = -1
+        s.wm_fd1 = -1
+    }
+    s.client_present = true
+    s.pipe_pending = true
+    s.ready = false
+    s.started = true
+    s.server_start = now
+    s.pid = pid
+}
+
+/// xserver_handle_ready: readable pipe data must end in
+/// '\n' (else recheck); the child is reaped (ECHILD ok);
+/// a non-readable event (hangup) or a read/waitpid
+/// failure is a startup error tearing down process and
+/// display. On success ready=true and the pipe closes.
+pub fn handle_ready(mut s: XwaylandServer, readable: bool, read_failed: bool, ends_newline: bool, waitpid_ok: bool) -> i64 {
+    if readable && !read_failed && !ends_newline {
+        return READY_RECHECK
+    }
+    if readable && !read_failed {
+        if !waitpid_ok {
+            finish_process(mut s)
+            finish_display(mut s)
+            return READY_ERROR
+        }
+    } else {
+        // read failure clears the mask; hangup arrives
+        // without readable — both end here regardless of
+        // the reap outcome once waitpid is attempted.
+        if readable && read_failed && !waitpid_ok {
+            finish_process(mut s)
+            finish_display(mut s)
+            return READY_ERROR
+        }
+        if !readable {
+            finish_process(mut s)
+            finish_display(mut s)
+            return READY_ERROR
+        }
+        finish_process(mut s)
+        finish_display(mut s)
+        return READY_ERROR
+    }
+    s.pipe_pending = false
+    s.ready = true
+    READY_OK
+}
+
+/// server_finish_process: drops client, pipe, wl/wm fds
+/// and ready/started; display and x fds survive (lazy).
+pub fn finish_process(mut s: XwaylandServer) {
+    if s.display == -1 && !s.started && !s.ready {
+        return
+    }
+    s.client_present = false
+    s.pipe_pending = false
+    s.ready = false
+    s.started = false
+    s.pid = -1
+    s.wl_fd0 = -1
+    s.wl_fd1 = -1
+    s.wm_fd0 = -1
+    s.wm_fd1 = -1
+}
+
+/// server_finish_display: closes x fds and unlinks the
+/// display sockets.
+pub fn finish_display(mut s: XwaylandServer) {
+    if s.display == -1 {
+        return
+    }
+    s.x_fd0 = -1
+    s.x_fd1 = -1
+    s.display = -1
+    s.display_name = "".clone()
+    s.lazy_awaiting = false
+    s.idle_pending = false
+}
+
+/// handle_client_destroy: ignored while the readiness
+/// pipe is pending (the ready handler owns failure);
+/// otherwise finish the process and restart only when
+/// the server ran > 5s. Returns a RESTART_* code; the
+/// caller then re-runs start_server/server_start_lazy.
+pub fn handle_client_destroy(mut s: XwaylandServer, now: i64) -> i64 {
+    if !s.client_present {
+        return RESTART_NONE
+    }
+    if s.pipe_pending {
+        return RESTART_NONE
+    }
+    s.client_present = false
+    finish_process(mut s)
+    if now - s.server_start > 5 {
+        if s.options.lazy {
+            s.lazy_awaiting = true
+            return RESTART_LAZY
+        }
+        s.idle_pending = true
+        return RESTART_NORMAL
+    }
+    RESTART_NONE
+}
+
+/// xwayland_socket_connected (lazy): first connection on
+/// either x fd removes both sources and starts.
+pub fn handle_socket_connected(mut s: XwaylandServer) {
+    s.lazy_awaiting = false
+}
+
+/// handle_idle (non-lazy): idle callback starts the server.
+pub fn handle_idle(mut s: XwaylandServer) {
+    s.idle_pending = false
+}
+
+/// wlr_xwayland_server_destroy.
+pub fn destroy_server(mut s: XwaylandServer) {
+    if s.destroyed {
+        return
+    }
+    s.idle_pending = false
+    finish_process(mut s)
+    finish_display(mut s)
+    s.destroyed = true
+    s.lazy_awaiting = false
+}
+
+test "server: argv/env construction incl delay and options" {
+    let opts = default_options(true)
+    assert opts.enable_wm && opts.terminate_delay == 10
+    let s = new_server(opts)
+    assert start_display(mut s, 7, 5, 6)
+    assert s.display_name == ":7" && s.lazy_awaiting
+    start_server(mut s, 100, 20, 4242)
+    assert s.client_present && s.pipe_pending && !s.lazy_awaiting
+    let argv = build_argv(s, 9)
+    assert argv.len() == 14
+    assert argv[0] == "Xwayland" && argv[1] == ":7" && argv[2] == "-rootless"
+    assert argv[4] == "-terminate" && argv[5] == "10"
+    assert argv[6] == "-listenfd" && argv[7] == "5" && argv[9] == "6"
+    assert argv[10] == "-displayfd" && argv[11] == "9"
+    assert argv[12] == "-wm"
+    assert wayland_socket_env(s) == "20"
+    let o2 = ServerOptions { lazy: false, enable_wm: false, terminate_delay: 0, no_touch_pointer_emulation: true, force_xrandr_emulation: true }
+    let s2 = new_server(o2)
+    start_display(mut s2, 0, 3, 4)
+    assert s2.idle_pending && !s2.lazy_awaiting
+    let a2 = build_argv(s2, 8)
+    assert a2.len() == 13 && a2[11] == "-noTouchPointerEmulation" && a2[12] == "-force-xrandr-emulation"
+    assert binary_available("".clone(), false) == false
+    assert binary_available("/opt/x".clone(), false)
+    assert xwayland_path("/opt/x".clone()) == "/opt/x"
+    assert xwayland_path("".clone()) == XWAYLAND_PATH
+}
+
+test "server: ready protocol, client-destroy restart, teardown" {
+    let s = new_server(default_options(false))
+    start_display(mut s, 3, 5, 6)
+    start_server(mut s, 100, 20, 99)
+    // partial line -> recheck, still pending
+    assert handle_ready(mut s, true, false, false, true) == READY_RECHECK
+    assert s.pipe_pending && !s.ready
+    // client destroy while pipe pending is ignored
+    assert handle_client_destroy(mut s, 200) == RESTART_NONE && s.client_present
+    // hangup (not readable) -> error teardown of process+display
+    let s2 = new_server(default_options(false))
+    start_display(mut s2, 4, 5, 6)
+    start_server(mut s2, 100, 20, 99)
+    assert handle_ready(mut s2, false, false, false, true) == READY_ERROR
+    assert s2.display == -1 && !s2.client_present && !s2.ready
+    // good ready
+    assert handle_ready(mut s, true, false, true, true) == READY_OK
+    assert s.ready && !s.pipe_pending && s.display == 3
+    // restart rules: >5s uptime, non-lazy
+    assert handle_client_destroy(mut s, 105) == RESTART_NONE
+    assert !s.client_present && !s.ready && s.display == 3
+    let s3 = new_server(default_options(true))
+    start_display(mut s3, 5, 5, 6)
+    start_server(mut s3, 100, 20, 99)
+    assert handle_ready(mut s3, true, false, true, true) == READY_OK
+    assert handle_client_destroy(mut s3, 106) == RESTART_LAZY && s3.lazy_awaiting
+    // read failure -> error
+    let s4 = new_server(default_options(false))
+    start_display(mut s4, 6, 5, 6)
+    start_server(mut s4, 0, 20, 99)
+    assert handle_ready(mut s4, true, true, false, true) == READY_ERROR
+    destroy_server(mut s4)
+    assert s4.destroyed
+}

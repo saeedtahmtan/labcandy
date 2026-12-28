@@ -1,0 +1,334 @@
+/// Converted from wlroots `types/ext_image_capture_source_v1/output.c`:
+/// per-output capture sources (one per wlr_output, deduplicated by
+/// output id), refcounted start/stop locking output attach-render
+/// (and software cursors when cursors are painted), constraint
+/// refresh on mode/render-format/enabled commits, frame emission
+/// on buffer commits (damage or full), and the embedded output
+/// cursor source (entered/hotspot tracking, prev-buffer dedup).
+namespace wlood.types.ext_image_capture_source_v1.output
+
+pub const MANAGER_VERSION: u32 = 1
+
+pub struct FrameEvent {
+    pub has_frame: bool,
+    pub buffer_id: u64,
+    pub damage: wlood.util.region.Region,
+    pub constraints_updated: bool,
+}
+
+pub struct CursorFrameEvent {
+    pub has_frame: bool,
+    pub buffer_id: u64,
+}
+
+pub struct Source {
+    pub base: wlood.types.ext_image_capture_source_v1.base.Source,
+    pub output_id: u64,
+    pub enabled: bool,
+    pub num_started: u64,
+    pub render_locked: bool,
+    pub software_cursors_locked: bool,
+    pub destroyed: bool,
+    // output cursor source state
+    pub cursor_initialized: bool,
+    pub cursor_needs_frame: bool,
+    pub cursor_prev_buffer: i64,
+    pub cursor_front_buffer: i64,
+    pub cursor_swapchain_width: i64,
+    pub cursor_swapchain_height: i64,
+}
+
+pub struct Request {
+    pub output_id: u64,
+    pub client_id: u64,
+    pub accepted: bool,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub version: u32,
+    pub sources: Vec<Source>,
+    pub requests: Vec<Request>,
+}
+
+fn blank_frame() -> FrameEvent {
+    FrameEvent { has_frame: false, buffer_id: 0, damage: wlood.util.region.clear(), constraints_updated: false }
+}
+
+fn clone_source(s: Source) -> Source {
+    Source {
+        base: wlood.types.ext_image_capture_source_v1.base.clone_source(s.base),
+        output_id: s.output_id, enabled: s.enabled, num_started: s.num_started,
+        render_locked: s.render_locked, software_cursors_locked: s.software_cursors_locked,
+        destroyed: s.destroyed, cursor_initialized: s.cursor_initialized,
+        cursor_needs_frame: s.cursor_needs_frame, cursor_prev_buffer: s.cursor_prev_buffer,
+        cursor_front_buffer: s.cursor_front_buffer,
+        cursor_swapchain_width: s.cursor_swapchain_width,
+        cursor_swapchain_height: s.cursor_swapchain_height,
+    }
+}
+
+pub fn new_manager() -> Manager {
+    Manager { valid: true, version: MANAGER_VERSION, sources: std.Vec.new(), requests: std.Vec.new() }
+}
+
+pub fn find_source(mgr: Manager, output_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.sources.len() {
+        if mgr.sources[i].output_id == output_id && !mgr.sources[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn new_output_source(output_id: u64, enabled: bool) -> Source {
+    Source {
+        base: wlood.types.ext_image_capture_source_v1.base.init_source(wlood.types.ext_image_capture_source_v1.base.KIND_OUTPUT),
+        output_id, enabled, num_started: 0, render_locked: false,
+        software_cursors_locked: false, destroyed: false,
+        cursor_initialized: false, cursor_needs_frame: false,
+        cursor_prev_buffer: -1, cursor_front_buffer: -1,
+        cursor_swapchain_width: 0, cursor_swapchain_height: 0,
+    }
+}
+
+/// wlr_ext_image_capture_source_v1_create_with_raw_output:
+/// deduplicated per output. Returns (index, existed_before).
+pub fn create_with_raw_output(mut mgr: Manager, output_id: u64, enabled: bool) -> (u64, bool) {
+    let found = find_source(mgr, output_id)
+    if found >= 0 {
+        return (found.to_u64(), true)
+    }
+    let at = mgr.sources.len()
+    mgr.sources.push(new_output_source(output_id, enabled))
+    (at, false)
+}
+
+/// output_source_start: refcounted; first start locks render (and
+/// software cursors when painting cursors).
+pub fn start_source(mut mgr: Manager, idx: u64, with_cursors: bool) {
+    mgr.sources[idx].num_started = mgr.sources[idx].num_started + 1
+    if mgr.sources[idx].num_started > 1 {
+        return
+    }
+    mgr.sources[idx].render_locked = true
+    if with_cursors {
+        mgr.sources[idx].software_cursors_locked = true
+    }
+}
+
+/// output_source_stop: C asserts num_started > 0; here a stop at
+/// zero is a no-op.
+pub fn stop_source(mut mgr: Manager, idx: u64) {
+    if mgr.sources[idx].num_started == 0 {
+        return
+    }
+    mgr.sources[idx].num_started = mgr.sources[idx].num_started - 1
+    if mgr.sources[idx].num_started > 0 {
+        return
+    }
+    mgr.sources[idx].render_locked = false
+    mgr.sources[idx].software_cursors_locked = false
+}
+
+/// output_source_request_frame: schedule_frame asks the output to
+/// produce a frame; returns whether that was requested.
+pub fn request_frame(mgr: Manager, idx: u64, schedule_frame: bool) -> bool {
+    schedule_frame && mgr.sources[idx].enabled
+}
+
+/// Refresh constraints from a swapchain (source_update_buffer_
+/// constraints gated on the output being enabled).
+pub fn update_constraints(mut mgr: Manager, idx: u64, width: i64, height: i64, shm_format: u32, dmabuf_capable: bool, dmabuf_device: u64, swapchain_format: wlood.render.drm_format_set.DrmFormat, render_formats: wlood.render.drm_format_set.DrmFormatSet) {
+    if !mgr.sources[idx].enabled {
+        return
+    }
+    let b = mgr.sources[idx].base
+    wlood.types.ext_image_capture_source_v1.base.set_constraints_from_swapchain(mut b, width, height, shm_format, dmabuf_capable, dmabuf_device, swapchain_format, render_formats)
+    mgr.sources[idx].base = b
+}
+
+/// source_handle_output_commit: mode/render-format/enabled commits
+/// refresh constraints; a buffer commit emits a frame (explicit
+/// damage if committed, else full-surface damage).
+pub fn on_output_commit(mut mgr: Manager, idx: u64, committed: u64, buffer_id: u64, buffer_width: i64, buffer_height: i64, has_damage: bool, damage: wlood.util.region.Region, width: i64, height: i64, shm_format: u32, dmabuf_capable: bool, dmabuf_device: u64, swapchain_format: wlood.render.drm_format_set.DrmFormat, render_formats: wlood.render.drm_format_set.DrmFormatSet) -> FrameEvent {
+    let ev = blank_frame()
+    let constraint_bits = wlood.types.output.state.ST_MODE | wlood.types.output.state.ST_RENDER_FORMAT | wlood.types.output.state.ST_ENABLED
+    if (committed & constraint_bits) != 0 {
+        update_constraints(mut mgr, idx, width, height, shm_format, dmabuf_capable, dmabuf_device, swapchain_format, render_formats)
+        ev.constraints_updated = true
+    }
+    if (committed & wlood.types.output.state.ST_BUFFER) != 0 {
+        ev.has_frame = true
+        ev.buffer_id = buffer_id
+        if has_damage {
+            ev.damage = damage.clone()
+        } else {
+            ev.damage = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 0, y0: 0, x1: buffer_width, y1: buffer_height })
+        }
+        wlood.types.ext_image_capture_source_v1.base.signal_frame(mut mgr.sources[idx].base)
+    }
+    ev
+}
+
+// --- capture_request flow (manager side) ---
+
+pub fn create_source_request(mut mgr: Manager, output_id: u64, output_valid: bool, client_id: u64) -> i64 {
+    if !mgr.valid || !output_valid {
+        // C creates an inert source resource.
+        return -1
+    }
+    let at = mgr.requests.len()
+    mgr.requests.push(Request { output_id, client_id, accepted: false })
+    at.to_i64()
+}
+
+pub fn request_accept(mut mgr: Manager, idx: u64) -> bool {
+    if idx >= mgr.requests.len() || mgr.requests[idx].accepted {
+        return false
+    }
+    let output_id = mgr.requests[idx].output_id
+    let client_id = mgr.requests[idx].client_id
+    let (src_idx, _) = create_with_raw_output(mut mgr, output_id, true)
+    let ok = wlood.types.ext_image_capture_source_v1.base.create_resource(mut mgr.sources[src_idx].base, client_id, true)
+    if ok {
+        mgr.requests[idx].accepted = true
+    }
+    ok
+}
+
+// --- embedded output cursor source ---
+
+/// output_cursor_source_update: first non-null cursor swapchain
+/// initializes constraints; hidden/absent hardware cursor means
+/// not entered; size changes re-emit constraints.
+pub fn cursor_update(mut mgr: Manager, idx: u64, has_cursor_swapchain: bool, swapchain_width: i64, swapchain_height: i64, cursor_visible: bool, cursor_x: i64, cursor_y: i64, hotspot_x: i64, hotspot_y: i64) {
+    if has_cursor_swapchain && !mgr.sources[idx].cursor_initialized {
+        mgr.sources[idx].cursor_initialized = true
+    }
+    if has_cursor_swapchain {
+        let b = wlood.types.ext_image_capture_source_v1.base.clone_source(mgr.sources[idx].base)
+        if b.width != swapchain_width || b.height != swapchain_height {
+            let nb = b
+            nb.width = swapchain_width
+            nb.height = swapchain_height
+            nb.constraints_pending = true
+            mgr.sources[idx].base = nb
+        }
+    }
+    mgr.sources[idx].cursor_swapchain_width = swapchain_width
+    mgr.sources[idx].cursor_swapchain_height = swapchain_height
+    if !cursor_visible {
+        wlood.types.ext_image_capture_source_v1.base.cursor_update(mut mgr.sources[idx].base, false, 0, 0, 0, 0)
+        return
+    }
+    wlood.types.ext_image_capture_source_v1.base.cursor_update(mut mgr.sources[idx].base, true, cursor_x, cursor_y, hotspot_x, hotspot_y)
+}
+
+pub fn cursor_request_frame(mut mgr: Manager, idx: u64, schedule_frame: bool) {
+    if schedule_frame {
+        mgr.sources[idx].cursor_needs_frame = true
+    }
+}
+
+/// output_cursor_source_handle_output_commit frame part: emit
+/// when the front buffer changed since the last emission or a
+/// frame was requested; always clears needs_frame afterwards.
+pub fn on_cursor_commit(mut mgr: Manager, idx: u64) -> CursorFrameEvent {
+    let ev = CursorFrameEvent { has_frame: false, buffer_id: 0 }
+    let front = mgr.sources[idx].cursor_front_buffer
+    if front >= 0 && (front != mgr.sources[idx].cursor_prev_buffer || mgr.sources[idx].cursor_needs_frame) {
+        ev.has_frame = true
+        ev.buffer_id = front.to_u64()
+        mgr.sources[idx].cursor_prev_buffer = front
+        wlood.types.ext_image_capture_source_v1.base.signal_frame(mut mgr.sources[idx].base)
+    }
+    mgr.sources[idx].cursor_needs_frame = false
+    ev
+}
+
+pub fn cursor_release_prev_buffer(mut mgr: Manager, idx: u64) {
+    mgr.sources[idx].cursor_prev_buffer = -1
+}
+
+pub fn set_cursor_front_buffer(mut mgr: Manager, idx: u64, buffer_id: i64) {
+    mgr.sources[idx].cursor_front_buffer = buffer_id
+}
+
+/// wlr_output_try_from_ext_image_capture_source_v1.
+pub fn output_try_from_source(s: Source) -> u64 {
+    if s.base.kind == wlood.types.ext_image_capture_source_v1.base.KIND_OUTPUT {
+        return s.output_id
+    }
+    0
+}
+
+pub fn get_source(mgr: Manager, idx: u64) -> Option<Source> {
+    if idx >= mgr.sources.len() {
+        return Option.None
+    }
+    Option.Some(clone_source(mgr.sources[idx]))
+}
+
+/// output addon destroy.
+pub fn destroy_source(mut mgr: Manager, idx: u64) {
+    wlood.types.ext_image_capture_source_v1.base.finish_source(mut mgr.sources[idx].base)
+    mgr.sources[idx].destroyed = true
+    mgr.sources[idx].render_locked = false
+    mgr.sources[idx].software_cursors_locked = false
+}
+
+pub fn destroy_manager(mut mgr: Manager) {
+    mgr.valid = false
+    mgr.sources = std.Vec.new()
+    mgr.requests = std.Vec.new()
+}
+
+test "output capture source: dedup, refcount, commit, cursor" {
+    let mgr = new_manager()
+    let (a, existed_a) = create_with_raw_output(mut mgr, 5, true)
+    assert !existed_a
+    let (b, existed_b) = create_with_raw_output(mut mgr, 5, true)
+    assert existed_b && a == b
+    let fmt = wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.XRGB8888)
+    let render = wlood.render.drm_format_set.new_set()
+    let ev = on_output_commit(mut mgr, a, wlood.types.output.state.ST_MODE, 0, 0, 0, false, wlood.util.region.clear(), 800, 600, wlood.render.drm_fourcc.XRGB8888, false, 0, fmt, render)
+    assert ev.constraints_updated && !ev.has_frame
+    assert mgr.sources[a].base.width == 800
+    let ev2 = on_output_commit(mut mgr, a, wlood.types.output.state.ST_BUFFER, 42, 800, 600, false, wlood.util.region.clear(), 800, 600, wlood.render.drm_fourcc.XRGB8888, false, 0, fmt, render)
+    assert ev2.has_frame && ev2.buffer_id == 42 && !wlood.util.region.is_empty(ev2.damage)
+    start_source(mut mgr, a, true)
+    start_source(mut mgr, a, false)
+    assert mgr.sources[a].num_started == 2 && mgr.sources[a].render_locked && mgr.sources[a].software_cursors_locked
+    stop_source(mut mgr, a)
+    assert mgr.sources[a].render_locked
+    stop_source(mut mgr, a)
+    assert !mgr.sources[a].render_locked && !mgr.sources[a].software_cursors_locked
+    stop_source(mut mgr, a)
+    assert mgr.sources[a].num_started == 0
+    assert request_frame(mgr, a, true) && !request_frame(mgr, a, false)
+    // cursor source
+    cursor_update(mut mgr, a, true, 64, 64, true, 10, 20, 3, 4)
+    assert mgr.sources[a].base.cursor.entered && mgr.sources[a].base.cursor.x == 10
+    cursor_update(mut mgr, a, true, 64, 64, false, 0, 0, 0, 0)
+    assert !mgr.sources[a].base.cursor.entered
+    set_cursor_front_buffer(mut mgr, a, 77)
+    assert on_cursor_commit(mut mgr, a).has_frame
+    assert !on_cursor_commit(mut mgr, a).has_frame
+    cursor_release_prev_buffer(mut mgr, a)
+    assert on_cursor_commit(mut mgr, a).has_frame
+    cursor_request_frame(mut mgr, a, true)
+    assert on_cursor_commit(mut mgr, a).has_frame
+    // request flow + try_from
+    assert create_source_request(mut mgr, 9, false, 1) == -1
+    let r = create_source_request(mut mgr, 9, true, 1)
+    assert r == 0 && request_accept(mut mgr, 0)
+    assert !request_accept(mut mgr, 0)
+    let got = get_source(mgr, a)
+    assert got.is_some()
+    assert output_try_from_source(mgr.sources[a]) == 5
+    destroy_source(mut mgr, a)
+    assert mgr.sources[a].destroyed && find_source(mgr, 5) == -1
+}
