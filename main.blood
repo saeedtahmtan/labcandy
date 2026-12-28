@@ -155,10 +155,6 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         } else {
             std.sys.Stdio.write_out("wlood: gpu offscreen unavailable (software rendering)\n")?
         }
-        if !cli.startup.is_empty() {
-            spawn_startup(cli.startup, path.clone())?
-            std.sys.Stdio.write_out("wlood: started ${cli.startup[0]}\n")?
-        }
         // Nested presentation: a client connection to the host
         // compositor, used as our output when a host socket was
         // detected. Without one we run headless (render-only).
@@ -185,6 +181,14 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         if nested.connected {
             let first = wlood.scene.new(wlood.server.OUTPUT_W, wlood.server.OUTPUT_H)
             wlood.nested.present(mut nested, first)
+        }
+        // Spawn the startup client only once we're about to serve:
+        // clients that connect during the nested handshake sit in
+        // the listen backlog and their init bursts arrive coalesced,
+        // which trips fd demarshalling races in GLFW/Mesa clients.
+        if !cli.startup.is_empty() {
+            spawn_startup(cli.startup, path.clone())?
+            std.sys.Stdio.write_out("wlood: started ${cli.startup[0]}\n")?
         }
         loop {
             let conn = std.sys.Unix.accept(listener)?
