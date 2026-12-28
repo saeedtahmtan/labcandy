@@ -90,6 +90,7 @@ pub struct Client {
     pub ptr_surface: u32
     pub kb_surface: u32
     pub next_synth: u32
+    pub held_fds: Vec<std.os.Fd>
 }
 
 pub fn new_client() -> Client {
@@ -103,6 +104,7 @@ pub fn new_client() -> Client {
         ptr_surface: 0,
         kb_surface: 0,
         next_synth: 0x40000000,
+        held_fds: std.Vec.new(),
     }
     push_object(mut c, 1, Obj.Display)
     c
@@ -192,6 +194,9 @@ fn next_serial(mut c: Client) -> u32 {
 
 /// Consume a whole client, closing every pool mapping it owns.
 pub fn close_client(move c: Client) needs { std.os.Libc } {
+    for fd in move c.held_fds {
+        std.os.close_quiet(move fd)
+    }
     for entry in move c.entries {
         consume_old(move entry.obj)
     }
@@ -388,7 +393,7 @@ fn import_buffer_pool(mut c: Client, pool_id: u32, raw_fd: i32) needs { std.sys.
 
 /// Send zwp_linux_dmabuf_feedback_v1 events: main_device + format_table
 /// (linear modifier only) + done. `full=false` sends only done.
-fn send_dmabuf_feedback(mut c: Client, fb: u32, full: bool) needs { std.os.FdAtSys } {
+fn send_dmabuf_feedback(mut c: Client, fb: u32, full: bool) needs { std.os.FdAtSys, std.sys.Fs } {
     if full {
         let dev = render_node_raw()
         if dev >= 0 {
@@ -403,9 +408,16 @@ fn send_dmabuf_feedback(mut c: Client, fb: u32, full: bool) needs { std.os.FdAtS
             wlood.wire.put_u32(mut table, 0) // modifier lo: LINEAR (0)
             wlood.wire.put_u32(mut table, 0) // modifier hi
         }
-        let raw = try { std.os.FdAtSys.open("/tmp/wlood-dmabuf-fmt", 577, 420)? } catch { std.os.Errno { .. } => -1 }
+        // Keep the fd in held_fds: out_fds sends the raw number, and
+        // the caller flushes after dispatch returns.
+        let raw = try {
+            let f = std.sys.Fs.open("/tmp/wlood-dmabuf-fmt", std.sys.OpenHow.ReadWriteCreateTrunc)?
+            let _w = try { std.sys.Fs.write_at(f, 0, table.view_of())? } catch { std.sys.IoError { .. } => 0u64 }
+            let r = f.borrow().raw_fd()
+            std.Vec.push(mut c.held_fds, f)
+            r
+        } catch { std.sys.IoError { .. } => -1 }
         if raw >= 0 {
-            let _w = std.os.FdAtSys.write(raw, table.view_of()) ?? 0
             std.Vec.push(mut c.out_fds, raw)
             let at2 = emit_begin(mut c, fb, 0) // format_table
             wlood.wire.put_i32(mut c.out, raw)
