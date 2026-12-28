@@ -777,7 +777,12 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     push_object(mut c, s.frame_cb, Obj.Callback { serial: 0 })
                 }
                 6 => { // commit
+                    let prev_buffer = s.committed
                     s.committed = s.buffer
+                    if prev_buffer != 0 && prev_buffer != s.buffer {
+                        let at_rel = emit_begin(mut c, prev_buffer, 0) // wl_buffer.release
+                        emit_end(mut c, at_rel, prev_buffer, 0)
+                    }
                     c.dirty = true
                     if s.frame_cb != 0 {
                         let serial = next_serial(mut c)
