@@ -170,6 +170,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 surface: 0, buffer: 0, xdg_surface: 0, toplevel: 0, comp_version: 0, connected: false, next_id: 10,
                 seat: 0, kb: 0, ptr: 0, events: std.Vec.new(),
                 keymap_format: 0, keymap_data: std.Vec.new(), keymap_gen: 0,
+                shm: 0, cursor_w: 0, cursor_h: 0,
                 cursor_surface: 0, cursor_buffer: 0, cursor_map: std.SharedReadWriteMap.empty(), last_serial: 0,
             }
         }
@@ -350,8 +351,12 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                     conns[fi].last_cursor_hx = chx
                     conns[fi].last_cursor_hy = chy
                 }
-            } else {
+            } else if conns[fi].cursor_sent {
+                // Pointer left this client: restore the default
+                // arrow so the host doesn't keep showing the last
+                // client cursor (e.g. a text I-beam) everywhere.
                 conns[fi].cursor_sent = false
+                wlood.nested.set_host_cursor(mut nested, std.Vec.new(), 0, 0, 0, 0, false)
             }
             if conns[fi].client.out.len() > 0 || conns[fi].client.out_fds.len() > 0 {
                 let _sent = wlood.fdpass.FdPass.send_fds(craw, conns[fi].client.out.view_of(), conns[fi].client.out_fds.view_of())

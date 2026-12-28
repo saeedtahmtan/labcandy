@@ -2031,7 +2031,7 @@ pub fn client_cursor_state(mut c: Client) -> (bool, u32, Vec<u32>, u32, u32, i32
             opaque = opaque + 1
         }
     }
-    if opaque * 8 < total {
+    if opaque * 4 < total {
         return (false, 0u32, empty, 0u32, 0u32, 0i32, 0i32)
     }
     (true, buffer_id, pixels, b.width.to_u32(), b.height.to_u32(), chx, chy)
@@ -2067,7 +2067,7 @@ fn cursor_opaque_enough(mut c: Client, buffer_id: u32) -> bool needs { std.os.Li
             return false
         }
     }
-    opaque * 8 >= total
+    opaque * 4 >= total
 }
 
 fn move_surface_to(mut c: Client, surf: u32, nx: i64, ny: i64) needs { std.os.Libc } {
