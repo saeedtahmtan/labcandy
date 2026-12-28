@@ -403,17 +403,12 @@ fn import_buffer_pool(mut c: Client, pool_id: u32, raw_fd: i32) needs { std.sys.
     push_object(mut c, pool_id, Obj.Pool(map))
 }
 
-/// Send zwp_linux_dmabuf_feedback_v1 events: main_device + format_table
-/// (linear modifier only) + done. `full=false` sends only done.
+/// Send zwp_linux_dmabuf_feedback_v1 (v6) events. Full sequence:
+/// format_table, tranche_target_device (render node dev_t),
+/// tranche_flags(SAMPLING), tranche_done, done. `full=false`
+/// sends only done (meaning: use the default feedback).
 fn send_dmabuf_feedback(mut c: Client, fb: u32, full: bool) needs { std.os.FdAtSys, std.sys.Fs } {
     if full {
-        let dev = render_node_raw()
-        if dev >= 0 {
-            std.Vec.push(mut c.out_fds, dev)
-            let at = emit_begin(mut c, fb, 1) // main_device
-            wlood.wire.put_i32(mut c.out, dev)
-            emit_end(mut c, at, fb, 1)
-        }
         let table = std.Vec.with_capacity_u8(64)
         for fmt in [0u32, 1u32] {
             wlood.wire.put_u32(mut table, fmt)
@@ -431,14 +426,26 @@ fn send_dmabuf_feedback(mut c: Client, fb: u32, full: bool) needs { std.os.FdAtS
         } catch { std.sys.IoError { .. } => -1 }
         if raw >= 0 {
             std.Vec.push(mut c.out_fds, raw)
-            let at2 = emit_begin(mut c, fb, 0) // format_table
+            let at = emit_begin(mut c, fb, 1) // format_table
             wlood.wire.put_i32(mut c.out, raw)
             wlood.wire.put_u32(mut c.out, table.len().to_u32())
-            emit_end(mut c, at2, fb, 0)
+            emit_end(mut c, at, fb, 1)
         }
+        // dev_t of /dev/dri/renderD128: makedev(226, 128) — DRM render
+        // nodes are major 226 by kernel ABI, first node minor 128.
+        let devt: u64 = 57984
+        let at2 = emit_begin(mut c, fb, 4) // tranche_target_device
+        wlood.wire.put_u32(mut c.out, 8)
+        std.Vec.push_u64_le(mut c.out, devt)
+        emit_end(mut c, at2, fb, 4)
+        let at3 = emit_begin(mut c, fb, 6) // tranche_flags
+        wlood.wire.put_u32(mut c.out, 2) // SAMPLING
+        emit_end(mut c, at3, fb, 6)
+        let at4 = emit_begin(mut c, fb, 3) // tranche_done
+        emit_end(mut c, at4, fb, 3)
     }
-    let at3 = emit_begin(mut c, fb, 2) // done
-    emit_end(mut c, at3, fb, 2)
+    let at5 = emit_begin(mut c, fb, 0) // done
+    emit_end(mut c, at5, fb, 0)
 }
 
 /// Handle one request. `fds` holds descriptors that arrived with this
@@ -791,7 +798,12 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
         }
         Obj.Dmabuf => {
             match h.opcode {
-                0 => { // create_params: new id, fd (attached), width, height, format, flags
+                0 => { // destroy
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                1 => { // create_params: new id, fd (attached), width, height, format, flags
                     let id = wlood.wire.read_u32(mut r)?
                     let width = wlood.wire.read_i32(mut r) ?? 0
                     let height = wlood.wire.read_i32(mut r) ?? 0
@@ -802,21 +814,16 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                         width: width.to_i64(), height: height.to_i64(), format, fd, offset: 0, stride: 0, planes: 0,
                     }))
                 }
-                1 => { // get_default_feedback: new id
+                2 => { // get_default_feedback: new id
                     let id = wlood.wire.read_u32(mut r)?
                     push_object(mut c, id, Obj.DmabufFeedback)
                     send_dmabuf_feedback(mut c, id, true)
                 }
-                2 => { // get_surface_feedback: new id, surface
+                3 => { // get_surface_feedback: new id, surface
                     let id = wlood.wire.read_u32(mut r)?
                     let _surface = wlood.wire.read_u32(mut r) ?? 0
                     push_object(mut c, id, Obj.DmabufFeedback)
                     send_dmabuf_feedback(mut c, id, false)
-                }
-                3 => { // release (v5)
-                    send_delete_id(mut c, h.object)
-                    put_back(mut c, h.object, Obj.Gone)
-                    return
                 }
                 _ => {},
             }
@@ -827,8 +834,17 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
         }
         Obj.DmabufParams(p0) => {
             match h.opcode {
-                0 => { // add_plane: fd (attached), offset, stride, modifier hi/lo
+                0 => { // destroy
+                    if p0.fd >= 0 {
+                        std.os.close_quiet(std.os.from_raw(p0.fd))
+                    }
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                1 => { // add: fd (attached), plane_idx, offset, stride, modifier hi/lo
                     let fd = take_fd(fds, mut fd_pos)
+                    let _plane = wlood.wire.read_u32(mut r) ?? 0
                     let offset = wlood.wire.read_u32(mut r) ?? 0
                     let stride = wlood.wire.read_u32(mut r) ?? 0
                     let _mhi = wlood.wire.read_u32(mut r) ?? 0
@@ -844,28 +860,35 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     p.planes = p.planes + 1
                     put_back(mut c, h.object, Obj.DmabufParams(p))
                 }
-                1 => { // create: new buffer id, flags
-                    let id = wlood.wire.read_u32(mut r) ?? 0
-                    let _flags = wlood.wire.read_u32(mut r) ?? 0
-                    import_buffer_pool(mut c, h.object, p0.fd)
-                    push_object(mut c, id, Obj.Buffer(BufferState {
-                        pool: h.object, offset: p0.offset, width: p0.width,
-                        height: p0.height, stride: p0.stride, format: p0.format,
-                    }))
-                    // Params entry converted to the pool above (same id):
-                    // nothing to put back.
-                }
-                2 => { // create_improved: new buffer id, format, width, height, flags
-                    let id = wlood.wire.read_u32(mut r) ?? 0
-                    let format = wlood.wire.read_u32(mut r) ?? p0.format
+                2 => { // create: width, height, format, flags; buffer id via created event
                     let width = wlood.wire.read_i32(mut r) ?? 0
                     let height = wlood.wire.read_i32(mut r) ?? 0
+                    let format = wlood.wire.read_u32(mut r) ?? 0
+                    let _flags = wlood.wire.read_u32(mut r) ?? 0
+                    import_buffer_pool(mut c, h.object, p0.fd)
+                    let buffer_id = c.next_synth
+                    c.next_synth = c.next_synth + 1
+                    push_object(mut c, buffer_id, Obj.Buffer(BufferState {
+                        pool: h.object, offset: p0.offset, width: width.to_i64(),
+                        height: height.to_i64(), stride: p0.stride, format,
+                    }))
+                    let at = emit_begin(mut c, h.object, 0) // created(buffer)
+                    wlood.wire.put_u32(mut c.out, buffer_id)
+                    emit_end(mut c, at, h.object, 0)
+                    // Params entry converted to the pool above (same id).
+                }
+                3 => { // create_immed: new buffer id, width, height, format, flags
+                    let id = wlood.wire.read_u32(mut r) ?? 0
+                    let width = wlood.wire.read_i32(mut r) ?? 0
+                    let height = wlood.wire.read_i32(mut r) ?? 0
+                    let format = wlood.wire.read_u32(mut r) ?? 0
                     let _flags = wlood.wire.read_u32(mut r) ?? 0
                     import_buffer_pool(mut c, h.object, p0.fd)
                     push_object(mut c, id, Obj.Buffer(BufferState {
                         pool: h.object, offset: p0.offset, width: width.to_i64(),
                         height: height.to_i64(), stride: p0.stride, format,
                     }))
+                    // Params entry converted to the pool above (same id).
                 }
                 _ => {
                     put_back(mut c, h.object, Obj.DmabufParams(p0))
