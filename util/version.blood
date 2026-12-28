@@ -1,0 +1,19 @@
+/// Converted from wlroots `util/version.c` (+ meson version
+/// 0.21.0-dev): version getters.
+namespace wlood.util.version
+
+pub fn major() -> i64 {
+    0
+}
+
+pub fn minor() -> i64 {
+    21
+}
+
+pub fn micro() -> i64 {
+    0
+}
+
+test "version: matches meson 0.21.0-dev" {
+    assert major() == 0 && minor() == 21 && micro() == 0
+}

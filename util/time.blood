@@ -1,0 +1,50 @@
+/// Converted from wlroots `util/time.c`: timespec arithmetic.
+namespace wlood.util.time
+
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: i64,
+}
+
+const NSEC_PER_SEC: i64 = 1000000000
+
+pub fn to_msec(t: Timespec) -> i64 {
+    t.sec * 1000 + t.nsec / 1000000
+}
+
+pub fn to_nsec(t: Timespec) -> i64 {
+    t.sec * NSEC_PER_SEC + t.nsec
+}
+
+pub fn from_nsec(nsec: i64) -> Timespec {
+    Timespec { sec: nsec / NSEC_PER_SEC, nsec: nsec % NSEC_PER_SEC }
+}
+
+/// CLOCK_MONOTONIC now (std.perf.now_ns intrinsic).
+pub fn now_monotonic() -> Timespec {
+    from_nsec(std.perf.now_ns().to_i64())
+}
+
+pub fn now_msec() -> i64 {
+    to_msec(now_monotonic())
+}
+
+pub fn sub(a: Timespec, b: Timespec) -> Timespec {
+    let sec = a.sec - b.sec
+    let nsec = a.nsec - b.nsec
+    if nsec < 0 {
+        sec = sec - 1
+        nsec = nsec + NSEC_PER_SEC
+    }
+    Timespec { sec, nsec }
+}
+
+test "time: conversions and sub normalize negatives" {
+    let t = from_nsec(1500000001)
+    assert t.sec == 1 && t.nsec == 500000001
+    assert to_msec(t) == 1500
+    assert to_nsec(t) == 1500000001
+    let d = sub(Timespec { sec: 2, nsec: 100 }, Timespec { sec: 1, nsec: 200 })
+    assert d.sec == 0 && d.nsec == 999999900
+    assert now_msec() >= 0
+}

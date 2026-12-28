@@ -1,0 +1,92 @@
+/// Converted from wlroots `util/rect_union.c`: efficient
+/// accumulation of rects into a disjoint union, with a
+/// bounding-box fallback past 1024 pending rects (the C
+/// alloc-failure path), built on util.region.
+namespace wlood.util.rect_union
+
+pub struct RectUnion {
+    pub bounding_box: wlood.util.region.Rect,
+    pub reg: wlood.util.region.Region,
+    pub unsorted: Vec<wlood.util.region.Rect>,
+    pub alloc_failure: bool,
+}
+
+fn bb_invalid(b: wlood.util.region.Rect) -> bool {
+    b.x0 >= b.x1 || b.y0 >= b.y1
+}
+
+pub fn init() -> RectUnion {
+    RectUnion {
+        bounding_box: wlood.util.region.Rect { x0: 9223372036854775807, y0: 9223372036854775807, x1: -9223372036854775807, y1: -9223372036854775807 },
+        reg: wlood.util.region.new_region(),
+        unsorted: std.Vec.new(),
+        alloc_failure: false,
+    }
+}
+
+pub fn add(mut ru: RectUnion, b: wlood.util.region.Rect) {
+    if bb_invalid(b) {
+        return
+    }
+    let bb = ru.bounding_box
+    ru.bounding_box = wlood.util.region.Rect {
+        x0: if b.x0 < bb.x0 { b.x0 } else { bb.x0 },
+        y0: if b.y0 < bb.y0 { b.y0 } else { bb.y0 },
+        x1: if b.x1 > bb.x1 { b.x1 } else { bb.x1 },
+        y1: if b.y1 > bb.y1 { b.y1 } else { bb.y1 },
+    }
+    if ru.alloc_failure {
+        return
+    }
+    if ru.unsorted.len() >= 1024 {
+        ru.alloc_failure = true
+        ru.unsorted = std.Vec.new()
+        return
+    }
+    ru.unsorted.push(b)
+}
+
+/// Compute the disjoint union of everything added so far,
+/// merged into the accumulated region (C rect_union_evaluate).
+pub fn evaluate(mut ru: RectUnion) -> wlood.util.region.Region {
+    if ru.alloc_failure {
+        if bb_invalid(ru.bounding_box) {
+            ru.reg = wlood.util.region.new_region()
+        } else {
+            ru.reg = wlood.util.region.from_rect(ru.bounding_box)
+        }
+        return wlood.util.region.Region { rects: ru.reg.rects.clone() }
+    }
+    let reg = wlood.util.region.normalize(ru.unsorted.clone())
+    ru.reg = wlood.util.region.union(ru.reg, reg)
+    ru.unsorted = std.Vec.new()
+    wlood.util.region.Region { rects: ru.reg.rects.clone() }
+}
+
+pub fn finish(mut ru: RectUnion) {
+    ru.reg = wlood.util.region.new_region()
+    ru.unsorted = std.Vec.new()
+}
+
+test "rect_union: disjoint cover, interleaved evaluate, fallback" {
+    let ru = init()
+    add(mut ru, wlood.util.region.Rect { x0: 0, y0: 0, x1: 10, y1: 10 })
+    add(mut ru, wlood.util.region.Rect { x0: 5, y0: 5, x1: 15, y1: 15 })
+    let r = evaluate(mut ru)
+    let area = 0i64
+    for q in r.rects.view_of() {
+        area = area + (q.x1 - q.x0) * (q.y1 - q.y0)
+    }
+    assert area == 175
+    // interleaved add + evaluate accumulates
+    add(mut ru, wlood.util.region.Rect { x0: 100, y0: 100, x1: 110, y1: 110 })
+    let r2 = evaluate(mut ru)
+    let area2 = 0i64
+    for q in r2.rects.view_of() {
+        area2 = area2 + (q.x1 - q.x0) * (q.y1 - q.y0)
+    }
+    assert area2 == 275
+    // invalid rects ignored
+    add(mut ru, wlood.util.region.Rect { x0: 10, y0: 10, x1: 10, y1: 20 })
+    assert evaluate(mut ru).rects.len() == r2.rects.len()
+}

@@ -2,5 +2,5 @@ Package {
     name: "wlood"
     version: "0.1.0"
     entry: "wlood.main"
-    ffi: Ffi { symbols: ["poll"] }
+    ffi: Ffi { symbols: ["poll", "open", "read", "close", "unlink", "fcntl", "ftruncate"] }
 }

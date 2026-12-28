@@ -1,0 +1,70 @@
+/// Converted from wlroots `util/array.c` (wl_array helpers):
+/// remove_at (memmove semantics) and the realloc growth policy
+/// (alloc starts at 16, doubles, hysteresis at 1/4 full).
+/// Blood Vec manages storage; `alloc` mirrors wlroots accounting.
+namespace wlood.util.array
+
+pub struct ByteArray {
+    pub data: Vec<u8>,
+    pub size: u64,
+    pub alloc: u64,
+}
+
+pub fn new_array() -> ByteArray {
+    ByteArray { data: std.Vec.new(), size: 0, alloc: 0 }
+}
+
+/// Remove `size` bytes at `offset`, shifting the tail left.
+pub fn remove_at(mut a: ByteArray, offset: u64, size: u64) {
+    if offset + size > a.size {
+        return
+    }
+    let tail_start = offset + size
+    let i = 0u64
+    while offset + i < a.size - size {
+        a.data[offset + i] = a.data[tail_start + i]
+        i = i + 1
+    }
+    a.size = a.size - size
+    a.data = a.data.slice(0, a.size)
+}
+
+/// Growth policy from array_realloc: returns the allocation
+/// wlroots would choose for `size` given current `alloc`.
+pub fn alloc_for(alloc: u64, size: u64) -> u64 {
+    let a = if alloc > 0 && size > alloc / 4 { alloc } else { 16 }
+    while a < size {
+        a = a * 2
+    }
+    a
+}
+
+/// Grow bookkeeping to hold at least `size` bytes.
+pub fn ensure(move a: ByteArray, size: u64) -> ByteArray {
+    a.alloc = alloc_for(a.alloc, size)
+    while a.data.len() < size {
+        std.Vec.push_byte(mut a.data, 0)
+    }
+    a
+}
+
+pub fn push_byte(mut a: ByteArray, b: u8) {
+    let need = a.size + 1
+    a = ensure(move a, need)
+    a.data[a.size] = b
+    a.size = a.size + 1
+}
+
+test "array: remove_at memmoves, alloc policy matches C" {
+    assert alloc_for(0, 1) == 16
+    assert alloc_for(16, 16) == 16
+    assert alloc_for(16, 17) == 32
+    assert alloc_for(64, 10) == 16
+    let a = new_array()
+    for b in [1u8, 2, 3, 4, 5] {
+        push_byte(mut a, b)
+    }
+    assert a.size == 5 && a.alloc == 16
+    remove_at(mut a, 1, 2)
+    assert a.size == 3 && a.data[0] == 1 && a.data[1] == 4 && a.data[2] == 5
+}

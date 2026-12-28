@@ -1,0 +1,65 @@
+/// Converted from wlroots `util/utf8.c`: strict UTF-8
+/// well-formedness check (Unicode 15.0 Table 3-7 ranges).
+/// Input is a byte slice; a NUL byte terminates like C's string.
+namespace wlood.util.utf8
+
+fn in_range(x: u8, low: u8, high: u8) -> bool {
+    x >= low && x <= high
+}
+
+pub fn is_utf8(bytes: [u8]) -> bool {
+    // [lo,hi] for byte 0, then (lo,hi) pairs per continuation byte.
+    let ranges: [[u8; 8]; 9] = [
+        [0x00, 0x7F, 0, 0, 0, 0, 0, 0],
+        [0xC2, 0xDF, 0x80, 0xBF, 0, 0, 0, 0],
+        [0xE0, 0xE0, 0xA0, 0xBF, 0x80, 0xBF, 0, 0],
+        [0xE1, 0xEC, 0x80, 0xBF, 0x80, 0xBF, 0, 0],
+        [0xED, 0xED, 0x80, 0x9F, 0x80, 0xBF, 0, 0],
+        [0xEE, 0xEF, 0x80, 0xBF, 0x80, 0xBF, 0, 0],
+        [0xF0, 0xF0, 0x90, 0xBF, 0x80, 0xBF, 0x80, 0xBF],
+        [0xF1, 0xF3, 0x80, 0xBF, 0x80, 0xBF, 0x80, 0xBF],
+        [0xF4, 0xF4, 0x80, 0x8F, 0x80, 0xBF, 0x80, 0xBF],
+    ]
+    let lengths: [u64; 9] = [1, 2, 3, 3, 3, 3, 4, 4, 4]
+    let i = 0u64
+    while i < bytes.len() {
+        let b0 = bytes[i]
+        if b0 == 0 {
+            return true
+        }
+        let accepted = false
+        let r = 0u64
+        while r < 9 {
+            if !in_range(b0, ranges[r][0], ranges[r][1]) {
+                r = r + 1
+                continue
+            }
+            let len = lengths[r]
+            let j = 1u64
+            while j < len {
+                if i + j >= bytes.len() || !in_range(bytes[i + j], ranges[r][2 * j], ranges[r][2 * j + 1]) {
+                    return false
+                }
+                j = j + 1
+            }
+            i = i + len
+            accepted = true
+            break
+        }
+        if !accepted {
+            return false
+        }
+    }
+    true
+}
+
+test "utf8: accepts valid, rejects overlong/surrogate/truncated" {
+    assert is_utf8(b"hello")
+    assert is_utf8(b"caf\xc3\xa9")
+    assert is_utf8(b"\xf0\x9f\x98\x80")
+    assert !is_utf8(b"\xc0\x80")
+    assert !is_utf8(b"\xed\xa0\x80")
+    assert !is_utf8(b"\xf4\x90\x80\x80")
+    assert !is_utf8(b"\xe2\x82")
+    assert !is_utf8(b"\xff")
+}

@@ -1,0 +1,78 @@
+/// Converted from wlroots `util/global.c`
+/// (wlr_global_destroy_safe): a global is removed from
+/// advertising immediately, but the underlying object is only
+/// destroyed 5000ms later (workaround for clients binding a
+/// just-removed global, wayland issue #10), or at display
+/// teardown. Here the timer is driven by the caller's event
+/// loop clock: `collect_due` returns globals whose grace
+/// period elapsed.
+namespace wlood.util.global
+
+@derive(Copy)
+pub struct GlobalReg {
+    pub id: u64,
+    pub removed: bool,
+    pub destroy_at_ms: i64,
+}
+
+pub struct GlobalRegistry {
+    pub items: Vec<GlobalReg>,
+}
+
+pub fn new_registry() -> GlobalRegistry {
+    GlobalRegistry { items: std.Vec.new() }
+}
+
+pub fn register(mut r: GlobalRegistry, id: u64) {
+    r.items.push(GlobalReg { id, removed: false, destroy_at_ms: 0 })
+}
+
+pub fn is_removed(r: GlobalRegistry, id: u64) -> bool {
+    let i = 0u64
+    while i < r.items.len() {
+        if r.items[i].id == id {
+            return r.items[i].removed
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Mark removed now; destroy at now_ms + 5000 (C timer).
+pub fn destroy_safe(mut r: GlobalRegistry, id: u64, now_ms: i64) {
+    let i = 0u64
+    while i < r.items.len() {
+        if r.items[i].id == id {
+            r.items[i].removed = true
+            r.items[i].destroy_at_ms = now_ms + 5000
+            return
+        }
+        i = i + 1
+    }
+}
+
+/// Remove and return ids whose grace period has elapsed.
+pub fn collect_due(mut r: GlobalRegistry, now_ms: i64) -> Vec<u64> {
+    let due: Vec<u64> = std.Vec.new()
+    let keep: Vec<GlobalReg> = std.Vec.new()
+    for g in r.items.view_of() {
+        if g.removed && now_ms >= g.destroy_at_ms {
+            due.push(g.id)
+        } else {
+            keep.push(g)
+        }
+    }
+    r.items = keep
+    due
+}
+
+test "global: destroy_safe waits out the 5s grace period" {
+    let r = new_registry()
+    register(mut r, 3)
+    destroy_safe(mut r, 3, 1000)
+    assert is_removed(r, 3)
+    assert collect_due(mut r, 5999).len() == 0
+    let due = collect_due(mut r, 6000)
+    assert due.len() == 1 && due[0] == 3
+    assert r.items.len() == 0
+}

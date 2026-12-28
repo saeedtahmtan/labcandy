@@ -1,0 +1,139 @@
+/// Converted from wlroots `util/matrix.c`: 3x3 matrices as
+/// row-major f64[9] (wlroots stores float[9] column-major-ish
+/// layout in memory; we keep the same index arithmetic as the C
+/// code so products match bit-for-bit in structure).
+namespace wlood.util.matrix
+
+pub fn identity() -> Vec<f64> {
+    let m: Vec<f64> = std.Vec.new()
+    for v in [1.0f64, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+        m.push(v)
+    }
+    m
+}
+
+pub fn multiply(a: [f64], b: [f64]) -> Vec<f64> {
+    let p: Vec<f64> = std.Vec.new()
+    for i in 0..9 {
+        p.push(0.0)
+    }
+    p[0] = a[0] * b[0] + a[1] * b[3] + a[2] * b[6]
+    p[1] = a[0] * b[1] + a[1] * b[4] + a[2] * b[7]
+    p[2] = a[0] * b[2] + a[1] * b[5] + a[2] * b[8]
+    p[3] = a[3] * b[0] + a[4] * b[3] + a[5] * b[6]
+    p[4] = a[3] * b[1] + a[4] * b[4] + a[5] * b[7]
+    p[5] = a[3] * b[2] + a[4] * b[5] + a[5] * b[8]
+    p[6] = a[6] * b[0] + a[7] * b[3] + a[8] * b[6]
+    p[7] = a[6] * b[1] + a[7] * b[4] + a[8] * b[7]
+    p[8] = a[6] * b[2] + a[7] * b[5] + a[8] * b[8]
+    p
+}
+
+pub fn translate(m: [f64], x: f64, y: f64) -> Vec<f64> {
+    let t: Vec<f64> = std.Vec.new()
+    for v in [1.0f64, 0.0, x, 0.0, 1.0, y, 0.0, 0.0, 1.0] {
+        t.push(v)
+    }
+    multiply(m, t.view_of())
+}
+
+pub fn scale(m: [f64], x: f64, y: f64) -> Vec<f64> {
+    let t: Vec<f64> = std.Vec.new()
+    for v in [x, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 1.0] {
+        t.push(v)
+    }
+    multiply(m, t.view_of())
+}
+
+fn transform_mat(t: i64) -> Vec<f64> {
+    let vals: [[f64; 9]; 8] = [
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0],
+        [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0],
+        [0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    ]
+    let m: Vec<f64> = std.Vec.new()
+    let idx = if t >= 0 && t < 8 { t.to_u64() } else { 0u64 }
+    for v in vals[idx] {
+        m.push(v)
+    }
+    m
+}
+
+pub fn transform(m: [f64], t: i64) -> Vec<f64> {
+    let tm = transform_mat(t)
+    multiply(m, tm.view_of())
+}
+
+/// Orthographic projection for width/height (matrix_projection).
+pub fn projection(width: i64, height: i64) -> Vec<f64> {
+    let m: Vec<f64> = std.Vec.new()
+    for i in 0..9 {
+        m.push(0.0)
+    }
+    m[0] = 2.0 / width.to_f64()
+    m[4] = 2.0 / height.to_f64()
+    m[2] = -1.0
+    m[5] = -1.0
+    m[8] = 1.0
+    m
+}
+
+/// wlr_matrix_project_box
+pub fn project_box(b: wlood.util.box.Box, t: i64, proj: [f64]) -> Vec<f64> {
+    let m = translate(identity().view_of(), b.x.to_f64(), b.y.to_f64())
+    m = scale(m.view_of(), b.width.to_f64(), b.height.to_f64())
+    if t != 0 {
+        m = translate(m.view_of(), 0.5, 0.5)
+        m = transform(m.view_of(), t)
+        m = translate(m.view_of(), -0.5, -0.5)
+    }
+    multiply(proj, m.view_of())
+}
+
+/// matrix_invert (det via C formula; caller guarantees det != 0).
+pub fn invert(m: [f64]) -> Vec<f64> {
+    let a = m[0]
+    let b = m[1]
+    let c = m[2]
+    let d = m[3]
+    let e = m[4]
+    let f = m[5]
+    let g = m[6]
+    let h = m[7]
+    let i = m[8]
+    let det = a * e * i + b * f * g + c * d * h - c * e * g - b * d * i - a * f * h
+    let inv_det = 1.0 / det
+    let out: Vec<f64> = std.Vec.new()
+    for v in [
+        inv_det * (e * i - f * h),
+        inv_det * -(b * i - c * h),
+        inv_det * (b * f - c * e),
+        inv_det * -(d * i - f * g),
+        inv_det * (a * i - c * g),
+        inv_det * -(a * f - c * d),
+        inv_det * (d * h - e * g),
+        inv_det * -(a * h - b * g),
+        inv_det * (a * e - b * d),
+    ] {
+        out.push(v)
+    }
+    out
+}
+
+test "matrix: identity/translate/scale/project/invert" {
+    let id = identity()
+    let t = translate(id.view_of(), 3.0, 4.0)
+    assert t[2] == 3.0 && t[5] == 4.0
+    let inv = invert(t.view_of())
+    let prod = multiply(t.view_of(), inv.view_of())
+    assert prod[0] > 0.999 && prod[0] < 1.001 && prod[4] > 0.999 && prod[4] < 1.001
+    let p = projection(200, 100)
+    assert p[0] == 0.01 && p[2] == -1.0
+    let pb = project_box(wlood.util.box.Box { x: 0, y: 0, width: 100, height: 50 }, 0, p.view_of())
+    assert pb.len() == 9
+}

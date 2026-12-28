@@ -1,0 +1,97 @@
+/// Converted from wlroots `util/shm.c`: exclusive anonymous
+/// shm file creation in /dev/shm (wlroots uses shm_open with a
+/// randname; Blood stdlib has no shm_open binding, so we open
+/// the /dev/shm path directly with O_EXCL and unlink, which is
+/// the same kernel object). Returns raw fd or -1.
+namespace wlood.util.shm
+
+// Linux flags: O_RDWR=2, O_RDONLY=0, O_CREAT=64, O_EXCL=256.
+fn rand_name() -> str {
+    let r = std.perf.now_ns()
+    let name = ""
+    let i = 0u64
+    let shift = 0u64
+    while i < 6 {
+        let bits = (r >> (5 * shift)) & 31u64
+        let lo = (bits & 15).to_u8()
+        let hi = if (bits & 16) != 0 { 32u8 } else { 0u8 }
+        let cc = 65u8 + lo + hi
+        let b: Vec<u8> = std.Vec.new()
+        std.Vec.push_byte(mut b, cc)
+        let ch = try { std.text.from_utf8_slice(b.view_of())? } catch { _ => "" }
+        name = "${name}${ch}"
+        shift = shift + 1
+        i = i + 1
+    }
+    "/dev/shm/wlroots-${name}"
+}
+
+fn excl_open(name: str, flags: i32) -> i32 needs { std.os.Libc } {
+    try { std.os.Libc.open(name, flags, 384u32)? } catch { _ => -1 }
+}
+
+/// allocate_shm_file: exclusive create, unlink, ftruncate(size).
+pub fn allocate_shm_file(size: u64) -> i32 needs { std.os.Libc, std.sys.FsSys } {
+    let result = -1i32
+    let retries = 0u64
+    while retries < 100 && result < 0 {
+        let name = rand_name()
+        let fd = excl_open(name, 2 | 64 | 256)
+        if fd >= 0 {
+            let _u = try { std.os.Libc.unlink(name)? } catch { _ => -1 }
+            let rc = try { std.sys.FsSys.ftruncate(fd, size.to_i64())? } catch { _ => -1 }
+            if rc == 0 {
+                result = fd
+            } else {
+                std.os.close_quiet(std.os.from_raw(fd))
+            }
+        }
+        retries = retries + 1
+    }
+    result
+}
+
+/// allocate_shm_file_pair: (ok, rw_fd, ro_fd) with rw chmod 0
+/// after opening the read-only side (C fchmod(rw, 0)).
+pub fn allocate_shm_file_pair(size: u64) -> (bool, i32, i32) needs { std.os.Libc, std.sys.FsSys } {
+    let result_ok = false
+    let result_rw = -1i32
+    let result_ro = -1i32
+    let retries = 0u64
+    while retries < 100 && !result_ok {
+        let name = rand_name()
+        let rw = excl_open(name, 2 | 64 | 256)
+        if rw >= 0 {
+            let ro = excl_open(name, 0)
+            if ro >= 0 {
+                let _u = try { std.os.Libc.unlink(name)? } catch { _ => -1 }
+                let rc = try { std.sys.FsSys.ftruncate(rw, size.to_i64())? } catch { _ => -1 }
+                if rc == 0 {
+                    result_ok = true
+                    result_rw = rw
+                    result_ro = ro
+                } else {
+                    std.os.close_quiet(std.os.from_raw(rw))
+                    std.os.close_quiet(std.os.from_raw(ro))
+                }
+            } else {
+                let _u = try { std.os.Libc.unlink(name)? } catch { _ => -1 }
+                std.os.close_quiet(std.os.from_raw(rw))
+            }
+        }
+        retries = retries + 1
+    }
+    (result_ok, result_rw, result_ro)
+}
+
+test "shm: allocate file and pair, sizes honored" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        let fd = allocate_shm_file(4096)
+        assert fd >= 0
+        std.os.close_quiet(std.os.from_raw(fd))
+        let (ok, rw, ro) = allocate_shm_file_pair(8192)
+        assert ok && rw >= 0 && ro >= 0 && rw != ro
+        std.os.close_quiet(std.os.from_raw(rw))
+        std.os.close_quiet(std.os.from_raw(ro))
+    }
+}

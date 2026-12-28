@@ -1,0 +1,82 @@
+/// Converted from wlroots `util/addon.c`: addon sets keyed by
+/// (owner, impl). C uses pointers + destroy callbacks that must
+/// unregister themselves; in Blood, owners/impls are u64 ids and
+/// finishing removes by key (destroy callbacks are the caller's
+/// responsibility, as with wl_list removal in C). Duplicate
+/// (owner, impl) init returns false instead of aborting.
+namespace wlood.util.addon
+
+pub struct Addon {
+    pub owner: u64,
+    pub impl_id: u64,
+    pub name: str,
+}
+
+pub struct AddonSet {
+    pub addons: Vec<Addon>,
+}
+
+pub fn new_set() -> AddonSet {
+    AddonSet { addons: std.Vec.new() }
+}
+
+/// Number of addons in the set.
+pub fn len(s: AddonSet) -> u64 {
+    s.addons.len()
+}
+
+/// Index of (owner, impl) or -1 (wlr_addon_find).
+pub fn find(s: AddonSet, owner: u64, impl_id: u64) -> i64 {
+    let i = 0u64
+    while i < s.addons.len() {
+        if s.addons[i].owner == owner && s.addons[i].impl_id == impl_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// wlr_addon_init: false if the same owner+impl already exists.
+pub fn addon_init(mut s: AddonSet, owner: u64, impl_id: u64, name: str) -> bool {
+    if find(s, owner, impl_id) >= 0 {
+        return false
+    }
+    s.addons.push(Addon { owner, impl_id, name: name.clone() })
+    true
+}
+
+/// wlr_addon_finish: remove by key, returns whether it existed.
+pub fn addon_finish(mut s: AddonSet, owner: u64, impl_id: u64) -> bool {
+    let idx = find(s, owner, impl_id)
+    if idx < 0 {
+        return false
+    }
+    let last = s.addons.len() - 1
+    let last_elem = Addon { owner: s.addons[last].owner, impl_id: s.addons[last].impl_id, name: s.addons[last].name.clone() }
+    s.addons[idx.to_u64()] = last_elem
+    s.addons = s.addons.slice(0, last)
+    true
+}
+
+/// wlr_addon_set_finish: clear all (each destroy hook is the
+/// owner's cleanup when it calls addon_finish; here the set is
+/// emptied and the count returned for asserting in tests).
+pub fn set_finish(mut s: AddonSet) -> u64 {
+    let n = s.addons.len()
+    s.addons = std.Vec.new()
+    n
+}
+
+test "addon: init/find/finish by owner+impl key" {
+    let s = new_set()
+    assert addon_init(mut s, 1, 10, "a")
+    assert !addon_init(mut s, 1, 10, "dup")
+    assert addon_init(mut s, 1, 11, "b")
+    assert find(s, 1, 10) == 0
+    assert find(s, 2, 10) == -1
+    assert addon_finish(mut s, 1, 10)
+    assert len(s) == 1
+    assert set_finish(mut s) == 1
+    assert len(s) == 0
+}

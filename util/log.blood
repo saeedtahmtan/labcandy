@@ -1,0 +1,92 @@
+/// Converted from wlroots `util/log.c` (+ `wlr/util/log.h`
+/// verbosity enum): timestamped stderr logging
+/// "HH:MM:SS.mmm [LEVEL] msg". Blood has no globals, so the C
+/// file-static state (verbosity, start time, colored flag)
+/// becomes an explicit `Logger` value threads through callers.
+namespace wlood.util.log
+
+pub const SILENT: i64 = 0
+pub const ERROR: i64 = 1
+pub const INFO: i64 = 2
+pub const DEBUG: i64 = 3
+pub const LAST: i64 = 4
+
+pub struct Logger {
+    pub level: i64,
+    pub start_ns: u64,
+    pub colored: bool,
+}
+
+pub fn new_logger(level: i64, colored: bool) -> Logger {
+    Logger { level, start_ns: std.perf.now_ns(), colored }
+}
+
+pub fn default_logger() -> Logger {
+    new_logger(ERROR, true)
+}
+
+pub fn should_log(lg: Logger, verbosity: i64) -> bool {
+    verbosity <= lg.level
+}
+
+fn pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+fn pad3(n: i64) -> str {
+    if n < 10 { "00${n}" } else if n < 100 { "0${n}" } else { "${n}" }
+}
+
+/// "HH:MM:SS.mmm" for an elapsed nanosecond count (C log format).
+pub fn format_ts(elapsed_ns: u64) -> str {
+    let total_ms = (elapsed_ns / 1000000).to_i64()
+    let ms = total_ms % 1000
+    let sec_total = total_ms / 1000
+    let s = sec_total % 60
+    let m = (sec_total / 60) % 60
+    let h = sec_total / 3600
+    "${pad2(h)}:${pad2(m)}:${pad2(s)}.${pad3(ms)}"
+}
+
+fn header(verbosity: i64) -> str {
+    match verbosity {
+        1 => "[ERROR]",
+        2 => "[INFO]",
+        3 => "[DEBUG]",
+        _ => "",
+    }
+}
+
+fn color_code(verbosity: i64) -> str {
+    match verbosity {
+        1 => "\x1b[1;31m",
+        2 => "\x1b[1;34m",
+        3 => "\x1b[1;90m",
+        _ => "",
+    }
+}
+
+/// Log one message (C `_wlr_log` with a preformatted string).
+pub fn log_msg(lg: Logger, verbosity: i64, msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !should_log(lg, verbosity) {
+        return
+    }
+    let elapsed = std.perf.now_ns() - lg.start_ns
+    let ts = format_ts(elapsed)
+    let line = if lg.colored {
+        "${ts} ${color_code(verbosity)}${msg}\x1b[0m\n"
+    } else {
+        "${ts} ${header(verbosity)} ${msg}\n"
+    }
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))?
+}
+
+test "log: timestamp format and level gating" {
+    assert format_ts(0) == "00:00:00.000"
+    assert format_ts(3661500000000) == "01:01:01.500"
+    let lg = Logger { level: INFO, start_ns: 0, colored: false }
+    assert should_log(lg, ERROR)
+    assert should_log(lg, INFO)
+    assert !should_log(lg, DEBUG)
+    assert header(2) == "[INFO]"
+}

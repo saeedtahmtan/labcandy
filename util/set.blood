@@ -1,0 +1,69 @@
+/// Converted from wlroots `util/set.c`: fixed-capacity u32 set
+/// with swap-with-last removal. Returns index or -1.
+namespace wlood.util.set
+
+pub struct U32Set {
+    pub values: Vec<u32>,
+    pub cap: u64,
+}
+
+pub fn new_set(cap: u64) -> U32Set {
+    U32Set { values: std.Vec.new(), cap }
+}
+
+pub fn len(s: U32Set) -> u64 {
+    s.values.len()
+}
+
+pub fn set_add(mut s: U32Set, target: u32) -> i64 {
+    let i = 0u64
+    while i < s.values.len() {
+        if s.values[i] == target {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    if s.values.len() >= s.cap {
+        return -1
+    }
+    let idx = s.values.len()
+    s.values.push(target)
+    idx.to_i64()
+}
+
+pub fn set_remove(mut s: U32Set, target: u32) -> i64 {
+    let i = 0u64
+    while i < s.values.len() {
+        if s.values[i] == target {
+            let last = s.values.len() - 1
+            s.values[i] = s.values[last]
+            s.values = s.values.slice(0, last)
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn set_contains(s: U32Set, target: u32) -> bool {
+    let i = 0u64
+    while i < s.values.len() {
+        if s.values[i] == target {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+test "set: add dedupes, remove swaps last, cap enforced" {
+    let s = new_set(2)
+    assert set_add(mut s, 7) == 0
+    assert set_add(mut s, 7) == 0
+    assert set_add(mut s, 9) == 1
+    assert set_add(mut s, 11) == -1
+    assert set_contains(s, 9)
+    assert set_remove(mut s, 7) == 0
+    assert s.values[0] == 9 && len(s) == 1
+    assert set_remove(mut s, 42) == -1
+}

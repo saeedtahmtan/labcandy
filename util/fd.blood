@@ -1,0 +1,16 @@
+/// Converted from wlroots `util/fd.c`: set_cloexec via fcntl.
+namespace wlood.util.fd
+
+/// F_GETFD=1, F_SETFD=2 (Linux).
+pub fn set_cloexec(raw_fd: i32, cloexec: bool) -> bool needs { std.os.Libc } {
+    let flags = try { std.os.Libc.fcntl(raw_fd, 1, 0)? } catch { _ => return false }
+    let new_flags = if cloexec { flags | std.os.FD_CLOEXEC } else { flags & ~std.os.FD_CLOEXEC }
+    try { std.os.Libc.fcntl(raw_fd, 2, new_flags)? } catch { _ => return false }
+    true
+}
+
+test "fd: set_cloexec on invalid fd fails cleanly" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        assert !set_cloexec(-1, true)
+    }
+}

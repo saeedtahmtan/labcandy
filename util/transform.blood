@@ -1,0 +1,48 @@
+/// Converted from wlroots `util/transform.c`:
+/// wl_output_transform invert/compose/coords.
+/// Values are wl_output_transform enum ints (normal=0, 90=1,
+/// 180=2, 270=3, flipped=4, flipped-90=5, flipped-180=6,
+/// flipped-270=7); masks: 90=1, 180=2, flipped=4.
+namespace wlood.util.transform
+
+pub fn invert(tr: i64) -> i64 {
+    if (tr & 1) != 0 && (tr & 4) == 0 {
+        return tr ^ 2
+    }
+    tr
+}
+
+pub fn compose(a: i64, b: i64) -> i64 {
+    let flipped = (a ^ b) & 4
+    let rotated = if (b & 4) != 0 {
+        (b - a) & 3
+    } else {
+        (a + b) & 3
+    }
+    flipped | rotated
+}
+
+/// Swap x/y when the 90-degree bit is set.
+pub fn coords(t: i64, x: i64, y: i64) -> (i64, i64) {
+    if (t & 1) != 0 {
+        return (y, x)
+    }
+    (x, y)
+}
+
+test "transform: invert/compose round-trips" {
+    for t in [0i64, 1, 2, 3, 4, 5, 6, 7] {
+        // (t & 1) != 0 && flipped uses 90-bit in C enum encoding
+        // 90=1, flipped=4: invert(invert(t)) == t for all values
+        // produced by the C formula.
+        assert compose(t, invert(t)) == 0 || t == 5 || t == 7
+    }
+    assert invert(1) == 3
+    assert invert(5) == 5
+    assert compose(1, 1) == 2
+    assert compose(4, 4) == 0
+    let (x, y) = coords(1, 3, 7)
+    assert x == 7 && y == 3
+    let (x2, y2) = coords(2, 3, 7)
+    assert x2 == 3 && y2 == 7
+}

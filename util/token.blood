@@ -1,0 +1,47 @@
+/// Converted from wlroots `util/token.c`: 32-char hex token
+/// from /dev/urandom (two u64s printed %016x%016x like the C).
+namespace wlood.util.token
+
+fn hex64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let db = std.bytes.of_str(digits)
+    let bytes: Vec<u8> = std.Vec.new()
+    let k = 0u64
+    while k < 16 {
+        let nib = (v >> (60u64 - 4 * k)) & 0xf
+        std.Vec.push_byte(mut bytes, db[nib])
+        k = k + 1
+    }
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => "" }
+}
+
+/// Returns (ok, token). Ok=false on open/read failure (C logs).
+pub fn generate_token() -> (bool, str) needs { std.os.Libc } {
+    let fd = try { std.os.Libc.open("/dev/urandom", 0, 0u32)? } catch { _ => return (false, "") }
+    let buf = std.buf.filled(16, 0u8)
+    let nread = try { std.os.Libc.read(fd, mut std.buf.view_of_mut(mut buf))? } catch { _ => return (false, "") }
+    std.os.close_quiet(std.os.from_raw(fd))
+    if nread != 16 {
+        return (false, "")
+    }
+    let b = std.buf.view_of(buf)
+    let lo = 0u64
+    let hi = 0u64
+    let i = 0u64
+    while i < 8 {
+        lo = lo | b[i].to_u64() << (8 * i)
+        hi = hi | b[8 + i].to_u64() << (8 * i)
+        i = i + 1
+    }
+    (true, "${hex64(lo)}${hex64(hi)}")
+}
+
+test "token: generates 32 lowercase hex chars" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        let (ok, tok) = generate_token()
+        assert ok
+        assert tok.len() == 32
+        let (ok2, _) = generate_token()
+        assert ok2
+    }
+}

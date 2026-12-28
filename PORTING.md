@@ -202,24 +202,24 @@ glue modules are marked `extra`.
 | `types/xdg_shell/wlr_xdg_shell.c` | `types/xdg_shell/wlr_xdg_shell.blood` | pending |
 | `types/xdg_shell/wlr_xdg_surface.c` | `types/xdg_shell/wlr_xdg_surface.blood` | pending |
 | `types/xdg_shell/wlr_xdg_toplevel.c` | `types/xdg_shell/wlr_xdg_toplevel.blood` | pending |
-| `util/addon.c` | `util/addon.blood` | pending |
-| `util/array.c` | `util/array.blood` | pending |
+| `util/addon.c` | `util/addon.blood` | converted: addon set by (owner,impl) key |
+| `util/array.c` | `util/array.blood` | converted: wl_array remove_at + realloc growth policy |
 | `util/box.c` | `util/box.blood` | converted: Box/FBox intersection/bounds/contains/closest-point/transforms, tested |
-| `util/env.c` | `util/env.blood` | pending |
-| `util/fd.c` | `util/fd.blood` | pending |
-| `util/global.c` | `util/global.blood` | pending |
-| `util/log.c` | `util/log.blood` | pending |
-| `util/matrix.c` | `util/matrix.blood` | pending |
-| `util/mem.c` | `util/mem.blood` | pending |
-| `util/rect_union.c` | `util/rect_union.blood` | pending |
+| `util/env.c` | `util/env.blood` | converted: parse_bool/parse_switch via Logger |
+| `util/fd.c` | `util/fd.blood` | converted: set_cloexec via fcntl |
+| `util/global.c` | `util/global.blood` | converted: destroy_safe 5s grace semantics on explicit clock |
+| `util/log.c` | `util/log.blood` | converted: verbosity levels, HH:MM:SS.mmm timestamps, colored/plain headers (explicit Logger) |
+| `util/matrix.c` | `util/matrix.blood` | converted: 3x3 matmul/translate/scale/transforms/projection/project_box/invert |
+| `util/mem.c` | `util/mem.blood` | converted: memdup (infallible alloc in Blood) |
+| `util/rect_union.c` | `util/rect_union.blood` | converted: rect accumulation with 1024 bbox fallback on util.region |
 | `util/region.c` | `util/region.blood` | converted: pixman-equivalent region algebra (normalize/union/intersect/subtract/xor/contains/extents) + scale/transform/expand/rotated_bounds/confine ported from region.c, tested |
-| `util/set.c` | `util/set.blood` | pending |
-| `util/shm.c` | `util/shm.blood` | pending |
-| `util/time.c` | `util/time.blood` | pending |
-| `util/token.c` | `util/token.blood` | pending |
-| `util/transform.c` | `util/transform.blood` | pending |
-| `util/utf8.c` | `util/utf8.blood` | pending |
-| `util/version.c` | `util/version.blood` | pending |
+| `util/set.c` | `util/set.blood` | converted: fixed-cap u32 set add/remove swap-last |
+| `util/shm.c` | `util/shm.blood` | converted: exclusive /dev/shm alloc + pair (shm_open equivalent) |
+| `util/time.c` | `util/time.blood` | converted: Timespec ops + monotonic now (std.perf.now_ns) |
+| `util/token.c` | `util/token.blood` | converted: /dev/urandom 32-hex token |
+| `util/transform.c` | `util/transform.blood` | converted: invert/compose/coords |
+| `util/utf8.c` | `util/utf8.blood` | converted: strict UTF-8 validation (Unicode 15 Table 3-7) |
+| `util/version.c` | `util/version.blood` | converted: 0.21.0-dev getters |
 | `xcursor/wlr_xcursor.c` | `xcursor/wlr_xcursor.blood` | pending |
 | `xcursor/xcursor.c` | `xcursor/xcursor.blood` | pending |
 | `xwayland/selection/dnd.c` | `xwayland/selection/dnd.blood` | pending |

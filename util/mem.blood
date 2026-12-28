@@ -1,0 +1,17 @@
+/// Converted from wlroots `util/mem.c` (memdup): in Blood,
+/// allocation is infallible, so this is a byte copy that always
+/// succeeds (the C version's malloc-failure branch has no analog).
+namespace wlood.util.mem
+
+pub fn memdup(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.new()
+    for b in src {
+        std.Vec.push_byte(mut out, b)
+    }
+    out
+}
+
+test "mem: memdup copies bytes" {
+    let d = memdup(b"hello")
+    assert d.len() == 5 && d[0] == 104 && d[4] == 111
+}
