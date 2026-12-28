@@ -382,25 +382,26 @@ pub fn draw_text_centered(mut f: Frame, cx: i64, top_y: i64, text: [u8], color: 
     }
 }
 
-/// Default pointer arrow (16x16, white fill, black edge), drawn
+/// Default pointer arrow (Adwaita left_ptr 24x24), drawn
 /// when the entered client provided no cursor buffer of its own,
 /// so the pointer is always visible somewhere on screen.
 pub fn draw_arrow(mut f: Frame, x: i64, y: i64) {
-    let rows = [0x8000u16, 0xc000, 0xa000, 0x9000, 0x8800, 0x8400, 0x8200, 0x8100, 0x8080, 0x8100, 0x8400, 0x8c00, 0x8000, 0x8800, 0x8000, 0x8000]
-    for rowi in 0..16i64 {
-        let mask = rows[rowi.to_u64()].to_i32()
-        let lastc = 0i64
-        for c2 in 0..16i64 {
-            if (mask >> (15 - c2).to_i32()) & 1 == 1 {
-                lastc = c2
-            }
-        }
-        for coli in 0..16i64 {
-            if coli > lastc {
+    // Adwaita left_ptr glyph (24x24, extracted from the system
+    // XCursor theme - the same texture labwc loads): filled
+    // arrow, 1px black outline derived from mask neighbors.
+    let rows = [0x000000u32, 0x000000, 0x100000, 0x180000, 0x1c0000, 0x1e0000, 0x1f0000, 0x1f8000, 0x1fc000, 0x1fe000, 0x1ff000, 0x1ff800, 0x1ffc00, 0x1ffe00, 0x1fe000, 0x1fe000, 0x1ff000, 0x1df000, 0x10f800, 0x00f800, 0x007800, 0x007800, 0x000000, 0x000000]
+    for rowi in 0..24i64 {
+        let mask = rows[rowi.to_u64()]
+        for coli in 0..24i64 {
+            if (mask >> (23 - coli).to_u32()) & 1 == 0 {
                 continue
             }
-            let edge = coli == 0 || coli == lastc || rowi == 0
-            set_pixel(mut f, x + coli, y + rowi, if edge { 0xff000000u32 } else { 0xffffffffu32 })
+            let up = if rowi > 0 { (rows[(rowi - 1).to_u64()] >> (23 - coli).to_u32()) & 1 } else { 0 }
+            let down = if rowi < 23 { (rows[(rowi + 1).to_u64()] >> (23 - coli).to_u32()) & 1 } else { 0 }
+            let left = if coli > 0 { (mask >> (24 - coli).to_u32()) & 1 } else { 0 }
+            let right = if coli < 23 { (mask >> (22 - coli).to_u32()) & 1 } else { 0 }
+            let edge = up == 0 || down == 0 || left == 0 || right == 0
+            set_pixel(mut f, x + coli - 3, y + rowi - 1, if edge { 0xff000000u32 } else { 0xffffffffu32 })
         }
     }
 }

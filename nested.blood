@@ -432,12 +432,12 @@ pub fn set_host_cursor(mut n: Nested, move pixels: Vec<u32>, w: u32, h: u32, hot
     let box_px = 24i64
     let tw = w.to_i64()
     let th = h.to_i64()
-    let sw = if !has { 16 } else if tw >= th { box_px } else { let v = tw * box_px / th; if v < 1 { 1 } else { v } }
-    let sh = if !has { 16 } else if th >= tw { box_px } else { let v = th * box_px / tw; if v < 1 { 1 } else { v } }
+    let sw = if !has { box_px } else if tw >= th { box_px } else { let v = tw * box_px / th; if v < 1 { 1 } else { v } }
+    let sh = if !has { box_px } else if th >= tw { box_px } else { let v = th * box_px / tw; if v < 1 { 1 } else { v } }
     let ox = (box_px - sw) / 2
     let oy = (box_px - sh) / 2
-    let shx = if has { ox + hot_x.to_i64() * sw / tw } else { 0 }
-    let shy = if has { oy + hot_y.to_i64() * sh / th } else { 0 }
+    let shx = if has { ox + hot_x.to_i64() * sw / tw } else { 3 }
+    let shy = if has { oy + hot_y.to_i64() * sh / th } else { 1 }
     let dw = 24u32
     let dh = 24u32
     if dw != n.cursor_w || dh != n.cursor_h {
@@ -498,25 +498,23 @@ pub fn set_host_cursor(mut n: Nested, move pixels: Vec<u32>, w: u32, h: u32, hot
                     }
                 }
             } else {
-                // Default arrow (16x16, white fill, black edge).
-                let rows = [0x8000u16, 0xc000, 0xa000, 0x9000, 0x8800, 0x8400, 0x8200, 0x8100, 0x8080, 0x8100, 0x8400, 0x8c00, 0x8000, 0x8800, 0x8000, 0x8000]
-                for rowi in 0..16i64 {
-                    let mask = rows[rowi.to_u64()].to_i32()
-                    let lastc = 0i64
-                    for c2 in 0..16i64 {
-                        if (mask >> (15 - c2).to_i32()) & 1 == 1 {
-                            lastc = c2
-                        }
-                    }
-                    for coli in 0..16i64 {
-                        let bit = (mask >> (15 - coli).to_i32()) & 1
-                        if coli > lastc {
+                // Default arrow: Adwaita left_ptr 24x24 glyph
+                // (same texture as scene.draw_arrow), black
+                // outline from mask neighbors, white fill.
+                let rows = [0x000000u32, 0x000000, 0x100000, 0x180000, 0x1c0000, 0x1e0000, 0x1f0000, 0x1f8000, 0x1fc000, 0x1fe000, 0x1ff000, 0x1ff800, 0x1ffc00, 0x1ffe00, 0x1fe000, 0x1fe000, 0x1ff000, 0x1df000, 0x10f800, 0x00f800, 0x007800, 0x007800, 0x000000, 0x000000]
+                for rowi in 0..24i64 {
+                    let mask = rows[rowi.to_u64()]
+                    for coli in 0..24i64 {
+                        if (mask >> (23 - coli).to_u32()) & 1 == 0 {
                             continue
                         }
-                        let _ = bit
-                        let edge = coli == 0 || coli == lastc || rowi == 0
+                        let up = if rowi > 0 { (rows[(rowi - 1).to_u64()] >> (23 - coli).to_u32()) & 1 } else { 0 }
+                        let down = if rowi < 23 { (rows[(rowi + 1).to_u64()] >> (23 - coli).to_u32()) & 1 } else { 0 }
+                        let left = if coli > 0 { (mask >> (24 - coli).to_u32()) & 1 } else { 0 }
+                        let right = if coli < 23 { (mask >> (22 - coli).to_u32()) & 1 } else { 0 }
+                        let edge = up == 0 || down == 0 || left == 0 || right == 0
                         let px = if edge { 0xff000000u32 } else { 0xffffffffu32 }
-                        let _ok = pin.store_u32_le((oy + rowi).to_u64() * stride + (ox + coli).to_u64() * 4, px)
+                        let _ok = pin.store_u32_le(rowi.to_u64() * stride + coli.to_u64() * 4, px)
                     }
                 }
             }
