@@ -94,7 +94,7 @@ fn spawn_startup(cmdline: Vec<str>, display: str) needs { std.sys.Process, std.s
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.os.Errno, std.NotFound } {
     provide { std.sys.Host, wlood.fdpass.FdPass, wlood.fdpass.DrmPrim, std.Unsafe, std.os.Libc, std.os.FdAtSys, ui.WindowHost } {
         let cli = parse_args()
         if cli.help {
@@ -190,126 +190,328 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
             spawn_startup(cli.startup, path.clone())?
             std.sys.Stdio.write_out("wlood: started ${cli.startup[0]}\n")?
         }
-        loop {
-            let conn = std.sys.Unix.accept(listener)?
-            serve_client(move conn, mut nested)?
+        let leftover = serve_all(listener, mut nested)
+        for c in move leftover {
+            std.os.close_quiet(move c.fd)
+            wlood.server.close_client(move c.client)
         }
     }
     0
 }
 
-/// Serve one client until it disconnects: receive chunks (with any
-/// descriptors), dispatch every complete message, flush replies,
-/// and re-render the scene after commits.
-fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { std.sys.Host, wlood.fdpass.FdPass, wlood.fdpass.DrmPrim, std.Unsafe, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
-    let raw = conn.borrow().raw_fd()
-    defer std.os.close_quiet(move conn)
-    let client = wlood.server.new_client()
-    defer wlood.server.close_client(move client)
+/// One connected guest: its socket, server state, partial-message
+/// carry-over, and last forwarded cursor for host-cursor dedup.
+pub struct Conn {
+    pub fd: std.os.Fd
+    pub client: wlood.server.Client
+    pub pending: Vec<u8>
+    pub pending_fds: Vec<i32>
+    pub last_cursor_has: bool
+    pub last_cursor_buf: u32
+    pub last_cursor_hx: i32
+    pub last_cursor_hy: i32
+    pub dead: bool
+    pub cursor_sent: bool
+    pub last_ptr_x: i64
+    pub last_ptr_y: i64
+    pub last_ptr_has: bool
+}
+
+/// Multi-client serve loop: accept new guests while existing ones
+/// stay connected. Stacking order is accept order (later on top);
+/// pointer input routes to the topmost client under the cursor,
+/// keyboard input to the client holding keyboard focus. All
+/// clients render into the one shared frame.
+fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> needs { std.sys.Host, wlood.fdpass.FdPass, wlood.fdpass.DrmPrim, std.Unsafe, std.os.Libc, std.os.FdAtSys } {
+    let lraw = listener.borrow().raw_fd()
     let frame = wlood.scene.new(wlood.server.OUTPUT_W, wlood.server.OUTPUT_H)
-    let buf = std.buf.filled(262144, 0u8)
-    let fd_buf = std.buf.filled(28, 0i32)
-    // Persistent receive buffer: a message may be split across recv
-    // chunks; partial bytes (and their descriptors) carry over.
-    let pending = std.Vec.new()
-    let pending_fds = std.Vec.new()
-    let last_cursor_has = false
-    let last_cursor_buf = 0u32
-    let last_cursor_hx = 0i32
-    let last_cursor_hy = 0i32
-    loop {
-        // Wait briefly for client input so host events stay serviced.
-        let ready = std.os.term_poll(raw, 1, 32)
-        if ready > 0 {
-            let nfds_out = std.buf.filled(1, 0u32)
-            let n = wlood.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
-            if n <= 0 {
-                break
+    loop (conns: Vec<Conn> = std.Vec.new()) {
+        // Accept a new guest without blocking existing ones.
+        let lready = std.os.term_poll(lraw, 1, 16)
+        if lready > 0 {
+            let conn = try { std.sys.Unix.accept(listener)? } catch { _ => continue(conns) }
+            let cl = wlood.server.new_client()
+            // Cascade continues across clients so simultaneous
+            // windows don't all land exactly on top of each other.
+            let placed_offset = 0i64
+            let oi = 0u64
+            while oi < conns.len() {
+                placed_offset = placed_offset + conns[oi].client.placed_count
+                oi = oi + 1
             }
-            let count = n.to_u64()
-            let fresh = std.buf.view_of(buf)
-            for i in 0..count {
-                std.Vec.push_byte(mut pending, fresh[i])
-            }
-            let nfds = nfds_out.view_of()[0].to_u64()
-            let fresh_fds = std.buf.view_of(fd_buf)
-            for i in 0..nfds {
-                pending_fds.push(fresh_fds[i])
-            }
-            // Dispatch every complete message now buffered.
-            let fd_pos = 0u64
-            let at = 0u64
-            let view_all = pending.view_of()
-            while at + 8 <= view_all.len() {
-                let header = wlood.wire.decode_header(view_all, at)
-                if header is .Some(h) {
-                    if h.size.to_u64() < 8 || at + h.size.to_u64() > view_all.len() {
-                        break // incomplete message: wait for more bytes
-                    }
-                    wlood.server.dispatch(mut client, h, view_all[at + 8 .. at + h.size.to_u64()], pending_fds.view_of(), mut fd_pos)?
-                    at = at + h.size.to_u64()
-                    // Flush after every dispatch: an fd-bearing reply
-                    // (keymap, format_table) rides alone in its own
-                    // sendmsg, never batched behind other fd messages
-                    // from another client thread's queue.
-                    if client.out.len() > 0 || client.out_fds.len() > 0 {
-                        let _sent1 = wlood.fdpass.FdPass.send_fds(raw, client.out.view_of(), client.out_fds.view_of())
-                        client.out = std.Vec.new()
-                        client.out_fds = std.Vec.new()
+            cl.placed_count = placed_offset
+            conns.push(Conn {
+                fd: conn, client: cl,
+                pending: std.Vec.new(), pending_fds: std.Vec.new(),
+                last_cursor_has: false, last_cursor_buf: 0, last_cursor_hx: 0, last_cursor_hy: 0, dead: false,
+                cursor_sent: false, last_ptr_x: -100, last_ptr_y: -100, last_ptr_has: false,
+            })
+        }
+        // Receive + dispatch per client; disconnects become zombies.
+        let extra_damage = std.Vec.new()
+        let ci = 0u64
+        while ci < conns.len() {
+            let raw = conns[ci].fd.borrow().raw_fd()
+            let ready = std.os.term_poll(raw, 1, 0)
+            if ready > 0 {
+                let buf = std.buf.filled(262144, 0u8)
+                let fd_buf = std.buf.filled(28, 0i32)
+                let nfds_out = std.buf.filled(1, 0u32)
+                let n = wlood.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
+                if n <= 0 {
+                    if !conns[ci].dead {
+                        for r in move cleanup_conn(mut conns[ci]) {
+                            extra_damage.push(r)
+                        }
                     }
                 } else {
-                    break
+                    let count = n.to_u64()
+                    let fresh = std.buf.view_of(buf)
+                    let pending_local = std.mem.replace(mut conns[ci].pending, std.Vec.new())
+                    for i in 0..count {
+                        std.Vec.push_byte(mut pending_local, fresh[i])
+                    }
+                    let pending_fds_local = std.mem.replace(mut conns[ci].pending_fds, std.Vec.new())
+                    let nfds = nfds_out.view_of()[0].to_u64()
+                    let fresh_fds = std.buf.view_of(fd_buf)
+                    for i in 0..nfds {
+                        pending_fds_local.push(fresh_fds[i])
+                    }
+                    let fd_pos = 0u64
+                    let failed = false
+                    let at = 0u64
+                    let view_all = pending_local.view_of()
+                    while at + 8 <= view_all.len() && !failed {
+                        let header = wlood.wire.decode_header(view_all, at)
+                        if header is .Some(h) {
+                            if h.size.to_u64() < 8 || at + h.size.to_u64() > view_all.len() {
+                                break
+                            }
+                            try { wlood.server.dispatch(mut conns[ci].client, h, view_all[at + 8 .. at + h.size.to_u64()], pending_fds_local.view_of(), mut fd_pos)? } catch { _ => failed = true }
+                            at = at + h.size.to_u64()
+                            // Flush per dispatch: fd replies ride alone.
+                            if conns[ci].client.out.len() > 0 || conns[ci].client.out_fds.len() > 0 {
+                                let _sent1 = wlood.fdpass.FdPass.send_fds(raw, conns[ci].client.out.view_of(), conns[ci].client.out_fds.view_of())
+                                conns[ci].client.out = std.Vec.new()
+                                conns[ci].client.out_fds = std.Vec.new()
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    if failed {
+                        for r in move cleanup_conn(mut conns[ci]) {
+                            extra_damage.push(r)
+                        }
+                    } else {
+                        if at > 0 {
+                            pending_local = pending_local.slice(at, pending_local.len())
+                        }
+                        conns[ci].pending = pending_local
+                        if fd_pos > 0 {
+                            pending_fds_local = pending_fds_local.slice(fd_pos, pending_fds_local.len())
+                        }
+                        conns[ci].pending_fds = pending_fds_local
+                    }
                 }
             }
-            // Drop consumed bytes/fds, keep the partial tail + its fds.
-            if at > 0 {
-                let rest = pending.slice(at, pending.len())
-                pending = rest
-            }
-            if fd_pos > 0 {
-                let rest_fds = pending_fds.slice(fd_pos, pending_fds.len())
-                pending_fds = rest_fds
-            }
+            ci = ci + 1
         }
-        // Forward nested host input (pointer/keyboard) to the
-        // client's seat, then flush everything queued — bytes and
-        // their descriptors — in a single sendmsg.
+        // Host input: sync keymaps, then route each event.
         wlood.nested.poll_events(mut nested)
         let queued = std.mem.replace(mut nested.events, std.Vec.new())
-        if nested.keymap_gen != client.kb_keymap_gen {
-            client.kb_keymap_format = nested.keymap_format
-            client.kb_keymap = nested.keymap_data.clone()
-            client.kb_keymap_gen = nested.keymap_gen
+        let ki = 0u64
+        while ki < conns.len() {
+            if nested.keymap_gen != conns[ki].client.kb_keymap_gen {
+                conns[ki].client.kb_keymap_format = nested.keymap_format
+                conns[ki].client.kb_keymap = nested.keymap_data.clone()
+                conns[ki].client.kb_keymap_gen = nested.keymap_gen
+            }
+            wlood.server.maybe_resend_keymap(mut conns[ki].client)
+            ki = ki + 1
         }
         for ev in move queued {
-            wlood.server.dispatch_input(mut client, ev)
+            route_input(mut conns, ev)
         }
-        // Host keymap may have arrived after get_keyboard: resend it
-        // to an already-created keyboard object (see server).
-        wlood.server.maybe_resend_keymap(mut client)
-        // Forward cursor changes to the host (it draws the pointer
-        // we see, since our own blitted cursor is inside the frame).
-        let (chashas, cbufid, cpix, cw, chh, chx, chy) = wlood.server.client_cursor_state(mut client)
-        if chashas != last_cursor_has || cbufid != last_cursor_buf || chx != last_cursor_hx || chy != last_cursor_hy {
-            wlood.nested.set_host_cursor(mut nested, move cpix, cw, chh, chx, chy, chashas)
-            last_cursor_has = chashas
-            last_cursor_buf = cbufid
-            last_cursor_hx = chx
-            last_cursor_hy = chy
+        // Flush every client's queued replies and forward the
+        // entered client's cursor to the host.
+        let fi = 0u64
+        while fi < conns.len() {
+            let craw = conns[fi].fd.borrow().raw_fd()
+            let (chashas, cbufid, cpix, cw, chh, chx, chy) = wlood.server.client_cursor_state(mut conns[fi].client)
+            if wlood.server.has_ptr_surface(conns[fi].client) {
+                // Send on first entry too (even the default arrow
+                // when the client set none), not only on change.
+                if !conns[fi].cursor_sent || chashas != conns[fi].last_cursor_has || cbufid != conns[fi].last_cursor_buf || chx != conns[fi].last_cursor_hx || chy != conns[fi].last_cursor_hy {
+                    wlood.nested.set_host_cursor(mut nested, move cpix, cw, chh, chx, chy, chashas)
+                    conns[fi].cursor_sent = true
+                    conns[fi].last_cursor_has = chashas
+                    conns[fi].last_cursor_buf = cbufid
+                    conns[fi].last_cursor_hx = chx
+                    conns[fi].last_cursor_hy = chy
+                }
+            } else {
+                conns[fi].cursor_sent = false
+            }
+            if conns[fi].client.out.len() > 0 || conns[fi].client.out_fds.len() > 0 {
+                let _sent = wlood.fdpass.FdPass.send_fds(craw, conns[fi].client.out.view_of(), conns[fi].client.out_fds.view_of())
+                conns[fi].client.out = std.Vec.new()
+                conns[fi].client.out_fds = std.Vec.new()
+            }
+            fi = fi + 1
         }
-        if client.out.len() > 0 || client.out_fds.len() > 0 {
-            let _sent = wlood.fdpass.FdPass.send_fds(raw, client.out.view_of(), client.out_fds.view_of())
-            client.out = std.Vec.new()
-            client.out_fds = std.Vec.new()
+        // Damage-controlled render: only rects that changed since
+        // the last present are cleared + redrawn (clipped), and
+        // only that bounding box is uploaded to the host. Occluded
+        // regions outside damage are never touched; vacated areas
+        // get the windows underneath redrawn into them.
+        let damages = std.Vec.new()
+        for r in move extra_damage {
+            damages.push(r)
         }
-        if client.dirty {
-            client.dirty = false
-            wlood.server.render(mut client, mut frame)?
-            wlood.nested.present(mut nested, frame)
+        let dmi = 0u64
+        while dmi < conns.len() {
+            if !conns[dmi].dead {
+                for r in wlood.server.damage_rects(conns[dmi].client) {
+                    damages.push(r)
+                }
+                let has_ptr = wlood.server.has_ptr_surface(conns[dmi].client)
+                let px = conns[dmi].client.ptr_x
+                let py = conns[dmi].client.ptr_y
+                if has_ptr != conns[dmi].last_ptr_has || (has_ptr && (px != conns[dmi].last_ptr_x || py != conns[dmi].last_ptr_y)) {
+                    if conns[dmi].last_ptr_has {
+                        damages.push(wlood.server.WinRect { x0: conns[dmi].last_ptr_x - 40, y0: conns[dmi].last_ptr_y - 40, x1: conns[dmi].last_ptr_x + 40, y1: conns[dmi].last_ptr_y + 40 })
+                    }
+                    if has_ptr {
+                        damages.push(wlood.server.WinRect { x0: px - 40, y0: py - 40, x1: px + 40, y1: py + 40 })
+                    }
+                    conns[dmi].last_ptr_has = has_ptr
+                    conns[dmi].last_ptr_x = px
+                    conns[dmi].last_ptr_y = py
+                }
+            }
+            dmi = dmi + 1
         }
+        if damages.len() > 0 {
+            for r in damages.view_of() {
+                wlood.scene.set_clip(mut frame, r.x0, r.y0, r.x1, r.y1)
+                wlood.scene.fill_rect(mut frame, r.x0, r.y0, r.x1, r.y1, 0xff202028)
+            }
+            let dmi2 = 0u64
+            while dmi2 < damages.len() {
+                let r = damages[dmi2]
+                wlood.scene.set_clip(mut frame, r.x0, r.y0, r.x1, r.y1)
+                let ri = 0u64
+                while ri < conns.len() {
+                    if !conns[ri].dead {
+                        wlood.server.render_into(mut conns[ri].client, mut frame)
+                    }
+                    ri = ri + 1
+                }
+                dmi2 = dmi2 + 1
+            }
+            wlood.scene.reset_clip(mut frame)
+            let bx0 = damages[0].x0
+            let by0 = damages[0].y0
+            let bx1 = damages[0].x1
+            let by1 = damages[0].y1
+            for r in damages.view_of() {
+                if r.x0 < bx0 { bx0 = r.x0 }
+                if r.y0 < by0 { by0 = r.y0 }
+                if r.x1 > bx1 { bx1 = r.x1 }
+                if r.y1 > by1 { by1 = r.y1 }
+            }
+            wlood.nested.present_rect(mut nested, frame, bx0, by0, bx1 - bx0, by1 - by0)
+            let mi = 0u64
+            while mi < conns.len() {
+                if !conns[mi].dead {
+                    wlood.server.mark_shown(mut conns[mi].client)
+                    conns[mi].client.dirty = false
+                }
+                mi = mi + 1
+            }
+        }
+        if conns.len() > 1000000 {
+            break conns
+        }
+        continue(conns)
     }
-    // Client disconnected (or crashed): clear its pixels so the
-    // nested window doesn't keep showing a dead client's frame.
-    wlood.scene.clear(mut frame)
-    wlood.nested.present(mut nested, frame)
+}
+
+/// Close a disconnected guest's socket and reset its server
+/// state in place; the slot stays in `conns` as an inert zombie
+/// (surface_hit/has_ptr_surface/has_kb_surface all report none).
+fn cleanup_conn(mut c: Conn) -> Vec<wlood.server.WinRect> needs { std.os.Libc } {
+    let rects = wlood.server.window_rects(c.client)
+    let raw = c.fd.borrow().raw_fd()
+    std.os.close_quiet(std.os.from_raw(raw))
+    wlood.server.close_client_inplace(mut c.client)
+    c.dead = true
+    c.pending = std.Vec.new()
+    c.pending_fds = std.Vec.new()
+    rects
+}
+
+/// Route one host input event to a single guest client (see
+/// serve_all for the routing rules).
+fn route_input(mut conns: Vec<Conn>, ev: wlood.nested.InputEvent) needs { std.os.Libc } {
+    if conns.len() == 0 {
+        return
+    }
+    if ev.kind == 1 || ev.kind == 3 {
+        // Pointer: topmost client with a surface under the cursor.
+        let px = (ev.x / 256).to_i64()
+        let py = (ev.y / 256).to_i64()
+        let target = -1i64
+        let j = conns.len()
+        while j > 0 && target < 0 {
+            let jj = j - 1
+            if wlood.server.surface_hit(conns[jj].client, px, py) != 0 {
+                target = jj.to_i64()
+            }
+            j = j - 1
+        }
+        // Everyone else holding pointer focus gets a leave.
+        let leave_ev = wlood.nested.InputEvent { kind: 2, x: 0, y: 0, button: 0, state: 0, time: 0, key: 0, surface: 0 }
+        let k = 0u64
+        while k < conns.len() {
+            if k.to_i64() != target && wlood.server.has_ptr_surface(conns[k].client) {
+                wlood.server.dispatch_input(mut conns[k].client, leave_ev)
+            }
+            k = k + 1
+        }
+        if target >= 0 {
+            wlood.server.dispatch_input(mut conns[target.to_u64()].client, ev)
+        }
+    } else if ev.kind == 4 || ev.kind == 5 || ev.kind == 2 {
+        // Button/axis/leave: the pointer-entered client.
+        let target = -1i64
+        let j = conns.len()
+        while j > 0 && target < 0 {
+            let jj = j - 1
+            if wlood.server.has_ptr_surface(conns[jj].client) {
+                target = jj.to_i64()
+            }
+            j = j - 1
+        }
+        if target >= 0 {
+            wlood.server.dispatch_input(mut conns[target.to_u64()].client, ev)
+        }
+    } else {
+        // Keyboard: focus holder, else the newest client (its
+        // self-focus path picks the first committed surface).
+        let target = -1i64
+        let j = conns.len()
+        while j > 0 && target < 0 {
+            let jj = j - 1
+            if wlood.server.has_kb_surface(conns[jj].client) {
+                target = jj.to_i64()
+            }
+            j = j - 1
+        }
+        if target < 0 {
+            target = (conns.len() - 1).to_i64()
+        }
+        wlood.server.dispatch_input(mut conns[target.to_u64()].client, ev)
+    }
 }

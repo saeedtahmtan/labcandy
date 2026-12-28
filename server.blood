@@ -17,6 +17,21 @@ pub struct SurfaceState {
     pub parent: u32
     pub off_x: i64
     pub off_y: i64
+    pub shown_buffer: u32
+    pub shown_x0: i64
+    pub shown_y0: i64
+    pub shown_x1: i64
+    pub shown_y1: i64
+    pub shown_valid: bool
+    pub damaged: bool
+}
+
+@derive(Copy)
+pub struct WinRect {
+    pub x0: i64
+    pub y0: i64
+    pub x1: i64
+    pub y1: i64
 }
 
 pub struct FrameReq {
@@ -134,6 +149,9 @@ pub struct Client {
     pub kb_sent_gen: u32
     pub pending_frames: Vec<FrameReq>
     pub seat_version: u32
+    pub drag_surface: u32
+    pub drag_dx: i64
+    pub drag_dy: i64
 }
 
 pub fn new_client() -> Client needs { std.os.Libc } {
@@ -158,6 +176,9 @@ pub fn new_client() -> Client needs { std.os.Libc } {
         kb_sent_gen: 0,
         pending_frames: std.Vec.new(),
         seat_version: 0,
+        drag_surface: 0,
+        drag_dx: 0,
+        drag_dy: 0,
     }
     push_object(mut c, 1, Obj.Display)
     c
@@ -275,6 +296,27 @@ fn next_serial(mut c: Client) -> u32 {
 }
 
 /// Consume a whole client, closing every pool mapping it owns.
+/// Clean a client in place (for multi-client slots that stay in
+/// their vector as inert zombies after disconnect).
+pub fn close_client_inplace(mut c: Client) needs { std.os.Libc } {
+    let i = 0u64
+    while i < c.entries.len() {
+        let old = std.mem.replace(mut c.entries[i].obj, Obj.Gone)
+        consume_old(move old)
+        i = i + 1
+    }
+    let fds = std.mem.replace(mut c.held_fds, std.Vec.new())
+    for fd in move fds {
+        std.os.close_quiet(move fd)
+    }
+    c.out = std.Vec.new()
+    c.out_fds = std.Vec.new()
+    c.ptr_surface = 0
+    c.kb_surface = 0
+    c.dirty = false
+    c.pending_frames = std.Vec.new()
+}
+
 pub fn close_client(move c: Client) needs { std.os.Libc } {
     for fd in move c.held_fds {
         std.os.close_quiet(move fd)
@@ -706,7 +748,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 0 => { // create_surface
                     let id = wlood.wire.read_u32(mut r)?
                     push_object(mut c, id, Obj.Surface(SurfaceState {
-                        buffer: 0, committed: 0, x: 0, y: 0, placed: false,
+                        buffer: 0, committed: 0, x: 0, y: 0, placed: false, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true,
                         parent: 0, off_x: 0, off_y: 0,
                     }))
                 }
@@ -796,6 +838,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     c.pending_frames.push(FrameReq { surface: h.object, cb })
                 }
                 6 => { // commit
+                    s.damaged = true
                     let prev_buffer = s.committed
                     s.committed = s.buffer
                     if prev_buffer != 0 && prev_buffer != s.buffer {
@@ -876,6 +919,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
         Obj.Toplevel(t) => {
             match h.opcode {
                 2 => { // set_title
+                    c.dirty = true
                     let bytes = wlood.wire.read_string(mut r)?
                     t.title = std.Vec.new()
                     for b in bytes {
@@ -1727,6 +1771,20 @@ pub fn maybe_resend_keymap(mut c: Client) needs { std.sys.Fs, std.os.Libc } {
     c.kb_sent_gen = c.kb_keymap_gen
 }
 
+/// Topmost surface of this client at output pixel (px, py), or 0.
+pub fn surface_hit(c: Client, px: i64, py: i64) -> u32 {
+    let (hit, _, _) = surface_at(c, px, py)
+    hit
+}
+
+pub fn has_ptr_surface(c: Client) -> bool {
+    c.ptr_surface != 0
+}
+
+pub fn has_kb_surface(c: Client) -> bool {
+    c.kb_surface != 0
+}
+
 fn find_ptr_obj(c: Client) -> u32 {
     for entry in c.entries {
         if entry.obj is .Pointer { surface: _, cursor_surface: _, hot_x: _, hot_y: _ } {
@@ -1966,9 +2024,45 @@ pub fn client_cursor_state(mut c: Client) -> (bool, u32, Vec<u32>, u32, u32, i32
     (true, buffer_id, pixels, b.width.to_u32(), b.height.to_u32(), chx, chy)
 }
 
+fn move_surface_to(mut c: Client, surf: u32, nx: i64, ny: i64) needs { std.os.Libc } {
+    let taken = take_out(mut c, surf)
+    match move taken {
+        .Surface(sv) => {
+            let s = sv
+            s.x = nx
+            s.y = ny
+            put_back(mut c, surf, Obj.Surface(s))
+        }
+        other => {
+            put_back(mut c, surf, other)
+        }
+    }
+}
+
+/// Topmost toplevel whose titlebar (28px band above the surface,
+/// plus border) contains output pixel (px, py).
+fn titlebar_hit(c: Client, px: i64, py: i64) -> (u32, i64, i64) {
+    let hit = (0u32, 0i64, 0i64)
+    for entry in c.entries {
+        if entry.obj is .Surface(s) {
+            if s.parent == 0 && s.committed != 0 {
+                let b = match buffer_of(c, s.committed) {
+                    .Some(b) => b,
+                    .None => continue,
+                }
+                let (ex, ey) = effective_pos(c, s)
+                if px >= ex && px < ex + b.width && py >= ey - 29 && py < ey {
+                    hit = (entry.id, ex, ey)
+                }
+            }
+        }
+    }
+    hit
+}
+
 /// Forward one normalized nested-host input event (see
 /// wlood.nested.InputEvent kinds) to this client's seat objects.
-pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
+pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) needs { std.os.Libc } {
     if ev.kind >= 1 && ev.kind <= 5 {
         c.dirty = true // cursor/pointer changes need a repaint
     }
@@ -2001,7 +2095,13 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
         let mpx = (ev.x / 256).to_i64()
         let mpy = (ev.y / 256).to_i64()
         let (hit, _, _) = surface_at(c, mpx, mpy)
-        if hit != c.ptr_surface {
+        if c.drag_surface != 0 {
+            // Titlebar drag in progress: move the window, keep the
+            // client out of this motion (compositor grab).
+            c.ptr_x = mpx
+            c.ptr_y = mpy
+            move_surface_to(mut c, c.drag_surface, mpx - c.drag_dx, mpy - c.drag_dy)
+        } else if hit != c.ptr_surface {
             if hit == 0 {
                 if ptr_obj != 0 && c.ptr_surface != 0 {
                     let at = emit_begin(mut c, ptr_obj, 1)
@@ -2028,8 +2128,25 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             send_ptr_frame(mut c, ptr_obj)
         }
     } else if ev.kind == 4 {
-        // pointer button(serial, time, button, state)
-        if ptr_obj != 0 {
+        // pointer button(serial, time, button, state). A press on a
+        // titlebar starts a compositor drag; the release ends it.
+        // Both are consumed here, not forwarded to the client.
+        let grabbed = false
+        if ev.button == 272 {
+            if ev.state == 1 && c.drag_surface == 0 {
+                let (ts, tex, tey) = titlebar_hit(c, c.ptr_x, c.ptr_y)
+                if ts != 0 {
+                    c.drag_surface = ts
+                    c.drag_dx = c.ptr_x - tex
+                    c.drag_dy = c.ptr_y - tey
+                    grabbed = true
+                }
+            } else if ev.state == 0 && c.drag_surface != 0 {
+                c.drag_surface = 0
+                grabbed = true
+            }
+        }
+        if !grabbed && ptr_obj != 0 {
             let at = emit_begin(mut c, ptr_obj, 3) // wl_pointer.button
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, ev.time)
@@ -2128,8 +2245,95 @@ fn title_of(c: Client, surface_id: u32) -> Vec<u8> {
     std.Vec.new()
 }
 
+/// Current on-screen rect of a surface (incl. titlebar+shadow band
+/// for toplevels). valid=false when unmapped/no buffer.
+fn current_rect(c: Client, s: SurfaceState) -> (bool, WinRect) {
+    if s.committed == 0 {
+        return (false, WinRect { x0: 0, y0: 0, x1: 0, y1: 0 })
+    }
+    let b = match buffer_of(c, s.committed) {
+        .Some(b) => b,
+        .None => return (false, WinRect { x0: 0, y0: 0, x1: 0, y1: 0 }),
+    }
+    let (ex, ey) = effective_pos(c, s)
+    if s.parent == 0 {
+        // Decoration: border 1px, titlebar 28px above, shadow ~72px.
+        (true, WinRect { x0: ex - 73, y0: ey - 101, x1: ex + b.width + 73, y1: ey + b.height + 73 })
+    } else {
+        (true, WinRect { x0: ex, y0: ey, x1: ex + b.width, y1: ey + b.height })
+    }
+}
+
+/// Rects changed since last mark_shown (new buffer, moved, appeared,
+/// disappeared). This is the damage set the caller re-renders.
+pub fn damage_rects(c: Client) -> Vec<WinRect> {
+    let out = std.Vec.new()
+    for entry in c.entries {
+        if entry.obj is .Surface(s) {
+            let (valid, r) = current_rect(c, s)
+            if valid && (s.damaged || !s.shown_valid || s.shown_x0 != r.x0 || s.shown_y0 != r.y0 || s.shown_x1 != r.x1 || s.shown_y1 != r.y1) {
+                out.push(r)
+                if s.shown_valid {
+                    out.push(WinRect { x0: s.shown_x0, y0: s.shown_y0, x1: s.shown_x1, y1: s.shown_y1 })
+                }
+            } else if !valid && s.shown_valid {
+                out.push(WinRect { x0: s.shown_x0, y0: s.shown_y0, x1: s.shown_x1, y1: s.shown_y1 })
+            }
+        }
+    }
+    out
+}
+
+/// Snapshot current rects as shown (call after presenting them).
+pub fn mark_shown(mut c: Client) needs { std.os.Libc } {
+    let i = 0u64
+    while i < c.entries.len() {
+        let s_opt: Option<SurfaceState> = match c.entries[i].obj {
+            .Surface(s) => Option.Some(s),
+            _ => Option.None,
+        }
+        if s_opt is .Some(s0) {
+            let (valid, r) = current_rect(c, s0)
+            let cur = match take_out(mut c, c.entries[i].id) {
+                .Surface(sv) => {
+                    let s = sv
+                    s.shown_valid = valid
+                    s.damaged = false
+                    s.shown_buffer = s.committed
+                    s.shown_x0 = r.x0
+                    s.shown_y0 = r.y0
+                    s.shown_x1 = r.x1
+                    s.shown_y1 = r.y1
+                    Obj.Surface(s)
+                }
+                other => other,
+            }
+            put_back(mut c, c.entries[i].id, cur)
+        }
+        i = i + 1
+    }
+}
+
+/// Current window rects (for damage when a client disconnects).
+pub fn window_rects(c: Client) -> Vec<WinRect> {
+    let out = std.Vec.new()
+    for entry in c.entries {
+        if entry.obj is .Surface(s) {
+            let (valid, r) = current_rect(c, s)
+            if valid {
+                out.push(r)
+            }
+        }
+    }
+    out
+}
+
 pub fn render(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc } fails { std.os.Errno } {
     wlood.scene.clear(mut frame)
+    render_into(mut c, mut frame)
+}
+
+pub fn render_into(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc } {
     for i in 0..c.entries.len() {
         let s = match c.entries[i].obj {
             .Surface(s) => s,
@@ -2179,6 +2383,10 @@ pub fn render(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc }
         }
         if cursor_buf != 0 {
             blit_buffer_at(mut c, mut frame, cursor_buf, c.ptr_x - cursor_hot.0.to_i64(), c.ptr_y - cursor_hot.1.to_i64(), 0.0)
+        } else {
+            // Client gave us no cursor: draw a visible arrow so
+            // the pointer (and any selection) is never invisible.
+            wlood.scene.draw_arrow(mut frame, c.ptr_x, c.ptr_y)
         }
     }
 }
@@ -2227,7 +2435,7 @@ test "input: keyboard/pointer events use correct opcodes" {
     provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = new_client()
     defer close_client(move c)
-    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 11, committed: 11, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0 }))
+    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 11, committed: 11, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true }))
     push_object(mut c, 11, Obj.Buffer(BufferState { pool: 0, offset: 0, width: 100, height: 100, stride: 400, format: 0 }))
     push_object(mut c, 20, Obj.Pointer { surface: 0, cursor_surface: 0, hot_x: 0, hot_y: 0 })
     push_object(mut c, 21, Obj.Keyboard)
@@ -2262,7 +2470,7 @@ test "surface frame callbacks stack and all fire on commit" {
     provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = new_client()
     defer close_client(move c)
-    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 0, committed: 0, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0 }))
+    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 0, committed: 0, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true }))
     for cb in [30u32, 31u32] {
         let msg = std.Vec.with_capacity_u8(32)
         let at = wlood.wire.begin(mut msg, 10, 3)

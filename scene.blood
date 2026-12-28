@@ -12,10 +12,14 @@ pub struct Frame {
     pub width: u32
     pub height: u32
     pub pixels: Vec<u8>
+    pub clip_x0: i64
+    pub clip_y0: i64
+    pub clip_x1: i64
+    pub clip_y1: i64
 }
 
 pub fn new(width: u32, height: u32) -> Frame {
-    let f = Frame { width, height, pixels: std.Vec.with_capacity_u8(width.to_u64() * height.to_u64() * 4) }
+    let f = Frame { width, height, pixels: std.Vec.with_capacity_u8(width.to_u64() * height.to_u64() * 4), clip_x0: 0, clip_y0: 0, clip_x1: width.to_i64(), clip_y1: height.to_i64() }
     for _ in 0..width.to_u64() * height.to_u64() {
         std.Vec.push_u32_le(mut f.pixels, 0xff202028)
     }
@@ -30,7 +34,32 @@ pub fn clear(mut f: Frame) {
     }
 }
 
+pub fn set_clip(mut f: Frame, x0: i64, y0: i64, x1: i64, y1: i64) {
+    f.clip_x0 = x0
+    f.clip_y0 = y0
+    f.clip_x1 = x1
+    f.clip_y1 = y1
+}
+
+pub fn reset_clip(mut f: Frame) {
+    f.clip_x0 = 0
+    f.clip_y0 = 0
+    f.clip_x1 = f.width.to_i64()
+    f.clip_y1 = f.height.to_i64()
+}
+
+pub fn fill_rect(mut f: Frame, x0: i64, y0: i64, x1: i64, y1: i64, color: u32) {
+    for py in y0..y1 {
+        for px in x0..x1 {
+            set_pixel(mut f, px, py, color)
+        }
+    }
+}
+
 pub fn set_pixel(mut f: Frame, x: i64, y: i64, color: u32) {
+    if x < f.clip_x0 || y < f.clip_y0 || x >= f.clip_x1 || y >= f.clip_y1 {
+        return
+    }
     if x < 0 || y < 0 || x >= f.width.to_i64() || y >= f.height.to_i64() {
         return
     }
@@ -75,9 +104,16 @@ pub fn blit(mut f: Frame, src: std.SharedReadMap, stride: u64, width: u64, heigh
     let ri = width.to_i64()
     let rj = height.to_i64()
     for row in 0..height {
+        let py0 = dy + row.to_i64()
+        if py0 < f.clip_y0 || py0 >= f.clip_y1 {
+            continue
+        }
         for col in 0..width {
             let px = dx + col.to_i64()
-            let py = dy + row.to_i64()
+            let py = py0
+            if px < f.clip_x0 || px >= f.clip_x1 {
+                continue
+            }
             // Only pixels near a corner can fall outside the arc.
             let cov = 1.0
             let near_corner = (col.to_i64() < r.to_i64() || col.to_i64() >= ri - r.to_i64())
@@ -275,7 +311,7 @@ pub fn draw_text_centered(mut f: Frame, cx: i64, top_y: i64, text: [u8], color: 
         for r in 0..5u64 {
             let row = rows[r]
             for c in 0..3i64 {
-                if row.byte(c.to_u64()) == 35 {
+                if row.byte(c.to_u64()) == 49 { // '1' = ink in glyph rows
                     for dy in 0..scale {
                         for dx in 0..scale {
                             set_pixel(mut f, x0 + c * scale + dx, top_y + r.to_i64() * scale + dy, color)
@@ -285,6 +321,36 @@ pub fn draw_text_centered(mut f: Frame, cx: i64, top_y: i64, text: [u8], color: 
             }
         }
         x0 = x0 + char_w
+    }
+}
+
+/// Default pointer arrow (16x16, white fill, black edge), drawn
+/// when the entered client provided no cursor buffer of its own,
+/// so the pointer is always visible somewhere on screen.
+pub fn draw_arrow(mut f: Frame, x: i64, y: i64) {
+    let rows = [0x8000u16, 0xc000, 0xa000, 0x9000, 0x8800, 0x8400, 0x8200, 0x8100, 0x8080, 0x8100, 0x8400, 0x8c00, 0x8000, 0x8800, 0x8000, 0x8000]
+    for rowi in 0..16i64 {
+        for coli in 0..16i64 {
+            let mask = rows[rowi.to_u64()].to_i32()
+            let bit = (mask >> (15 - coli).to_i32()) & 1
+            if bit == 0 {
+                continue
+            }
+            let edge = coli == 0 || rowi == 0 || coli == 15 || rowi == 15
+            if coli > 0 && ((mask >> (15 - (coli - 1)).to_i32()) & 1) == 0 {
+                edge = true
+            }
+            if coli < 15 && ((mask >> (15 - (coli + 1)).to_i32()) & 1) == 0 {
+                edge = true
+            }
+            if rowi > 0 && ((rows[(rowi - 1).to_u64()].to_i32() >> (15 - coli).to_i32()) & 1) == 0 {
+                edge = true
+            }
+            if rowi < 15 && ((rows[(rowi + 1).to_u64()].to_i32() >> (15 - coli).to_i32()) & 1) == 0 {
+                edge = true
+            }
+            set_pixel(mut f, x + coli, y + rowi, if edge { 0xff000000u32 } else { 0xffffffffu32 })
+        }
     }
 }
 
@@ -314,7 +380,13 @@ pub fn draw_decoration(mut f: Frame, x: i64, y: i64, width: i64, height: i64, d:
     let y0 = top.to_i64() - 72
     let y1 = bottom.to_i64() + 72
     for py in y0..y1 {
+        if py < f.clip_y0 || py >= f.clip_y1 {
+            continue
+        }
         for px in x0..x1 {
+            if px < f.clip_x0 || px >= f.clip_x1 {
+                continue
+            }
             let dist = rounded_box_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, cx, cy, hx, hy, r)
             if dist > 72.0 {
                 continue

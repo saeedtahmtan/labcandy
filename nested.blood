@@ -86,7 +86,7 @@ fn flush(mut n: Nested) needs { wlood.fdpass.FdPass } {
 /// Read one chunk of host events and parse registry globals until
 /// the sync callback lands. Returns the (compositor, shm, xdg, seat)
 /// global names and versions.
-fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32, u32, u32) needs { wlood.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) needs { wlood.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     // wl_display.get_registry(2), then wl_display.sync(3).
     let at = begin_req(mut n, 1, 1)
     wlood.wire.put_u32(mut n.out, 2)
@@ -103,6 +103,8 @@ fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32, u32, u32) needs { 
     let compositor_version = 0u32
     let shm_version = 0u32
     let seat_version = 0u32
+    let deco_name = 0u32
+    let deco_version = 0u32
     let buf = std.buf.filled(65536, 0u8)
     let fd_buf = std.buf.filled(28, 0i32)
     let nfds_out = std.buf.filled(1, 0u32)
@@ -142,6 +144,10 @@ fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32, u32, u32) needs { 
                         seat_name = name
                         seat_version = version
                     }
+                    if iface == b"zxdg_decoration_manager_v1" {
+                        deco_name = name
+                        deco_version = version
+                    }
                 }
                 if hh.object == 3 && hh.opcode == 0 {
                     done = true // wl_callback.done: roundtrip complete
@@ -154,7 +160,7 @@ fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32, u32, u32) needs { 
     }
     // Bind what we will use, at the advertised versions (binding
     // above the advertised version is a fatal protocol error).
-    (compositor_name, shm_name, xdg_name, seat_name, compositor_version, shm_version, xdg_version, seat_version)
+    (compositor_name, shm_name, xdg_name, seat_name, compositor_version, shm_version, xdg_version, seat_version, deco_name, deco_version)
 }
 
 fn bind_global(mut n: Nested, registry: u32, name: u32, iface: [u8], version: u32, id: u32) {
@@ -208,7 +214,7 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         last_serial: 0,
     }
     errdefer close(move n)
-    let (compositor_name, shm_name, xdg_name, seat_name, comp_ver, shm_ver, xdg_ver, seat_ver) = handshake(mut n)?
+    let (compositor_name, shm_name, xdg_name, seat_name, comp_ver, shm_ver, xdg_ver, seat_ver, deco_name, deco_ver) = handshake(mut n)?
     if compositor_name == 0 || shm_name == 0 {
         fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: socket_path.clone() }
     }
@@ -219,6 +225,11 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
     bind_global(mut n, 2, shm_name, b"wl_shm", shm_ver, shm)
     if xdg_name != 0 {
         bind_global(mut n, 2, xdg_name, b"xdg_wm_base", xdg_ver, xdg_base)
+    }
+    let deco_mgr = alloc_id(mut n)
+    if deco_name != 0 {
+        let deco_bound_ver = if deco_ver > 2 { 2 } else { deco_ver }
+        bind_global(mut n, 2, deco_name, b"zxdg_decoration_manager_v1", deco_bound_ver, deco_mgr)
     }
     let seat = alloc_id(mut n)
     if seat_name != 0 {
@@ -248,6 +259,20 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         let aw = begin_req(mut n, toplevel, 3) // set_app_id
         wlood.wire.put_len_string(mut n.out, b"wlood")
         finish_req(mut n, aw, toplevel, 3)
+        if deco_name != 0 {
+            // Claim client-side decorations: we draw our own frame
+            // inside the surface. Without this the host treats our
+            // window as undecorated and lets the user drag the
+            // WHOLE nested screen around by any part of it.
+            let deco = alloc_id(mut n)
+            let ad = begin_req(mut n, deco_mgr, 1) // get_toplevel_decoration(id, toplevel)
+            wlood.wire.put_u32(mut n.out, deco)
+            wlood.wire.put_u32(mut n.out, toplevel)
+            finish_req(mut n, ad, deco_mgr, 1)
+            let am = begin_req(mut n, deco, 1) // set_mode(client_side=1)
+            wlood.wire.put_u32(mut n.out, 1)
+            finish_req(mut n, am, deco, 1)
+        }
     }
     flush(mut n)
     if xdg_name != 0 {
@@ -436,6 +461,10 @@ pub fn set_host_cursor(mut n: Nested, move pixels: Vec<u32>, w: u32, h: u32, hot
 
 /// Attach the (still blank) buffer and commit, without copying pixels.
 fn commit_buffer(mut n: Nested) needs { wlood.fdpass.FdPass } {
+    commit_buffer_rect(mut n, 0, 0, n.width.to_i64(), n.height.to_i64())
+}
+
+fn commit_buffer_rect(mut n: Nested, dx: i64, dy: i64, dw: i64, dh: i64) needs { wlood.fdpass.FdPass } {
     let at = begin_req(mut n, n.surface, 1) // attach(buffer, 0, 0)
     wlood.wire.put_u32(mut n.out, n.buffer)
     wlood.wire.put_fixed(mut n.out, 0)
@@ -444,10 +473,10 @@ fn commit_buffer(mut n: Nested) needs { wlood.fdpass.FdPass } {
     // damage_buffer needs wl_compositor >= 4; older hosts get damage.
     let dmg_opcode: u16 = if n.comp_version >= 4 { 9 } else { 2 }
     let at2 = begin_req(mut n, n.surface, dmg_opcode)
-    wlood.wire.put_i32(mut n.out, 0)
-    wlood.wire.put_i32(mut n.out, 0)
-    wlood.wire.put_i32(mut n.out, n.width.to_i32())
-    wlood.wire.put_i32(mut n.out, n.height.to_i32())
+    wlood.wire.put_i32(mut n.out, dx.to_i32())
+    wlood.wire.put_i32(mut n.out, dy.to_i32())
+    wlood.wire.put_i32(mut n.out, dw.to_i32())
+    wlood.wire.put_i32(mut n.out, dh.to_i32())
     finish_req(mut n, at2, n.surface, dmg_opcode)
     let at3 = begin_req(mut n, n.surface, 6) // commit
     finish_req(mut n, at3, n.surface, 6)
@@ -510,6 +539,44 @@ pub fn present(mut n: Nested, frame: wlood.scene.Frame) needs { wlood.fdpass.FdP
         .None => {},
     }
     commit_buffer(mut n)
+}
+
+/// Copy only (x, y, w, h) of `frame` into the host buffer and
+/// present just that damage rect (damage-controlled upload).
+pub fn present_rect(mut n: Nested, frame: wlood.scene.Frame, x: i64, y: i64, w: i64, h: i64) needs { wlood.fdpass.FdPass } {
+    if !n.connected {
+        return
+    }
+    let x0 = if x < 0 { 0 } else { x }
+    let y0 = if y < 0 { 0 } else { y }
+    let x1 = if x + w > frame.width.to_i64() { frame.width.to_i64() } else { x + w }
+    let y1 = if y + h > frame.height.to_i64() { frame.height.to_i64() } else { y + h }
+    if x1 <= x0 || y1 <= y0 {
+        return
+    }
+    let handle = n.map.handle()
+    let pin_opt = handle.try_pin()
+    match move pin_opt {
+        .Some(pin) => {
+            let pixels = frame.pixels.view_of()
+            let fw = frame.width.to_u64()
+            let row = y0
+            while row < y1 {
+                let col = x0
+                while col < x1 {
+                    let si = (row.to_u64() * fw + col.to_u64()) * 4
+                    let px = pixels[si].to_u32() | pixels[si + 1].to_u32() << 8 | pixels[si + 2].to_u32() << 16 | pixels[si + 3].to_u32() << 24
+                    let _ok = pin.store_u32_le((row.to_u64() * fw + col.to_u64()) * 4, px)
+                    col = col + 1
+                }
+                row = row + 1
+            }
+            pin.fence_release()
+            std.SharedRwPin.release(move pin)
+        }
+        .None => {},
+    }
+    commit_buffer_rect(mut n, x0, y0, x1 - x0, y1 - y0)
 }
 
 /// Non-blocking: drain pending host input events (up to 16 chunks)
