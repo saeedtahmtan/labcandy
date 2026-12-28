@@ -406,6 +406,101 @@ pub struct Decoration {
     pub radius: f64
 }
 
+/// Signed distance to a rounded rect (negative inside).
+/// Cheap branch: no sqrt when the point is beside a straight edge.
+pub fn rr_sdf(px: f64, py: f64, x0: i64, y0: i64, x1: i64, y1: i64, r: f64) -> f64 {
+    let cx = (x0.to_f64() + x1.to_f64()) / 2.0
+    let cy = (y0.to_f64() + y1.to_f64()) / 2.0
+    let hx = (x1.to_f64() - x0.to_f64()) / 2.0
+    let hy = (y1.to_f64() - y0.to_f64()) / 2.0
+    let rr = if r > hx { hx } else if r > hy { hy } else { r }
+    let qx = std.f64.abs(px - cx) - hx + rr
+    let qy = std.f64.abs(py - cy) - hy + rr
+    if qx < 0.0 || qy < 0.0 {
+        // Beside a straight edge (or inside): Chebyshev distance.
+        let m = if qx > qy { qx } else { qy }
+        return m - rr
+    }
+    let outside = std.f64.sqrt(qx * qx + qy * qy)
+    outside - rr
+}
+
+/// Polynomial smooth-min (Inigo Quilez): union with a liquid
+/// neck of radius ~k/4 between the two shapes.
+pub fn smin(a: f64, b: f64, k: f64) -> f64 {
+    let h = clamp01(0.5 + 0.5 * (b - a) / k)
+    b + (a - b) * h - k * h * (1.0 - h)
+}
+
+fn deco_color_at(r: WinRectLike, py: i64) -> u32 {
+    if py < r.y0 + 29 {
+        0xfff2f0ec
+    } else {
+        0xff9a9a9a
+    }
+}
+
+pub struct WinRectLike {
+    pub x0: i64
+    pub y0: i64
+    pub x1: i64
+    pub y1: i64
+}
+
+/// Liquid bridge between near/overlapping windows: where the
+/// smooth-min of two rounded-rect SDFs dips below zero OUTSIDE
+/// both rects, blend the nearer window's decoration color.
+/// Evaluated only inside the intersection of the two rects
+/// expanded by a few px, so distant windows cost nothing.
+pub fn fusion_bridge(mut f: Frame, rects: Vec<WinRectLike>) {
+    let n = rects.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1
+        while j < n {
+            let a = rects[i]
+            let b = rects[j]
+            // Search region: intersection of both rects grown by 20px.
+            let gx0 = if a.x0 - 20 > b.x0 - 20 { a.x0 - 20 } else { b.x0 - 20 }
+            let gx1 = if a.x1 + 20 < b.x1 + 20 { a.x1 + 20 } else { b.x1 + 20 }
+            let gy0 = if a.y0 - 20 > b.y0 - 20 { a.y0 - 20 } else { b.y0 - 20 }
+            let gy1 = if a.y1 + 20 < b.y1 + 20 { a.y1 + 20 } else { b.y1 + 20 }
+            if gx1 > gx0 && gy1 > gy0 {
+                let py = gy0
+                while py < gy1 {
+                    if py < f.clip_y0 || py >= f.clip_y1 {
+                        py = py + 1
+                        continue
+                    }
+                    let px = gx0
+                    while px < gx1 {
+                        if px >= f.clip_x0 && px < f.clip_x1 {
+                            let d1 = rr_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, a.x0, a.y0, a.x1, a.y1, 12.0)
+                            if d1 > 0.0 && d1 < 24.0 {
+                                let d2 = rr_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, b.x0, b.y0, b.x1, b.y1, 12.0)
+                                if d2 > 0.0 && d2 < 24.0 {
+                                    let sm = smin(d1, d2, 28.0)
+                                    if sm < 1.0 {
+                                        let cov = clamp01(0.5 - sm)
+                                        if cov > 0.0 {
+                                            let color = if d1 < d2 { deco_color_at(a, py) } else { deco_color_at(b, py) }
+                                            blend_pixel(mut f, px, py, color, cov)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        px = px + 1
+                    }
+                    py = py + 1
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
 pub fn draw_decoration(mut f: Frame, x: i64, y: i64, width: i64, height: i64, d: Decoration) {
     // Flat titlebar + border with arc-covered corners. The full
     // SDF band pass is gone; distance math runs only inside the
@@ -475,4 +570,18 @@ test "blit and decoration write pixels" {
         border_width: 1, titlebar_height: 2, radius: 2.0,
     })
     assert get_pixel(f, 8, 6) != 0xff202028 // titlebar area painted (AA-blended edge pixel)
+}
+
+test "fusion bridge paints the neck between close windows only" {
+    let f = new(64, 32)
+    let rects: Vec<WinRectLike> = std.Vec.new()
+    rects.push(WinRectLike { x0: 4, y0: 8, x1: 28, y1: 24 })
+    rects.push(WinRectLike { x0: 36, y0: 8, x1: 60, y1: 24 })
+    fusion_bridge(mut f, rects)
+    // Midpoint of the 8px gap: smooth-min dips below zero here.
+    assert get_pixel(f, 32, 16) == 0xfff2f0ec
+    // Far from both rects: untouched background.
+    assert get_pixel(f, 32, 2) == 0xff202028
+    // Inside a window: not overpainted by the bridge.
+    assert get_pixel(f, 10, 16) == 0xff202028
 }

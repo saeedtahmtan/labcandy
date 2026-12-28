@@ -24,6 +24,8 @@ pub struct SurfaceState {
     pub shown_y1: i64
     pub shown_valid: bool
     pub damaged: bool
+    pub shown_title_hash: u64
+    pub shown_title_len: u64
 }
 
 @derive(Copy)
@@ -32,6 +34,14 @@ pub struct WinRect {
     pub y0: i64
     pub x1: i64
     pub y1: i64
+}
+
+pub struct DamageReq {
+    pub surface: u32
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
 }
 
 pub struct FrameReq {
@@ -148,6 +158,8 @@ pub struct Client {
     pub kb_keymap_gen: u32
     pub kb_sent_gen: u32
     pub pending_frames: Vec<FrameReq>
+    pub surface_damage: Vec<DamageReq>
+    pub committed_damage: Vec<WinRect>
     pub seat_version: u32
     pub drag_surface: u32
     pub drag_dx: i64
@@ -177,6 +189,8 @@ pub fn new_client() -> Client needs { std.os.Libc } {
         kb_keymap_gen: 0,
         kb_sent_gen: 0,
         pending_frames: std.Vec.new(),
+        surface_damage: std.Vec.new(),
+        committed_damage: std.Vec.new(),
         seat_version: 0,
         drag_surface: 0,
         drag_dx: 0,
@@ -319,6 +333,8 @@ pub fn close_client_inplace(mut c: Client) needs { std.os.Libc } {
     c.kb_surface = 0
     c.dirty = false
     c.pending_frames = std.Vec.new()
+    c.surface_damage = std.Vec.new()
+    c.committed_damage = std.Vec.new()
     c.blit_scratch = std.Vec.new()
 }
 
@@ -753,7 +769,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 0 => { // create_surface
                     let id = wlood.wire.read_u32(mut r)?
                     push_object(mut c, id, Obj.Surface(SurfaceState {
-                        buffer: 0, committed: 0, x: 0, y: 0, placed: false, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true,
+                        buffer: 0, committed: 0, x: 0, y: 0, placed: false, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true, shown_title_hash: 0, shown_title_len: 0,
                         parent: 0, off_x: 0, off_y: 0,
                     }))
                 }
@@ -833,6 +849,24 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     s.off_x = ox.to_i64()
                     s.off_y = oy.to_i64()
                 }
+                2 => { // damage(x, y, w, h) in surface-local coords
+                    let dx = wlood.wire.read_i32(mut r) ?? 0
+                    let dy = wlood.wire.read_i32(mut r) ?? 0
+                    let dw = wlood.wire.read_i32(mut r) ?? 0
+                    let dh = wlood.wire.read_i32(mut r) ?? 0
+                    if dw > 0 && dh > 0 {
+                        c.surface_damage.push(DamageReq { surface: h.object, x: dx.to_i64(), y: dy.to_i64(), w: dw.to_i64(), h: dh.to_i64() })
+                    }
+                }
+                9 => { // damage_buffer(x, y, w, h) in buffer coords (1:1 here)
+                    let dx = wlood.wire.read_i32(mut r) ?? 0
+                    let dy = wlood.wire.read_i32(mut r) ?? 0
+                    let dw = wlood.wire.read_i32(mut r) ?? 0
+                    let dh = wlood.wire.read_i32(mut r) ?? 0
+                    if dw > 0 && dh > 0 {
+                        c.surface_damage.push(DamageReq { surface: h.object, x: dx.to_i64(), y: dy.to_i64(), w: dw.to_i64(), h: dh.to_i64() })
+                    }
+                }
                 3 => { // frame: new callback id, answered on commit.
                     // Requests STACK: every pending callback for this
                     // surface fires at the next commit. Overwriting a
@@ -844,6 +878,19 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 }
                 6 => { // commit
                     s.damaged = true
+                    // Move this surface's accumulated local damage to
+                    // committed screen-space rects (like wlr_surface
+                    // commit -> scene damage). Others stay pending.
+                    let (cex, cey) = effective_pos(c, s)
+                    let keep_dm: Vec<DamageReq> = std.Vec.new()
+                    for dm in c.surface_damage.view_of() {
+                        if dm.surface == h.object {
+                            c.committed_damage.push(WinRect { x0: cex + dm.x, y0: cey + dm.y, x1: cex + dm.x + dm.w, y1: cey + dm.y + dm.h })
+                        } else {
+                            keep_dm.push(DamageReq { surface: dm.surface, x: dm.x, y: dm.y, w: dm.w, h: dm.h })
+                        }
+                    }
+                    c.surface_damage = keep_dm
                     let prev_buffer = s.committed
                     s.committed = s.buffer
                     if prev_buffer != 0 && prev_buffer != s.buffer {
@@ -2166,6 +2213,11 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) needs { std.os
     if ev.kind == 1 {
         ptr_do_enter(mut c, ev, ptr_obj, kb_obj)
     } else if ev.kind == 2 {
+        // Pointer leave. Also cancel any titlebar drag: in nested
+        // mode the host move-grab can steal the pointer (and the
+        // release) mid-drag, which would otherwise leave the
+        // guest window stuck to the cursor afterwards.
+        c.drag_surface = 0
         // pointer leave
         if ptr_obj != 0 && c.ptr_surface != 0 {
             let at = emit_begin(mut c, ptr_obj, 1)
@@ -2372,25 +2424,60 @@ fn current_rect(c: Client, s: SurfaceState) -> (bool, WinRect) {
     }
 }
 
+fn title_hash(bytes: [u8]) -> u64 {
+    // djb2-style, kept in modulus range so no u64 overflow.
+    let h = 5381u64
+    for b in bytes {
+        h = ((h * 33) ^ b.to_u64()) % 2147483647u64
+    }
+    h
+}
+
 /// Rects changed since last mark_shown (new buffer, moved, appeared,
 /// disappeared). This is the damage set the caller re-renders.
-pub fn damage_rects(c: Client) -> Vec<WinRect> {
+pub fn damage_rects(mut c: Client) -> Vec<WinRect> {
     let out = std.Vec.new()
+    let drained = std.mem.replace(mut c.committed_damage, std.Vec.new())
+    let drained_n = drained.len()
+    for r in drained.view_of() {
+        out.push(r)
+    }
     for entry in c.entries {
         if entry.obj is .Surface(s) {
             let (valid, r) = current_rect(c, s)
-            if valid && (s.damaged || !s.shown_valid || s.shown_x0 != r.x0 || s.shown_y0 != r.y0 || s.shown_x1 != r.x1 || s.shown_y1 != r.y1) {
+            let cur_title = title_of(c, entry.id)
+            let title_changed = title_hash(cur_title.view_of()) != s.shown_title_hash || cur_title.len() != s.shown_title_len
+            if valid && (title_changed || s.damaged || !s.shown_valid || s.shown_x0 != r.x0 || s.shown_y0 != r.y0 || s.shown_x1 != r.x1 || s.shown_y1 != r.y1) {
                 let same_rect = s.shown_valid && s.shown_x0 == r.x0 && s.shown_y0 == r.y0 && s.shown_x1 == r.x1 && s.shown_y1 == r.y1
-                if same_rect {
-                    // Only contents changed: damage the client area
-                    // only, leaving the (expensive) SDF decoration
-                    // and shadow untouched in the retained frame.
-                    let (ex, ey) = effective_pos(c, s)
-                    let b2 = match buffer_of(c, s.committed) {
+                if same_rect && title_changed && !s.damaged {
+                    // Title-only change: damage just the titlebar
+                    // band (like a separate SSD title node in labwc).
+                    let (ex2, ey2) = effective_pos(c, s)
+                    let b3 = match buffer_of(c, s.committed) {
                         .Some(b) => b,
                         .None => continue,
                     }
-                    out.push(WinRect { x0: ex, y0: ey, x1: ex + b2.width, y1: ey + b2.height })
+                    out.push(WinRect { x0: ex2 - 1, y0: ey2 - 29, x1: ex2 + b3.width + 1, y1: ey2 })
+                } else if same_rect {
+                    // Same rect: titleband if title changed, content
+                    // rect only when the client sent no damage rects
+                    // (drained rects are already in `out`).
+                    if title_changed {
+                        let (ex2, ey2) = effective_pos(c, s)
+                        let b3 = match buffer_of(c, s.committed) {
+                            .Some(b) => b,
+                            .None => continue,
+                        }
+                        out.push(WinRect { x0: ex2 - 1, y0: ey2 - 29, x1: ex2 + b3.width + 1, y1: ey2 })
+                    }
+                    if drained_n == 0 {
+                        let (ex, ey) = effective_pos(c, s)
+                        let b2 = match buffer_of(c, s.committed) {
+                            .Some(b) => b,
+                            .None => continue,
+                        }
+                        out.push(WinRect { x0: ex, y0: ey, x1: ex + b2.width, y1: ey + b2.height })
+                    }
                 } else {
                     out.push(r)
                     if s.shown_valid {
@@ -2418,6 +2505,9 @@ pub fn mark_shown(mut c: Client) needs { std.os.Libc } {
             let cur = match take_out(mut c, c.entries[i].id) {
                 .Surface(sv) => {
                     let s = sv
+                    let cur_title = title_of(c, c.entries[i].id)
+                    s.shown_title_hash = title_hash(cur_title.view_of())
+                    s.shown_title_len = cur_title.len()
                     s.shown_valid = valid
                     s.damaged = false
                     s.shown_buffer = s.committed
@@ -2447,6 +2537,18 @@ pub fn window_rects(c: Client) -> Vec<WinRect> {
         }
     }
     out
+}
+
+/// Liquid-bridge pass over the given window rects (all clients,
+/// stack order): smooth-min SDF union fills the neck between
+/// near/overlapping windows so they merge like liquid instead
+/// of hard-overlapping. No-op for distant windows.
+pub fn fusion_pass(mut frame: wlood.scene.Frame, rects: Vec<WinRect>) {
+    let like: Vec<wlood.scene.WinRectLike> = std.Vec.new()
+    for r in rects.view_of() {
+        like.push(wlood.scene.WinRectLike { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 })
+    }
+    wlood.scene.fusion_bridge(mut frame, like)
 }
 
 pub fn render(mut c: Client, mut frame: wlood.scene.Frame, font: wlood.font.Font) needs { std.os.Libc } fails { std.os.Errno } {
@@ -2571,7 +2673,7 @@ test "input: keyboard/pointer events use correct opcodes" {
     provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = new_client()
     defer close_client(move c)
-    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 11, committed: 11, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true }))
+    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 11, committed: 11, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true, shown_title_hash: 0, shown_title_len: 0 }))
     push_object(mut c, 11, Obj.Buffer(BufferState { pool: 0, offset: 0, width: 100, height: 100, stride: 400, format: 0 }))
     push_object(mut c, 20, Obj.Pointer { surface: 0, cursor_surface: 0, hot_x: 0, hot_y: 0 })
     push_object(mut c, 21, Obj.Keyboard)
@@ -2606,7 +2708,7 @@ test "surface frame callbacks stack and all fire on commit" {
     provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = new_client()
     defer close_client(move c)
-    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 0, committed: 0, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true }))
+    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 0, committed: 0, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true, shown_title_hash: 0, shown_title_len: 0 }))
     for cb in [30u32, 31u32] {
         let msg = std.Vec.with_capacity_u8(32)
         let at = wlood.wire.begin(mut msg, 10, 3)
@@ -2628,9 +2730,9 @@ test "button press raises clicked surface to top" {
     provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = new_client()
     defer close_client(move c)
-    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 11, committed: 11, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true }))
+    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 11, committed: 11, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true, shown_title_hash: 0, shown_title_len: 0 }))
     push_object(mut c, 11, Obj.Buffer(BufferState { pool: 0, offset: 0, width: 100, height: 100, stride: 400, format: 0 }))
-    push_object(mut c, 12, Obj.Surface(SurfaceState { buffer: 13, committed: 13, x: 200, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true }))
+    push_object(mut c, 12, Obj.Surface(SurfaceState { buffer: 13, committed: 13, x: 200, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true, shown_title_hash: 0, shown_title_len: 0 }))
     push_object(mut c, 13, Obj.Buffer(BufferState { pool: 0, offset: 0, width: 100, height: 100, stride: 400, format: 0 }))
     push_object(mut c, 20, Obj.Pointer { surface: 0, cursor_surface: 0, hot_x: 0, hot_y: 0 })
     c.ptr_x = 50

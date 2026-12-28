@@ -397,7 +397,7 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
         let dmi = 0u64
         while dmi < conns.len() {
             if !conns[dmi].dead {
-                for r in wlood.server.damage_rects(conns[dmi].client) {
+                for r in wlood.server.damage_rects(mut conns[dmi].client) {
                     damages.push(r)
                 }
                 let has_ptr = wlood.server.has_ptr_surface(conns[dmi].client)
@@ -437,6 +437,21 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                         wlood.server.render_into(mut conns[ci2].client, mut frame, font)
                     }
                     ri = ri + 1
+                }
+                // Liquid fusion between near/overlapping windows.
+                let all_rects: Vec<wlood.server.WinRect> = std.Vec.new()
+                let fi = 0u64
+                while fi < order.len() {
+                    let ci3 = order[fi]
+                    if !conns[ci3].dead {
+                        for r in wlood.server.window_rects(conns[ci3].client) {
+                            all_rects.push(r)
+                        }
+                    }
+                    fi = fi + 1
+                }
+                if all_rects.len() > 1 {
+                    wlood.server.fusion_pass(mut frame, all_rects)
                 }
                 dmi2 = dmi2 + 1
             }
