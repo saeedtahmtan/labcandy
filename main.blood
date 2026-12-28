@@ -58,7 +58,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 fd: dummy_fd, out: std.Vec.new(), out_fds: std.Vec.new(),
                 map: std.SharedReadWriteMap.empty(),
                 width: wlood.server.OUTPUT_W, height: wlood.server.OUTPUT_H,
-                surface: 0, buffer: 0, xdg_surface: 0, toplevel: 0, connected: false, next_id: 10,
+                surface: 0, buffer: 0, xdg_surface: 0, toplevel: 0, comp_version: 0, connected: false, next_id: 10,
             }
         }
         defer wlood.nested.close(move nested)

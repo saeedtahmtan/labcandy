@@ -20,6 +20,7 @@ pub struct Nested {
     pub buffer: u32
     pub xdg_surface: u32
     pub toplevel: u32
+    pub comp_version: u32
     pub connected: bool
     pub next_id: u32
 }
@@ -54,7 +55,7 @@ fn flush(mut n: Nested) needs { wlood.fdpass.FdPass } {
 
 /// Read one chunk of host events and parse registry globals until
 /// the sync callback lands. Returns the (compositor, shm) globals.
-fn handshake(mut n: Nested) -> (u32, u32, u32) needs { wlood.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32) needs { wlood.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     // wl_display.get_registry(2), then wl_display.sync(3).
     let at = begin_req(mut n, 1, 1)
     wlood.wire.put_u32(mut n.out, 2)
@@ -66,6 +67,7 @@ fn handshake(mut n: Nested) -> (u32, u32, u32) needs { wlood.fdpass.FdPass, std.
     let compositor_name = 0u32
     let shm_name = 0u32
     let xdg_name = 0u32
+    let xdg_version = 0u32
     let compositor_version = 0u32
     let shm_version = 0u32
     let buf = std.buf.filled(65536, 0u8)
@@ -101,6 +103,7 @@ fn handshake(mut n: Nested) -> (u32, u32, u32) needs { wlood.fdpass.FdPass, std.
                     }
                     if iface == b"xdg_wm_base" {
                         xdg_name = name
+                        xdg_version = version
                     }
                 }
                 if hh.object == 3 && hh.opcode == 0 {
@@ -112,10 +115,9 @@ fn handshake(mut n: Nested) -> (u32, u32, u32) needs { wlood.fdpass.FdPass, std.
             }
         }
     }
-    // Bind what we will use. Ids are allocated in order: the caller
-    // reads them back from the returned names via bind_global.
-    let _keep = (compositor_version, shm_version)
-    (compositor_name, shm_name, xdg_name)
+    // Bind what we will use, at the advertised versions (binding
+    // above the advertised version is a fatal protocol error).
+    (compositor_name, shm_name, xdg_name, compositor_version, shm_version, xdg_version)
 }
 
 fn bind_global(mut n: Nested, registry: u32, name: u32, iface: [u8], version: u32, id: u32) {
@@ -151,21 +153,22 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         buffer: 0,
         xdg_surface: 0,
         toplevel: 0,
+        comp_version: 0,
         connected: false,
         next_id: 10,
     }
     errdefer close(move n)
-    let (compositor_name, shm_name, xdg_name) = handshake(mut n)?
+    let (compositor_name, shm_name, xdg_name, comp_ver, shm_ver, xdg_ver) = handshake(mut n)?
     if compositor_name == 0 || shm_name == 0 {
         fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: socket_path.clone() }
     }
     let compositor = alloc_id(mut n)
     let shm = alloc_id(mut n)
     let xdg_base = alloc_id(mut n)
-    bind_global(mut n, 2, compositor_name, b"wl_compositor", 4, compositor)
-    bind_global(mut n, 2, shm_name, b"wl_shm", 1, shm)
+    bind_global(mut n, 2, compositor_name, b"wl_compositor", comp_ver, compositor)
+    bind_global(mut n, 2, shm_name, b"wl_shm", shm_ver, shm)
     if xdg_name != 0 {
-        bind_global(mut n, 2, xdg_name, b"xdg_wm_base", 2, xdg_base)
+        bind_global(mut n, 2, xdg_name, b"xdg_wm_base", xdg_ver, xdg_base)
     }
     let surface = alloc_id(mut n)
     let at = begin_req(mut n, compositor, 0)
@@ -221,6 +224,7 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
     std.SharedReadWriteMap.close(move old_map)?
     n.surface = surface
     n.buffer = buffer
+    n.comp_version = comp_ver
     n.xdg_surface = if xdg_name != 0 { xdg_surface } else { 0 }
     n.toplevel = if xdg_name != 0 { toplevel } else { 0 }
     n.connected = true
@@ -244,12 +248,14 @@ fn commit_buffer(mut n: Nested) needs { wlood.fdpass.FdPass } {
     wlood.wire.put_fixed(mut n.out, 0)
     wlood.wire.put_fixed(mut n.out, 0)
     finish_req(mut n, at, n.surface, 1)
-    let at2 = begin_req(mut n, n.surface, 9) // damage_buffer(0,0,w,h)
+    // damage_buffer needs wl_compositor >= 4; older hosts get damage.
+    let dmg_opcode: u16 = if n.comp_version >= 4 { 9 } else { 2 }
+    let at2 = begin_req(mut n, n.surface, dmg_opcode)
     wlood.wire.put_i32(mut n.out, 0)
     wlood.wire.put_i32(mut n.out, 0)
     wlood.wire.put_i32(mut n.out, n.width.to_i32())
     wlood.wire.put_i32(mut n.out, n.height.to_i32())
-    finish_req(mut n, at2, n.surface, 9)
+    finish_req(mut n, at2, n.surface, dmg_opcode)
     let at3 = begin_req(mut n, n.surface, 6) // commit
     finish_req(mut n, at3, n.surface, 6)
     flush(mut n)
@@ -310,18 +316,5 @@ pub fn present(mut n: Nested, frame: wlood.scene.Frame) needs { wlood.fdpass.FdP
         }
         .None => {},
     }
-    let at = begin_req(mut n, n.surface, 1) // attach(buffer, 0, 0)
-    wlood.wire.put_u32(mut n.out, n.buffer)
-    wlood.wire.put_fixed(mut n.out, 0)
-    wlood.wire.put_fixed(mut n.out, 0)
-    finish_req(mut n, at, n.surface, 1)
-    let at2 = begin_req(mut n, n.surface, 9) // damage_buffer(0,0,w,h)
-    wlood.wire.put_i32(mut n.out, 0)
-    wlood.wire.put_i32(mut n.out, 0)
-    wlood.wire.put_i32(mut n.out, n.width.to_i32())
-    wlood.wire.put_i32(mut n.out, n.height.to_i32())
-    finish_req(mut n, at2, n.surface, 9)
-    let at3 = begin_req(mut n, n.surface, 6) // commit
-    finish_req(mut n, at3, n.surface, 6)
-    flush(mut n)
+    commit_buffer(mut n)
 }
