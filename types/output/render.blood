@@ -1,0 +1,232 @@
+/// Converted from wlroots `types/output/render.c`:
+/// wlr_output_init_render caps checks, output_pick_format,
+/// output_acquire_empty_buffer (swapchain configure + acquire
+/// + clear pass), output_ensure_buffer (attach an empty
+/// buffer for modesets), wlr_output_lock_attach_render, and
+/// wlr_output_begin_render_pass.
+/// Adaptations: allocator/renderer live on the Output value
+/// (has_allocator/has_renderer + stored copies); backend
+/// buffer caps arrive as the `backend_caps` argument (C:
+/// output->backend->buffer_caps); display formats arrive as
+/// (has_display, set) from the backend impl's
+/// get_primary_formats; the swapchain test results arrive as
+/// bools for swapchain.configure_primary_swapchain (see that
+/// file). Pixman passes go through render.pixman.pass
+/// begin/add_rect/submit on the acquired slot buffer; the
+/// state's buffer is a locked clone (Blood buffers are values,
+/// set_buffer clones+locks as in state.c port).
+namespace wlood.types.output.render
+
+/// wlr_output_init_render: caps must intersect backend and
+/// renderer; old swapchains are destroyed, new pair stored.
+pub fn init_render(mut o: wlood.types.output.output.Output, backend_caps: u64, alloc: wlood.render.allocator.allocator.Allocator, renderer: wlood.render.wlr_renderer.Renderer) -> bool needs { std.os.Libc } {
+    if (backend_caps & alloc.buffer_caps) == 0 {
+        return false
+    }
+    if (renderer.buffer_caps & alloc.buffer_caps) == 0 {
+        return false
+    }
+    if o.has_swapchain {
+        wlood.render.swapchain.destroy(mut o.swapchain)
+        o.has_swapchain = false
+    }
+    if o.has_cursor_swapchain {
+        wlood.render.swapchain.destroy(mut o.cursor_swapchain)
+        o.has_cursor_swapchain = false
+    }
+    o.allocator = wlood.render.allocator.allocator.Allocator { kind: alloc.kind, buffer_caps: alloc.buffer_caps, next_id: alloc.next_id, destroyed: alloc.destroyed }
+    o.has_allocator = true
+    let owned_formats: Vec<wlood.render.drm_format_set.DrmFormat> = std.Vec.new()
+    for f in renderer.drm_formats.formats.view_of() {
+        owned_formats.push(wlood.render.drm_format_set.format_copy(f))
+    }
+    let kind2 = match renderer.kind {
+        wlood.render.wlr_renderer.RendererKind.Pixman => wlood.render.wlr_renderer.RendererKind.Pixman,
+        wlood.render.wlr_renderer.RendererKind.Gles2 => wlood.render.wlr_renderer.RendererKind.Gles2,
+        wlood.render.wlr_renderer.RendererKind.Vulkan => wlood.render.wlr_renderer.RendererKind.Vulkan,
+    }
+    o.renderer = wlood.render.wlr_renderer.Renderer { kind: kind2, buffer_caps: renderer.buffer_caps, output_color_transform: renderer.output_color_transform, drm_formats: wlood.render.drm_format_set.DrmFormatSet { formats: owned_formats } }
+    o.has_renderer = true
+    true
+}
+
+/// output_pick_format: renderer must offer fmt; display set
+/// (when present) must offer it too, result = intersection.
+pub fn pick_format(o: wlood.types.output.output.Output, has_display: bool, display: wlood.render.drm_format_set.DrmFormatSet, fmt: u32) -> (bool, wlood.render.drm_format_set.DrmFormat) {
+    if !o.has_renderer {
+        return (false, wlood.render.drm_format_set.format_init(0))
+    }
+    let render_formats = wlood.render.wlr_renderer.get_render_formats(o.renderer)
+    let (rok, render_format) = wlood.render.drm_format_set.set_get(render_formats, fmt)
+    if !rok {
+        return (false, wlood.render.drm_format_set.format_init(0))
+    }
+    if has_display {
+        let (dok, display_format) = wlood.render.drm_format_set.set_get(display, fmt)
+        if !dok {
+            return (false, wlood.render.drm_format_set.format_init(0))
+        }
+        let inter = wlood.render.drm_format_set.format_intersect(display_format, render_format)
+        if inter.modifiers.len() == 0 {
+            return (false, wlood.render.drm_format_set.format_init(0))
+        }
+        return (true, inter)
+    }
+    let copied = wlood.render.drm_format_set.format_copy(render_format)
+    if copied.modifiers.len() == 0 {
+        return (false, wlood.render.drm_format_set.format_init(0))
+    }
+    (true, copied)
+}
+
+fn empty_rect_opts(width: i64, height: i64) -> wlood.render.pixman.pass.RectOptions {
+    wlood.render.pixman.pass.RectOptions {
+        box: wlood.util.box.Box { x: 0, y: 0, width, height },
+        r: 0.0, g: 0.0, b: 0.0, a: 0.0,
+        blend_mode: wlood.render.pixman.pass.BLEND_NONE,
+        clip: wlood.util.region.new_region(),
+    }
+}
+
+/// output_acquire_empty_buffer: configure swapchain, acquire,
+/// begin pass, clear with a transparent rect (blend NONE),
+/// submit. Returns (ok, cleared buffer clone). The caller
+/// (ensure_buffer) attaches it via state.set_buffer.
+pub fn acquire_empty_buffer(mut o: wlood.types.output.output.Output, st: wlood.types.output.state.OutputState, mut alloc: wlood.render.allocator.allocator.Allocator, has_display: bool, display: wlood.render.drm_format_set.DrmFormatSet, test_with: bool, test_without: bool) -> (bool, wlood.types.buffer.buffer.Buffer) needs { std.os.Libc, std.sys.FsSys } {
+    let fmt = wlood.types.output.swapchain.pending_format(o, st)
+    let (pick_ok, picked) = pick_format(o, has_display, display, fmt)
+    let (cfg_ok, _) = wlood.types.output.swapchain.configure_primary_swapchain(mut o, st, pick_ok, picked, test_with, test_without)
+    if !cfg_ok {
+        return (false, empty_buffer())
+    }
+    let slot = wlood.render.swapchain.acquire(mut o.swapchain, mut alloc)
+    if slot < 0 {
+        return (false, empty_buffer())
+    }
+    let idx = slot.to_u64()
+    let (pass_ok, pass) = wlood.render.pixman.pass.begin_pass(mut o.swapchain.slots[idx].buffer)
+    if !pass_ok {
+        let _f = wlood.types.buffer.buffer.unlock(mut o.swapchain.slots[idx].buffer)
+        wlood.render.swapchain.release_slot(mut o.swapchain, idx)
+        return (false, empty_buffer())
+    }
+    let (bw, bh) = (o.swapchain.slots[idx].buffer.width, o.swapchain.slots[idx].buffer.height)
+    wlood.render.pixman.pass.add_rect(pass, mut o.swapchain.slots[idx].buffer, empty_rect_opts(bw, bh))
+    wlood.render.pixman.pass.submit(pass, mut o.swapchain.slots[idx].buffer)
+    let cleared = wlood.types.wlr_compositor.clone_buffer(o.swapchain.slots[idx].buffer)
+    let _r = wlood.render.swapchain.release_slot(mut o.swapchain, idx)
+    (true, cleared)
+}
+
+fn empty_buffer() -> wlood.types.buffer.buffer.Buffer {
+    wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.Shm, 0, 0, 0, 0, std.Vec.new())
+}
+
+/// output_ensure_buffer: (ensured, new_buffer). Mutates st in
+/// place when attaching (new_buffer=true). No buffer flag,
+/// no renderer, or no modeset need -> ensured w/o attach.
+pub fn ensure_buffer(mut o: wlood.types.output.output.Output, mut st: wlood.types.output.state.OutputState, mut alloc: wlood.render.allocator.allocator.Allocator, has_display: bool, display: wlood.render.drm_format_set.DrmFormatSet, test_with: bool, test_without: bool) -> (bool, bool) needs { std.os.Libc, std.sys.FsSys } {
+    if (st.committed & wlood.types.output.state.ST_BUFFER) != 0 {
+        return (true, false)
+    }
+    if !o.has_renderer {
+        return (true, false)
+    }
+    let enabled = wlood.types.output.state.pending_enabled(o, st)
+    let needs_new = false
+    if (st.committed & wlood.types.output.state.ST_ENABLED) != 0 && st.enabled {
+        needs_new = true
+    }
+    if (st.committed & wlood.types.output.state.ST_MODE) != 0 {
+        needs_new = true
+    }
+    if (st.committed & wlood.types.output.state.ST_RENDER_FORMAT) != 0 {
+        needs_new = true
+    }
+    if st.allow_reconfiguration && o.commit_seq == 0 && enabled {
+        needs_new = true
+    }
+    if !needs_new {
+        return (true, false)
+    }
+    let (ok, buf) = acquire_empty_buffer(mut o, st, mut alloc, has_display, display, test_with, test_without)
+    if !ok {
+        return (false, false)
+    }
+    wlood.types.output.state.set_buffer(mut st, buf)
+    (true, true)
+}
+
+/// wlr_output_lock_attach_render.
+pub fn lock_attach_render(mut o: wlood.types.output.output.Output, lock: bool) -> i64 {
+    wlood.types.output.output.lock_attach_render(mut o, lock)
+}
+
+/// wlr_output_begin_render_pass: configure swapchain, acquire,
+/// begin pass on the slot buffer, attach it to the state.
+/// Returns (ok, pass); pass is resolved against the slot
+/// buffer id (pass.buffer_id).
+pub fn begin_render_pass(mut o: wlood.types.output.output.Output, mut st: wlood.types.output.state.OutputState, mut alloc: wlood.render.allocator.allocator.Allocator, has_display: bool, display: wlood.render.drm_format_set.DrmFormatSet, test_with: bool, test_without: bool) -> (bool, wlood.render.pixman.pass.Pass) needs { std.os.Libc, std.sys.FsSys } {
+    let fmt = wlood.types.output.swapchain.pending_format(o, st)
+    let (pick_ok, picked) = pick_format(o, has_display, display, fmt)
+    let (cfg_ok, _) = wlood.types.output.swapchain.configure_primary_swapchain(mut o, st, pick_ok, picked, test_with, test_without)
+    if !cfg_ok {
+        return (false, wlood.render.pixman.pass.Pass { buffer_id: 0, active: false })
+    }
+    let slot = wlood.render.swapchain.acquire(mut o.swapchain, mut alloc)
+    if slot < 0 {
+        return (false, wlood.render.pixman.pass.Pass { buffer_id: 0, active: false })
+    }
+    let idx = slot.to_u64()
+    let (pass_ok, pass) = wlood.render.pixman.pass.begin_pass(mut o.swapchain.slots[idx].buffer)
+    if !pass_ok {
+        wlood.render.swapchain.release_slot(mut o.swapchain, idx)
+        return (false, wlood.render.pixman.pass.Pass { buffer_id: 0, active: false })
+    }
+    let attached = wlood.types.wlr_compositor.clone_buffer(o.swapchain.slots[idx].buffer)
+    wlood.types.output.state.set_buffer(mut st, attached)
+    (true, pass)
+}
+
+test "render: init_render caps, pick_format intersect, ensure_buffer modeset attach" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        let o = wlood.types.output.output.new_output("DP-1")
+        wlood.types.output.output.set_custom_mode(mut o, 8, 8, 60000)
+        let alloc = wlood.render.allocator.allocator.create_shm()
+        let renderer = wlood.render.wlr_renderer.create_pixman()
+        // Backend caps disjoint from allocator caps: reject.
+        assert !init_render(mut o, wlood.render.allocator.allocator.BUFFER_CAP_DMABUF, alloc, renderer)
+        assert !o.has_renderer
+        // Renderer caps disjoint (shm alloc vs pixman DATA_PTR
+        // intersect actually: DATA_PTR is in shm caps, ok).
+        assert init_render(mut o, wlood.render.allocator.allocator.BUFFER_CAP_DATA_PTR, alloc, renderer)
+        assert o.has_renderer && o.has_allocator
+        // pick_format: no display set -> render format copy.
+        let empty_set = wlood.render.drm_format_set.new_set()
+        let (pok, pf) = pick_format(o, false, empty_set, wlood.render.drm_fourcc.XRGB8888)
+        assert pok && pf.format == wlood.render.drm_fourcc.XRGB8888 && pf.modifiers.len() == 2
+        let (pok2, _) = pick_format(o, false, empty_set, 999999u32)
+        assert !pok2
+        // Display set with disjoint modifiers: intersect empty.
+        let dset = wlood.render.drm_format_set.new_set()
+        wlood.render.drm_format_set.set_add(mut dset, wlood.render.drm_fourcc.XRGB8888, 424242)
+        let (pok3, _) = pick_format(o, true, dset, wlood.render.drm_fourcc.XRGB8888)
+        assert !pok3
+        // ensure_buffer: no modeset need -> no attach.
+        let st0 = wlood.types.output.state.init_state()
+        let (e0, n0) = ensure_buffer(mut o, mut st0, mut alloc, false, empty_set, true, true)
+        assert e0 && !n0 && !st0.has_buffer
+        // Enable commit at seq 0 -> empty buffer attached.
+        let st = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_enabled(mut st, true)
+        let (e1, n1) = ensure_buffer(mut o, mut st, mut alloc, false, empty_set, true, true)
+        assert e1 && n1 && st.has_buffer && st.buffer.width == 8
+        // Lock counter delegated to output.
+        assert lock_attach_render(mut o, true) == 1
+        assert lock_attach_render(mut o, false) == 0
+        // begin_render_pass attaches a fresh buffer to state.
+        let st2 = wlood.types.output.state.init_state()
+        let (bok, pass) = begin_render_pass(mut o, mut st2, mut alloc, false, empty_set, true, true)
+        assert bok && pass.active && st2.has_buffer
+    }
+}

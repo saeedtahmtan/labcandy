@@ -1,0 +1,367 @@
+/// Converted from wlroots `types/wlr_security_context_v1.c`
+/// (wp_security_context_manager_v1 v1), native struct in C:
+/// state { sandbox_engine, app_id, instance_id } — all optional
+/// strings (no uid/gid fields in this protocol version).
+///
+/// Adaptations: wl_resources/fds -> explicit records; listen/close
+/// socket validation (fstat S_ISSOCK + SO_ACCEPTCONN) becomes the
+/// caller-supplied `FdInfo` record passed to `create_listener`
+/// (the integration layer performs the real fstat/getsockopt and
+/// fills it in); protocol errors become returned codes
+/// (ERR_* constants); the commit signal becomes a returned
+/// CommitEvent record; accepted clients become `ClientState`
+/// records in the manager (copied state, destroy listener in C ->
+/// `client_disconnected` removes the record). Double-set,
+/// use-after-commit and nested-context checks port exactly.
+namespace wlood.types.wlr_security_context_v1
+
+pub const MANAGER_VERSION: u32 = 1
+pub const ERR_INVALID_LISTEN_FD: i64 = 1
+pub const ERR_NESTED: i64 = 2
+pub const ERR_ALREADY_USED: i64 = 3
+pub const ERR_ALREADY_SET: i64 = 4
+
+@derive(Copy, std.Eq)
+pub enum EventKind {
+    Commit,
+    ContextDestroyed,
+    ManagerDestroyed,
+}
+
+/// Caller-collected facts about listen_fd (C: fstat + getsockopt).
+pub struct FdInfo {
+    pub fstat_ok: bool,
+    pub is_socket: bool,
+    pub accept_conn: bool,
+}
+
+pub struct State {
+    pub sandbox_engine: str,
+    pub has_sandbox_engine: bool,
+    pub app_id: str,
+    pub has_app_id: bool,
+    pub instance_id: str,
+    pub has_instance_id: bool,
+}
+
+fn empty_state() -> State {
+    State {
+        sandbox_engine: "".clone(), has_sandbox_engine: false,
+        app_id: "".clone(), has_app_id: false,
+        instance_id: "".clone(), has_instance_id: false,
+    }
+}
+
+fn clone_state(s: State) -> State {
+    State {
+        sandbox_engine: s.sandbox_engine.clone(), has_sandbox_engine: s.has_sandbox_engine,
+        app_id: s.app_id.clone(), has_app_id: s.has_app_id,
+        instance_id: s.instance_id.clone(), has_instance_id: s.has_instance_id,
+    }
+}
+
+/// security_context_handle_commit event (state + parent client).
+pub struct CommitEvent {
+    pub kind: EventKind,
+    pub context_id: u64,
+    pub parent_client_id: u64,
+    pub state: State,
+}
+
+/// An uncommitted context (resource in C).
+pub struct Context {
+    pub id: u64,
+    pub client_id: u64,
+    pub listen_fd: i64,
+    pub close_fd: i64,
+    pub state: State,
+    pub committed: bool,
+    pub destroyed: bool,
+}
+
+/// A sandboxed client accepted on a committed context.
+pub struct ClientState {
+    pub client_id: u64,
+    pub context_id: u64,
+    pub state: State,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub version: u32,
+    pub next_id: u64,
+    pub contexts: Vec<Context>,
+    pub clients: Vec<ClientState>,
+}
+
+pub fn create_manager() -> Manager {
+    create_manager_version(MANAGER_VERSION)
+}
+
+pub fn create_manager_version(version: u32) -> Manager {
+    let v = if version > MANAGER_VERSION { MANAGER_VERSION } else { version }
+    Manager { valid: true, version: v, next_id: 1, contexts: std.Vec.new(), clients: std.Vec.new() }
+}
+
+fn context_index(mgr: Manager, id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.contexts.len() {
+        if mgr.contexts[i].id == id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+fn clone_context(c: Context) -> Context {
+    Context {
+        id: c.id, client_id: c.client_id, listen_fd: c.listen_fd,
+        close_fd: c.close_fd, state: clone_state(c.state),
+        committed: c.committed, destroyed: c.destroyed,
+    }
+}
+
+/// manager_handle_create_listener. Returns (error, context_id);
+/// error = ERR_INVALID_LISTEN_FD when fstat fails, fd is not a
+/// socket, or it is not listening (the three C checks, and the C
+/// closes both fds on that path — the caller owns that here).
+pub fn create_listener(mut mgr: Manager, client_id: u64, listen_fd: i64, close_fd: i64, fd: FdInfo) -> (i64, u64) {
+    if !mgr.valid || !fd.fstat_ok || !fd.is_socket || !fd.accept_conn {
+        return (ERR_INVALID_LISTEN_FD, 0)
+    }
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    mgr.contexts.push(Context {
+        id, client_id, listen_fd, close_fd, state: empty_state(),
+        committed: false, destroyed: false,
+    })
+    (0, id)
+}
+
+pub fn num_contexts(mgr: Manager) -> u64 {
+    mgr.contexts.len()
+}
+
+pub fn get_context(mgr: Manager, id: u64) -> Option<Context> {
+    let idx = context_index(mgr, id)
+    if idx < 0 {
+        return Option.None
+    }
+    Option.Some(clone_context(mgr.contexts[idx.to_u64()]))
+}
+
+fn set_field(mut mgr: Manager, id: u64, which: i64, value: str) -> i64 {
+    let idx = context_index(mgr, id)
+    if idx < 0 {
+        return ERR_ALREADY_USED
+    }
+    let u = idx.to_u64()
+    if mgr.contexts[u].destroyed || mgr.contexts[u].committed {
+        return ERR_ALREADY_USED
+    }
+    if which == 0 {
+        if mgr.contexts[u].state.has_sandbox_engine {
+            return ERR_ALREADY_SET
+        }
+        mgr.contexts[u].state.sandbox_engine = value.clone()
+        mgr.contexts[u].state.has_sandbox_engine = true
+    } else if which == 1 {
+        if mgr.contexts[u].state.has_app_id {
+            return ERR_ALREADY_SET
+        }
+        mgr.contexts[u].state.app_id = value.clone()
+        mgr.contexts[u].state.has_app_id = true
+    } else {
+        if mgr.contexts[u].state.has_instance_id {
+            return ERR_ALREADY_SET
+        }
+        mgr.contexts[u].state.instance_id = value.clone()
+        mgr.contexts[u].state.has_instance_id = true
+    }
+    0
+}
+
+pub fn set_sandbox_engine(mut mgr: Manager, id: u64, value: str) -> i64 {
+    set_field(mut mgr, id, 0, value.clone())
+}
+
+pub fn set_app_id(mut mgr: Manager, id: u64, value: str) -> i64 {
+    set_field(mut mgr, id, 1, value.clone())
+}
+
+pub fn set_instance_id(mut mgr: Manager, id: u64, value: str) -> i64 {
+    set_field(mut mgr, id, 2, value.clone())
+}
+
+/// wlr_security_context_manager_v1_lookup_client: state of an
+/// accepted sandboxed client, if any.
+pub fn lookup_client(mgr: Manager, client_id: u64) -> Option<ClientState> {
+    let i = 0u64
+    while i < mgr.clients.len() {
+        if mgr.clients[i].client_id == client_id {
+            let c = mgr.clients[i]
+            return Option.Some(ClientState { client_id: c.client_id, context_id: c.context_id, state: clone_state(c.state) })
+        }
+        i = i + 1
+    }
+    if client_id == 0 {
+        return Option.None
+    }
+    Option.None
+}
+
+fn is_sandbox_client(mgr: Manager, client_id: u64) -> bool {
+    let i = 0u64
+    while i < mgr.clients.len() {
+        if mgr.clients[i].client_id == client_id {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// security_context_handle_commit. Errors: ERR_ALREADY_USED if
+/// already committed/destroyed, ERR_NESTED if the committing
+/// client is itself a sandboxed client. On success the context is
+/// marked committed (C clears the resource user data) and a
+/// CommitEvent carrying a copy of the state is returned; the
+/// returned Option is None on error.
+pub fn commit_context(mut mgr: Manager, id: u64) -> (i64, Option<CommitEvent>) {
+    let idx = context_index(mgr, id)
+    if idx < 0 {
+        return (ERR_ALREADY_USED, Option.None)
+    }
+    let u = idx.to_u64()
+    if mgr.contexts[u].destroyed || mgr.contexts[u].committed {
+        return (ERR_ALREADY_USED, Option.None)
+    }
+    if is_sandbox_client(mgr, mgr.contexts[u].client_id) {
+        return (ERR_NESTED, Option.None)
+    }
+    mgr.contexts[u].committed = true
+    let ev = CommitEvent {
+        kind: EventKind.Commit, context_id: id,
+        parent_client_id: mgr.contexts[u].client_id,
+        state: clone_state(mgr.contexts[u].state),
+    }
+    (0, Option.Some(ev))
+}
+
+/// security_context_handle_listen_fd_event (readable): accept one
+/// client on a committed context and record its copied state.
+/// Returns false (no client) if not committed/destroyed.
+pub fn accept_client(mut mgr: Manager, context_id: u64, new_client_id: u64) -> bool {
+    let idx = context_index(mgr, context_id)
+    if idx < 0 {
+        return false
+    }
+    let u = idx.to_u64()
+    if !mgr.contexts[u].committed || mgr.contexts[u].destroyed {
+        return false
+    }
+    mgr.clients.push(ClientState {
+        client_id: new_client_id, context_id,
+        state: clone_state(mgr.contexts[u].state),
+    })
+    true
+}
+
+/// Listen/close fd hangup: the context is destroyed in C. Accepted
+/// clients keep their own copied state until they disconnect.
+pub fn context_hangup(mut mgr: Manager, id: u64) -> Vec<CommitEvent> {
+    let events: Vec<CommitEvent> = std.Vec.new()
+    let idx = context_index(mgr, id)
+    if idx < 0 {
+        return events
+    }
+    let kept: Vec<Context> = std.Vec.new()
+    for c in mgr.contexts.view_of() {
+        if c.id != id {
+            kept.push(clone_context(c))
+        }
+    }
+    mgr.contexts = kept
+    events.push(CommitEvent { kind: EventKind.ContextDestroyed, context_id: id, parent_client_id: 0, state: empty_state() })
+    events
+}
+
+/// security_context_client_handle_destroy.
+pub fn client_disconnected(mut mgr: Manager, client_id: u64) {
+    let kept: Vec<ClientState> = std.Vec.new()
+    for c in mgr.clients.view_of() {
+        if c.client_id != client_id {
+            kept.push(ClientState { client_id: c.client_id, context_id: c.context_id, state: clone_state(c.state) })
+        }
+    }
+    mgr.clients = kept
+}
+
+/// security_context_resource_destroy: destroy an uncommitted
+/// (or committed) context record.
+pub fn destroy_context(mut mgr: Manager, id: u64) -> Vec<CommitEvent> {
+    context_hangup(mut mgr, id)
+}
+
+/// handle_display_destroy: drop all contexts.
+pub fn destroy_manager(mut mgr: Manager) -> Vec<CommitEvent> {
+    let events: Vec<CommitEvent> = std.Vec.new()
+    if !mgr.valid {
+        return events
+    }
+    mgr.valid = false
+    mgr.contexts = std.Vec.new()
+    mgr.clients = std.Vec.new()
+    events.push(CommitEvent { kind: EventKind.ManagerDestroyed, context_id: 0, parent_client_id: 0, state: empty_state() })
+    events
+}
+
+fn good_fd() -> FdInfo {
+    FdInfo { fstat_ok: true, is_socket: true, accept_conn: true }
+}
+
+test "security context: listener validation, set-once fields, commit, nesting" {
+    let mgr = create_manager()
+    // fd validation: not socket / not listening rejected.
+    let bad1 = FdInfo { fstat_ok: true, is_socket: false, accept_conn: true }
+    let (e1, _) = create_listener(mut mgr, 100, 3, 4, bad1)
+    assert e1 == ERR_INVALID_LISTEN_FD
+    let bad2 = FdInfo { fstat_ok: false, is_socket: true, accept_conn: true }
+    let (e2, _) = create_listener(mut mgr, 100, 3, 4, bad2)
+    assert e2 == ERR_INVALID_LISTEN_FD
+    let bad3 = FdInfo { fstat_ok: true, is_socket: true, accept_conn: false }
+    let (e3, _) = create_listener(mut mgr, 100, 3, 4, bad3)
+    assert e3 == ERR_INVALID_LISTEN_FD
+    assert num_contexts(mgr) == 0
+    let (err, ctx) = create_listener(mut mgr, 100, 3, 4, good_fd())
+    assert err == 0 && ctx == 1
+    assert set_sandbox_engine(mut mgr, ctx, "flatpak".clone()) == 0
+    assert set_sandbox_engine(mut mgr, ctx, "other".clone()) == ERR_ALREADY_SET
+    assert set_app_id(mut mgr, ctx, "org.example.App".clone()) == 0
+    assert set_instance_id(mut mgr, ctx, "inst-1".clone()) == 0
+    assert set_app_id(mut mgr, ctx, "dup".clone()) == ERR_ALREADY_SET
+    // accept before commit does nothing; commit creates listener.
+    assert !accept_client(mut mgr, ctx, 200)
+    let (cerr, ev) = commit_context(mut mgr, ctx)
+    assert cerr == 0 && ev.is_some()
+    let (cerr2, _) = commit_context(mut mgr, ctx)
+    assert cerr2 == ERR_ALREADY_USED
+    assert set_app_id(mut mgr, ctx, "late".clone()) == ERR_ALREADY_USED
+    assert accept_client(mut mgr, ctx, 200)
+    let looked = lookup_client(mgr, 200)
+    assert looked.is_some()
+    // nested: a sandboxed client may not itself commit a context.
+    let (nerr, nctx) = create_listener(mut mgr, 200, 5, 6, good_fd())
+    assert nerr == 0
+    let (ncerr, _) = commit_context(mut mgr, nctx)
+    assert ncerr == ERR_NESTED
+    // disconnect removes lookup.
+    client_disconnected(mut mgr, 200)
+    assert lookup_client(mgr, 200).is_none()
+    // hangup destroys context; destroy manager clears all.
+    assert context_hangup(mut mgr, ctx).len() == 1
+    assert num_contexts(mgr) == 1
+    assert destroy_manager(mut mgr).len() == 1
+    assert !mgr.valid && num_contexts(mgr) == 0
+}

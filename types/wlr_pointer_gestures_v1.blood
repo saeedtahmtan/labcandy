@@ -1,0 +1,396 @@
+/// Converted from wlroots `types/wlr_pointer_gestures_v1.c`
+/// (zwp_pointer_gestures_v1 v3).
+///
+/// Adaptations: wl_resources -> Gesture records keyed by
+/// (kind, seat_id, client_id); seat focus (surface + focused
+/// client) comes from a caller-supplied `Focus` record instead of
+/// wlr_seat internals; the C functions are pure senders gated on
+/// matching focus — here they additionally track per-gesture
+/// active state (the compositor-side state machine the C caller
+/// owns): begin is dropped while active, update/end while idle,
+/// and `cancel_all` models focus loss / button press cancelling
+/// active gestures with cancelled=true (the C send_*_end
+/// `cancelled` argument). Serials come from a counter on the
+/// manager (C: wlr_seat_client_next_serial). Finger count 0 is
+/// rejected on begin. Deltas are forwarded as wl_fixed pairs via
+/// `to_fixed`, as in wayland.
+namespace wlood.types.wlr_pointer_gestures_v1
+
+pub const MANAGER_VERSION: u32 = 3
+
+@derive(Copy, std.Eq)
+pub enum GestureKind {
+    Swipe,
+    Pinch,
+    Hold,
+}
+
+@derive(Copy, std.Eq)
+pub enum EventKind {
+    SwipeBegin,
+    SwipeUpdate,
+    SwipeEnd,
+    PinchBegin,
+    PinchUpdate,
+    PinchEnd,
+    HoldBegin,
+    HoldEnd,
+    ManagerDestroyed,
+}
+
+pub struct Event {
+    pub kind: EventKind,
+    pub seat_id: u64,
+    pub client_id: u64,
+    pub surface_id: u64,
+    pub serial: u32,
+    pub time_msec: u32,
+    pub fingers: u32,
+    pub cancelled: bool,
+    pub dx_fixed: i32,
+    pub dy_fixed: i32,
+    pub scale_fixed: i32,
+    pub rotation_fixed: i32,
+}
+
+fn blank(kind: EventKind) -> Event {
+    Event {
+        kind, seat_id: 0, client_id: 0, surface_id: 0, serial: 0,
+        time_msec: 0, fingers: 0, cancelled: false,
+        dx_fixed: 0, dy_fixed: 0, scale_fixed: 0, rotation_fixed: 0,
+    }
+}
+
+/// Seat pointer focus snapshot (C: seat->pointer_state).
+pub struct Focus {
+    pub surface_id: u64,
+    pub client_id: u64,
+    pub has_focus: bool,
+}
+
+pub struct Gesture {
+    pub kind: GestureKind,
+    pub seat_id: u64,
+    pub client_id: u64,
+    pub active: bool,
+    pub fingers: u32,
+    pub acc_dx: f64,
+    pub acc_dy: f64,
+    pub acc_scale: f64,
+    pub acc_rotation: f64,
+    pub inert: bool,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub version: u32,
+    pub next_serial: u32,
+    pub gestures: Vec<Gesture>,
+}
+
+pub fn create_manager() -> Manager {
+    create_manager_version(MANAGER_VERSION)
+}
+
+pub fn create_manager_version(version: u32) -> Manager {
+    let v = if version > MANAGER_VERSION { MANAGER_VERSION } else { version }
+    Manager { valid: true, version: v, next_serial: 1, gestures: std.Vec.new() }
+}
+
+fn to_fixed(v: f64) -> i32 {
+    if v >= 0.0 {
+        (v * 256.0 + 0.5).to_i32()
+    } else {
+        (v * 256.0 - 0.5).to_i32()
+    }
+}
+
+fn clone_gesture(g: Gesture) -> Gesture {
+    Gesture {
+        kind: g.kind, seat_id: g.seat_id, client_id: g.client_id,
+        active: g.active, fingers: g.fingers, acc_dx: g.acc_dx,
+        acc_dy: g.acc_dy, acc_scale: g.acc_scale,
+        acc_rotation: g.acc_rotation, inert: g.inert,
+    }
+}
+
+fn gesture_index(mgr: Manager, kind: GestureKind, seat_id: u64, client_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.gestures.len() {
+        let g = mgr.gestures[i]
+        if g.kind == kind && g.seat_id == seat_id && g.client_id == client_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+fn next_serial(mut mgr: Manager) -> u32 {
+    let s = mgr.next_serial
+    mgr.next_serial = s + 1
+    s
+}
+
+/// get_swipe/pinch/hold_gesture. seat_id == 0 models an inert
+/// resource (C: NULL seat, never matches any send).
+pub fn get_gesture(mut mgr: Manager, kind: GestureKind, seat_id: u64, client_id: u64) {
+    if gesture_index(mgr, kind, seat_id, client_id) >= 0 {
+        return
+    }
+    mgr.gestures.push(Gesture {
+        kind, seat_id, client_id, active: false, fingers: 0,
+        acc_dx: 0.0, acc_dy: 0.0, acc_scale: 0.0, acc_rotation: 0.0,
+        inert: seat_id == 0,
+    })
+}
+
+pub fn get_swipe_gesture(mut mgr: Manager, seat_id: u64, client_id: u64) {
+    get_gesture(mut mgr, GestureKind.Swipe, seat_id, client_id)
+}
+
+pub fn get_pinch_gesture(mut mgr: Manager, seat_id: u64, client_id: u64) {
+    get_gesture(mut mgr, GestureKind.Pinch, seat_id, client_id)
+}
+
+pub fn get_hold_gesture(mut mgr: Manager, seat_id: u64, client_id: u64) {
+    get_gesture(mut mgr, GestureKind.Hold, seat_id, client_id)
+}
+
+/// resource_handle_destroy for one gesture resource.
+pub fn destroy_gesture(mut mgr: Manager, kind: GestureKind, seat_id: u64, client_id: u64) {
+    let kept: Vec<Gesture> = std.Vec.new()
+    for g in mgr.gestures.view_of() {
+        if !(g.kind == kind && g.seat_id == seat_id && g.client_id == client_id) {
+            kept.push(clone_gesture(g))
+        }
+    }
+    mgr.gestures = kept
+}
+
+fn focus_matches(mgr: Manager, kind: GestureKind, seat_id: u64, focus: Focus) -> bool {
+    if !focus.has_focus || focus.surface_id == 0 || focus.client_id == 0 || seat_id == 0 {
+        return false
+    }
+    gesture_index(mgr, kind, seat_id, focus.client_id) >= 0
+}
+
+fn begin_kind(mut mgr: Manager, kind: GestureKind, seat_id: u64, focus: Focus, time_msec: u32, fingers: u32, ev_kind: EventKind) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if fingers == 0 || !focus_matches(mgr, kind, seat_id, focus) {
+        return events
+    }
+    let idx = gesture_index(mgr, kind, seat_id, focus.client_id)
+    let u = idx.to_u64()
+    if mgr.gestures[u].inert || mgr.gestures[u].active {
+        return events
+    }
+    mgr.gestures[u].active = true
+    mgr.gestures[u].fingers = fingers
+    mgr.gestures[u].acc_dx = 0.0
+    mgr.gestures[u].acc_dy = 0.0
+    mgr.gestures[u].acc_scale = 0.0
+    mgr.gestures[u].acc_rotation = 0.0
+    let ev = blank(ev_kind)
+    ev.seat_id = seat_id
+    ev.client_id = focus.client_id
+    ev.surface_id = focus.surface_id
+    ev.serial = next_serial(mut mgr)
+    ev.time_msec = time_msec
+    ev.fingers = fingers
+    events.push(ev)
+    events
+}
+
+fn end_kind(mut mgr: Manager, kind: GestureKind, seat_id: u64, focus: Focus, time_msec: u32, cancelled: bool, ev_kind: EventKind) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if !focus_matches(mgr, kind, seat_id, focus) {
+        return events
+    }
+    let idx = gesture_index(mgr, kind, seat_id, focus.client_id)
+    let u = idx.to_u64()
+    if mgr.gestures[u].inert || !mgr.gestures[u].active {
+        return events
+    }
+    mgr.gestures[u].active = false
+    let ev = blank(ev_kind)
+    ev.seat_id = seat_id
+    ev.client_id = focus.client_id
+    ev.surface_id = focus.surface_id
+    ev.serial = next_serial(mut mgr)
+    ev.time_msec = time_msec
+    ev.cancelled = cancelled
+    ev.fingers = mgr.gestures[u].fingers
+    events.push(ev)
+    events
+}
+
+pub fn send_swipe_begin(mut mgr: Manager, seat_id: u64, focus: Focus, time_msec: u32, fingers: u32) -> Vec<Event> {
+    begin_kind(mut mgr, GestureKind.Swipe, seat_id, focus, time_msec, fingers, EventKind.SwipeBegin)
+}
+
+pub fn send_pinch_begin(mut mgr: Manager, seat_id: u64, focus: Focus, time_msec: u32, fingers: u32) -> Vec<Event> {
+    begin_kind(mut mgr, GestureKind.Pinch, seat_id, focus, time_msec, fingers, EventKind.PinchBegin)
+}
+
+pub fn send_hold_begin(mut mgr: Manager, seat_id: u64, focus: Focus, time_msec: u32, fingers: u32) -> Vec<Event> {
+    begin_kind(mut mgr, GestureKind.Hold, seat_id, focus, time_msec, fingers, EventKind.HoldBegin)
+}
+
+pub fn send_swipe_update(mut mgr: Manager, seat_id: u64, focus: Focus, time_msec: u32, dx: f64, dy: f64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if !focus_matches(mgr, GestureKind.Swipe, seat_id, focus) {
+        return events
+    }
+    let u = gesture_index(mgr, GestureKind.Swipe, seat_id, focus.client_id).to_u64()
+    if mgr.gestures[u].inert || !mgr.gestures[u].active {
+        return events
+    }
+    mgr.gestures[u].acc_dx = mgr.gestures[u].acc_dx + dx
+    mgr.gestures[u].acc_dy = mgr.gestures[u].acc_dy + dy
+    let ev = blank(EventKind.SwipeUpdate)
+    ev.seat_id = seat_id
+    ev.client_id = focus.client_id
+    ev.surface_id = focus.surface_id
+    ev.time_msec = time_msec
+    ev.dx_fixed = to_fixed(dx)
+    ev.dy_fixed = to_fixed(dy)
+    events.push(ev)
+    events
+}
+
+pub fn send_pinch_update(mut mgr: Manager, seat_id: u64, focus: Focus, time_msec: u32, dx: f64, dy: f64, scale: f64, rotation: f64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if !focus_matches(mgr, GestureKind.Pinch, seat_id, focus) {
+        return events
+    }
+    let u = gesture_index(mgr, GestureKind.Pinch, seat_id, focus.client_id).to_u64()
+    if mgr.gestures[u].inert || !mgr.gestures[u].active {
+        return events
+    }
+    mgr.gestures[u].acc_dx = mgr.gestures[u].acc_dx + dx
+    mgr.gestures[u].acc_dy = mgr.gestures[u].acc_dy + dy
+    mgr.gestures[u].acc_scale = mgr.gestures[u].acc_scale + scale
+    mgr.gestures[u].acc_rotation = mgr.gestures[u].acc_rotation + rotation
+    let ev = blank(EventKind.PinchUpdate)
+    ev.seat_id = seat_id
+    ev.client_id = focus.client_id
+    ev.surface_id = focus.surface_id
+    ev.time_msec = time_msec
+    ev.dx_fixed = to_fixed(dx)
+    ev.dy_fixed = to_fixed(dy)
+    ev.scale_fixed = to_fixed(scale)
+    ev.rotation_fixed = to_fixed(rotation)
+    events.push(ev)
+    events
+}
+
+pub fn send_swipe_end(mut mgr: Manager, seat_id: u64, focus: Focus, time_msec: u32, cancelled: bool) -> Vec<Event> {
+    end_kind(mut mgr, GestureKind.Swipe, seat_id, focus, time_msec, cancelled, EventKind.SwipeEnd)
+}
+
+pub fn send_pinch_end(mut mgr: Manager, seat_id: u64, focus: Focus, time_msec: u32, cancelled: bool) -> Vec<Event> {
+    end_kind(mut mgr, GestureKind.Pinch, seat_id, focus, time_msec, cancelled, EventKind.PinchEnd)
+}
+
+pub fn send_hold_end(mut mgr: Manager, seat_id: u64, focus: Focus, time_msec: u32, cancelled: bool) -> Vec<Event> {
+    end_kind(mut mgr, GestureKind.Hold, seat_id, focus, time_msec, cancelled, EventKind.HoldEnd)
+}
+
+fn end_event_for(g: Gesture, time_msec: u32, serial: u32) -> Event {
+    let k = if g.kind == GestureKind.Swipe {
+        EventKind.SwipeEnd
+    } else if g.kind == GestureKind.Pinch {
+        EventKind.PinchEnd
+    } else {
+        EventKind.HoldEnd
+    }
+    let ev = blank(k)
+    ev.seat_id = g.seat_id
+    ev.client_id = g.client_id
+    ev.serial = serial
+    ev.time_msec = time_msec
+    ev.cancelled = true
+    ev.fingers = g.fingers
+    ev
+}
+
+/// Focus loss / pointer button press: cancel every active gesture
+/// for this seat (C callers send *_end with cancelled=true).
+pub fn cancel_all(mut mgr: Manager, seat_id: u64, time_msec: u32) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    let i = 0u64
+    while i < mgr.gestures.len() {
+        if mgr.gestures[i].seat_id == seat_id && mgr.gestures[i].active && !mgr.gestures[i].inert {
+            let g = clone_gesture(mgr.gestures[i])
+            mgr.gestures[i].active = false
+            events.push(end_event_for(g, time_msec, next_serial(mut mgr)))
+        }
+        i = i + 1
+    }
+    events
+}
+
+pub fn is_active(mgr: Manager, kind: GestureKind, seat_id: u64, client_id: u64) -> bool {
+    let idx = gesture_index(mgr, kind, seat_id, client_id)
+    if idx < 0 {
+        return false
+    }
+    mgr.gestures[idx.to_u64()].active
+}
+
+/// handle_display_destroy.
+pub fn destroy_manager(mut mgr: Manager) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if !mgr.valid {
+        return events
+    }
+    mgr.valid = false
+    mgr.gestures = std.Vec.new()
+    let ev = blank(EventKind.ManagerDestroyed)
+    events.push(ev)
+    events
+}
+
+fn focus(surface_id: u64, client_id: u64) -> Focus {
+    Focus { surface_id, client_id, has_focus: true }
+}
+
+test "pointer gestures: swipe/pinch/hold lifecycle, focus gating, cancel" {
+    let mgr = create_manager()
+    get_swipe_gesture(mut mgr, 1, 100)
+    get_pinch_gesture(mut mgr, 1, 100)
+    get_hold_gesture(mut mgr, 1, 100)
+    get_gesture(mut mgr, GestureKind.Swipe, 0, 100)
+    let f = focus(50, 100)
+    let nof = Focus { surface_id: 0, client_id: 0, has_focus: false }
+    // no focus -> nothing (C early return).
+    assert send_swipe_begin(mut mgr, 1, nof, 10, 2).len() == 0
+    assert send_swipe_begin(mut mgr, 1, f, 10, 0).len() == 0
+    let b = send_swipe_begin(mut mgr, 1, f, 10, 2)
+    assert b.len() == 1 && b[0].kind == EventKind.SwipeBegin && b[0].fingers == 2 && b[0].surface_id == 50 && b[0].serial == 1
+    assert send_swipe_begin(mut mgr, 1, f, 11, 2).len() == 0
+    let u = send_swipe_update(mut mgr, 1, f, 20, 1.5, -2.0)
+    assert u.len() == 1 && u[0].dx_fixed == 384 && u[0].dy_fixed == -512
+    assert is_active(mgr, GestureKind.Swipe, 1, 100)
+    let e = send_swipe_end(mut mgr, 1, f, 30, false)
+    assert e.len() == 1 && !e[0].cancelled && e[0].serial == 2
+    assert send_swipe_update(mut mgr, 1, f, 31, 1.0, 1.0).len() == 0
+    assert send_swipe_end(mut mgr, 1, f, 32, false).len() == 0
+    // pinch + hold, then focus-loss cancel.
+    assert send_pinch_begin(mut mgr, 1, f, 40, 3).len() == 1
+    let pu = send_pinch_update(mut mgr, 1, f, 41, 0.5, 0.25, 1.25, -0.5)
+    assert pu.len() == 1 && pu[0].scale_fixed == 320 && pu[0].rotation_fixed == -128
+    assert send_hold_begin(mut mgr, 1, f, 42, 1).len() == 1
+    let cancelled = cancel_all(mut mgr, 1, 99)
+    assert cancelled.len() == 2 && cancelled[0].cancelled && cancelled[1].cancelled
+    assert !is_active(mgr, GestureKind.Pinch, 1, 100)
+    assert !is_active(mgr, GestureKind.Hold, 1, 100)
+    // wrong seat / wrong client never match.
+    assert send_swipe_begin(mut mgr, 2, f, 50, 2).len() == 0
+    assert send_swipe_begin(mut mgr, 1, focus(50, 999), 50, 2).len() == 0
+    destroy_gesture(mut mgr, GestureKind.Swipe, 1, 100)
+    assert send_swipe_begin(mut mgr, 1, f, 60, 2).len() == 0
+    assert destroy_manager(mut mgr).len() == 1
+    assert !mgr.valid
+}

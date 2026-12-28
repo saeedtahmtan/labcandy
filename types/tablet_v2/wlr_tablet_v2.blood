@@ -1,0 +1,260 @@
+/// Converted from wlroots `types/tablet_v2/wlr_tablet_v2.c`
+/// (tablet-v2 manager): manager clients, per-seat tablet
+/// seats and seat clients, device registration fan-out.
+///
+/// Adaptations: wl_clients/resources -> u64 ids and records;
+/// seat pointers -> u64 seat ids. The C `get_tablet_seat`
+/// immediately creates tablet/pad/tool client objects for
+/// every device already on the seat; here it returns the
+/// device id lists in `GetSeatResult` and the caller (the
+/// device modules' `add_*_client`) materialises them, which
+/// keeps this file free of cross-file object graphs.
+/// Destroy cascades mirror C: manager client destroy kills
+/// its seat clients; seat client destroy kills its device
+/// clients (the device modules clear their own records via
+/// their destroy functions); seat destroy kills the seat.
+namespace wlood.types.tablet_v2.wlr_tablet_v2
+
+pub const TABLET_MANAGER_VERSION: u64 = 1
+
+pub struct TabletSeat {
+    pub seat_id: u64,
+    /// Device ids (wlr_tablet_tool.Tablet.id / pad ids).
+    pub tablet_ids: Vec<u64>,
+    pub tool_ids: Vec<u64>,
+    pub pad_ids: Vec<u64>,
+    pub destroyed: bool,
+}
+
+pub struct SeatClient {
+    pub id: u64,
+    pub client_id: u64,
+    pub seat_id: u64,
+    pub manager_client_idx: u64,
+    pub inert: bool,
+    pub destroyed: bool,
+}
+
+pub struct ManagerClient {
+    pub id: u64,
+    pub client_id: u64,
+    /// SeatClient indices owned by this manager client.
+    pub seat_client_idxs: Vec<u64>,
+    pub destroyed: bool,
+}
+
+pub struct Manager {
+    pub id: u64,
+    pub valid: bool,
+    pub seats: Vec<TabletSeat>,
+    pub seat_clients: Vec<SeatClient>,
+    pub manager_clients: Vec<ManagerClient>,
+    pub next_id: u64,
+}
+
+pub struct GetSeatResult {
+    pub seat_client_idx: u64,
+    pub inert: bool,
+    pub tablet_ids: Vec<u64>,
+    pub tool_ids: Vec<u64>,
+    pub pad_ids: Vec<u64>,
+}
+
+/// wlr_tablet_v2_create (minus wl_global).
+pub fn create_manager(id: u64) -> Manager {
+    Manager {
+        id, valid: true,
+        seats: std.Vec.new(), seat_clients: std.Vec.new(),
+        manager_clients: std.Vec.new(), next_id: 1,
+    }
+}
+
+fn alloc_id(mut mgr: Manager) -> u64 {
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    id
+}
+
+pub fn seat_index(mgr: Manager, seat_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.seats.len() {
+        if mgr.seats[i].seat_id == seat_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+/// get_or_create_tablet_seat (creates on first use).
+pub fn get_or_create_seat(mut mgr: Manager, seat_id: u64) -> u64 {
+    let found = seat_index(mgr, seat_id)
+    if found >= 0 {
+        return found.to_u64()
+    }
+    let at = mgr.seats.len()
+    mgr.seats.push(TabletSeat {
+        seat_id, tablet_ids: std.Vec.new(), tool_ids: std.Vec.new(),
+        pad_ids: std.Vec.new(), destroyed: false,
+    })
+    at
+}
+
+/// tablet_v2_bind: register a manager client.
+pub fn bind_manager_client(mut mgr: Manager, client_id: u64) -> u64 {
+    let id = alloc_id(mut mgr)
+    let at = mgr.manager_clients.len()
+    mgr.manager_clients.push(ManagerClient {
+        id, client_id, seat_client_idxs: std.Vec.new(), destroyed: false,
+    })
+    at
+}
+
+fn id_list_copy(src: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i = i + 1
+    }
+    out
+}
+
+/// get_tablet_seat request. When the manager client is inert
+/// (destroyed) the result is inert and carries no devices,
+/// matching the C inert-resource path. Otherwise the seat
+/// client is registered and the seat's current device ids are
+/// returned for `add_*_client` fan-out.
+pub fn get_tablet_seat(mut mgr: Manager, manager_client_idx: u64, seat_id: u64, client_id: u64) -> GetSeatResult {
+    if mgr.manager_clients[manager_client_idx].destroyed {
+        return GetSeatResult {
+            seat_client_idx: 0, inert: true,
+            tablet_ids: std.Vec.new(), tool_ids: std.Vec.new(), pad_ids: std.Vec.new(),
+        }
+    }
+    let sidx = get_or_create_seat(mut mgr, seat_id)
+    let id = alloc_id(mut mgr)
+    let at = mgr.seat_clients.len()
+    mgr.seat_clients.push(SeatClient {
+        id, client_id, seat_id,
+        manager_client_idx, inert: false, destroyed: false,
+    })
+    mgr.manager_clients[manager_client_idx].seat_client_idxs.push(at)
+    GetSeatResult {
+        seat_client_idx: at, inert: false,
+        tablet_ids: id_list_copy(mgr.seats[sidx].tablet_ids),
+        tool_ids: id_list_copy(mgr.seats[sidx].tool_ids),
+        pad_ids: id_list_copy(mgr.seats[sidx].pad_ids),
+    }
+}
+
+/// Device registration (wlr_tablet_create / tool_create /
+/// pad_create seat insertion): appends the device id to the
+/// seat lists so later get_tablet_seat calls fan it out.
+pub fn register_tablet(mut mgr: Manager, seat_id: u64, tablet_id: u64) {
+    let sidx = get_or_create_seat(mut mgr, seat_id)
+    mgr.seats[sidx].tablet_ids.push(tablet_id)
+}
+
+pub fn register_tool(mut mgr: Manager, seat_id: u64, tool_id: u64) {
+    let sidx = get_or_create_seat(mut mgr, seat_id)
+    mgr.seats[sidx].tool_ids.push(tool_id)
+}
+
+pub fn register_pad(mut mgr: Manager, seat_id: u64, pad_id: u64) {
+    let sidx = get_or_create_seat(mut mgr, seat_id)
+    mgr.seats[sidx].pad_ids.push(pad_id)
+}
+
+/// tablet_seat_client_v2_destroy: mark destroyed/inert and
+/// detach from its manager client.
+pub fn destroy_seat_client(mut mgr: Manager, seat_client_idx: u64) {
+    if mgr.seat_clients[seat_client_idx].destroyed {
+        return
+    }
+    mgr.seat_clients[seat_client_idx].destroyed = true
+    mgr.seat_clients[seat_client_idx].inert = true
+    let mci = mgr.seat_clients[seat_client_idx].manager_client_idx
+    let kept: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < mgr.manager_clients[mci].seat_client_idxs.len() {
+        let v = mgr.manager_clients[mci].seat_client_idxs[i]
+        if v != seat_client_idx {
+            kept.push(v)
+        }
+        i = i + 1
+    }
+    mgr.manager_clients[mci].seat_client_idxs = kept
+}
+
+/// wlr_tablet_manager_v2_destroy (resource destroy): destroys
+/// all of the client's seat clients, then the client.
+pub fn destroy_manager_client(mut mgr: Manager, manager_client_idx: u64) {
+    if mgr.manager_clients[manager_client_idx].destroyed {
+        return
+    }
+    let owned = id_list_copy(mgr.manager_clients[manager_client_idx].seat_client_idxs)
+    let i = 0u64
+    while i < owned.len() {
+        destroy_seat_client(mut mgr, owned[i])
+        i = i + 1
+    }
+    mgr.manager_clients[manager_client_idx].destroyed = true
+}
+
+/// handle_wlr_seat_destroy -> tablet_seat_destroy: seat
+/// clients are destroyed and the seat record removed.
+pub fn destroy_seat(mut mgr: Manager, seat_id: u64) {
+    let si = seat_index(mgr, seat_id)
+    if si < 0 {
+        return
+    }
+    let sidx = si.to_u64()
+    mgr.seats[sidx].destroyed = true
+    let i = 0u64
+    while i < mgr.seat_clients.len() {
+        if mgr.seat_clients[i].seat_id == seat_id {
+            destroy_seat_client(mut mgr, i)
+        }
+        i = i + 1
+    }
+}
+
+/// handle_display_destroy.
+pub fn destroy_manager(mut mgr: Manager) {
+    let i = 0u64
+    while i < mgr.manager_clients.len() {
+        destroy_manager_client(mut mgr, i)
+        i = i + 1
+    }
+    let j = 0u64
+    while j < mgr.seats.len() {
+        mgr.seats[j].destroyed = true
+        j = j + 1
+    }
+    mgr.valid = false
+}
+
+test "tablet v2 manager: seats, fan-out lists and destroy cascade" {
+    let mgr = create_manager(1)
+    let mut_mgr = mgr
+    register_tablet(mut mut_mgr, 10, 100)
+    register_tool(mut mut_mgr, 10, 200)
+    register_pad(mut mut_mgr, 10, 300)
+    let mc = bind_manager_client(mut mut_mgr, 7)
+    let res = get_tablet_seat(mut mut_mgr, mc, 10, 7)
+    assert !res.inert
+    assert res.tablet_ids.len() == 1 && res.tablet_ids[0] == 100
+    assert res.tool_ids.len() == 1 && res.tool_ids[0] == 200
+    assert res.pad_ids.len() == 1 && res.pad_ids[0] == 300
+    register_pad(mut mut_mgr, 10, 301)
+    let res2 = get_tablet_seat(mut mut_mgr, mc, 10, 7)
+    assert res2.pad_ids.len() == 2
+    destroy_manager_client(mut mut_mgr, mc)
+    assert mut_mgr.seat_clients[res.seat_client_idx].destroyed
+    assert mut_mgr.manager_clients[mc].seat_client_idxs.len() == 0
+    let inert = get_tablet_seat(mut mut_mgr, mc, 10, 7)
+    assert inert.inert && inert.tablet_ids.len() == 0
+    destroy_seat(mut mut_mgr, 10)
+    assert mut_mgr.seats[0].destroyed
+}

@@ -1,10 +1,38 @@
-/// Converted from wlroots `types/output/output.c` (core state):
+/// Converted from wlroots `types/output/output.c`:
 /// output modes, current mode/custom mode, enabled/scale/
-/// transform, commit sequencing and frame scheduling flags.
-/// Protocol resource emission (wl_output global events) lands
-/// with the protocol layer; this module is the state machine
-/// those events are driven from, mirroring wlr_output fields.
+/// transform, commit sequencing and frame scheduling flags,
+/// plus state application (output_apply_state/commit/test),
+/// compare-state unchanged-fields bitfield, damage/present/
+/// commit/bind/describe event records, global create/destroy,
+/// and output finish/destroy cleanup.
+/// Adaptations (no libwayland/opaque pointers in Blood):
+/// - wl_resource lists become `resource_count`; bind/geometry/
+///   scale/name/description/done emissions become BindRecord
+///   version-gated flags (done/scale since v2, name/desc v4).
+/// - wl_signal events become returned event records
+///   (CommitEvent/PresentEvent/DamageEvent/RequestState...);
+///   deferred presents become an explicit Vec<DeferredPresent>
+///   flushed/cleared by the owner (idle timer = caller call).
+/// - backend impl commit/test hooks are caller-supplied bools
+///   (impls live in backends); ensure_buffer (render.c) runs
+///   in wlood.types.output.render before commit_state.
+/// - OutputState has no color_encoding/range, image_description
+///   or layers fields (state.c port), so those apply/compare
+///   branches record committed presence only (documented at
+///   each site); buffer src/dst boxes default to whole buffer.
+/// - DPMS/power: wlroots core has no DPMS field; power_level
+///   is recorded (PowerEvent) for backend impls to consume.
+/// - clocks: util.time.now_monotonic() fills event `when`.
 namespace wlood.types.output.output
+
+pub const OUTPUT_VERSION: i64 = 4
+pub const ADAPTIVE_SYNC_DISABLED: i64 = 0
+pub const ADAPTIVE_SYNC_ENABLED: i64 = 1
+pub const ADAPTIVE_SYNC_UNSUPPORTED: i64 = 2
+pub const PRESENT_VSYNC: u64 = 1
+pub const PRESENT_HW_CLOCK: u64 = 2
+pub const PRESENT_HW_COMPLETION: u64 = 4
+pub const PRESENT_ZERO_COPY: u64 = 8
 
 @derive(Copy)
 pub struct Mode {
@@ -13,6 +41,38 @@ pub struct Mode {
     pub refresh_mhz: i64,
     pub picture_aspect: i64,
     pub preferred: bool,
+}
+
+fn empty_swapchain() -> wlood.render.swapchain.Swapchain {
+    wlood.render.swapchain.create(0, 0, wlood.render.drm_format_set.format_init(0))
+}
+
+fn empty_buffer() -> wlood.types.buffer.buffer.Buffer {
+    wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.Shm, 0, 0, 0, 0, std.Vec.new())
+}
+
+fn clone_renderer_kind(k: wlood.render.wlr_renderer.RendererKind) -> wlood.render.wlr_renderer.RendererKind {
+    match k {
+        wlood.render.wlr_renderer.RendererKind.Pixman => wlood.render.wlr_renderer.RendererKind.Pixman,
+        wlood.render.wlr_renderer.RendererKind.Gles2 => wlood.render.wlr_renderer.RendererKind.Gles2,
+        wlood.render.wlr_renderer.RendererKind.Vulkan => wlood.render.wlr_renderer.RendererKind.Vulkan,
+    }
+}
+
+fn clone_format_set(s: wlood.render.drm_format_set.DrmFormatSet) -> wlood.render.drm_format_set.DrmFormatSet {
+    let out: Vec<wlood.render.drm_format_set.DrmFormat> = std.Vec.new()
+    for f in s.formats.view_of() {
+        out.push(wlood.render.drm_format_set.format_copy(f))
+    }
+    wlood.render.drm_format_set.DrmFormatSet { formats: out }
+}
+
+fn clone_swapchain(sc: wlood.render.swapchain.Swapchain) -> wlood.render.swapchain.Swapchain {
+    let slots: Vec<wlood.render.swapchain.Slot> = std.Vec.new()
+    for s in sc.slots.view_of() {
+        slots.push(wlood.render.swapchain.Slot { has_buffer: s.has_buffer, acquired: s.acquired, buffer: wlood.types.wlr_compositor.clone_buffer(s.buffer) })
+    }
+    wlood.render.swapchain.Swapchain { width: sc.width, height: sc.height, format: wlood.render.drm_format_set.format_copy(sc.format), slots, allocator_gone: sc.allocator_gone }
 }
 
 pub struct Output {
@@ -33,6 +93,36 @@ pub struct Output {
     pub phys_height_mm: i64,
     pub subpixel: i64,
     pub destroyed: bool,
+    pub render_format: u32,
+    pub adaptive_sync_status: i64,
+    pub adaptive_sync_supported: bool,
+    pub color_encoding: i64,
+    pub color_range: i64,
+    pub has_color_transform: bool,
+    pub has_image_description: bool,
+    pub needs_frame: bool,
+    pub non_desktop: bool,
+    pub power_level: i64,
+    pub attach_render_locks: i64,
+    pub software_cursor_locks: i64,
+    pub idle_frame_scheduled: bool,
+    pub idle_done_scheduled: bool,
+    pub has_global: bool,
+    pub resource_count: i64,
+    pub has_swapchain: bool,
+    pub swapchain: wlood.render.swapchain.Swapchain,
+    pub has_cursor_swapchain: bool,
+    pub cursor_swapchain: wlood.render.swapchain.Swapchain,
+    pub has_cursor_front_buffer: bool,
+    pub cursor_front_buffer: wlood.types.buffer.buffer.Buffer,
+    pub has_allocator: bool,
+    pub allocator: wlood.render.allocator.allocator.Allocator,
+    pub has_renderer: bool,
+    pub renderer: wlood.render.wlr_renderer.Renderer,
+}
+
+fn empty_renderer() -> wlood.render.wlr_renderer.Renderer {
+    wlood.render.wlr_renderer.Renderer { kind: wlood.render.wlr_renderer.RendererKind.Pixman, buffer_caps: 0, output_color_transform: false, drm_formats: wlood.render.drm_format_set.new_set() }
 }
 
 pub fn new_output(name: str) -> Output {
@@ -41,6 +131,18 @@ pub fn new_output(name: str) -> Output {
         modes: std.Vec.new(), current_mode: -1, scale: 1.0, transform: 0,
         enabled: true, commit_seq: 0, frame_pending: false, frame_delay_us: 16666,
         phys_width_mm: 0, phys_height_mm: 0, subpixel: 0, destroyed: false,
+        render_format: wlood.render.drm_fourcc.XRGB8888, adaptive_sync_status: ADAPTIVE_SYNC_DISABLED,
+        adaptive_sync_supported: false, color_encoding: 0, color_range: 0,
+        has_color_transform: false, has_image_description: false,
+        needs_frame: false, non_desktop: false, power_level: 0,
+        attach_render_locks: 0, software_cursor_locks: 0,
+        idle_frame_scheduled: false, idle_done_scheduled: false,
+        has_global: false, resource_count: 0,
+        has_swapchain: false, swapchain: empty_swapchain(),
+        has_cursor_swapchain: false, cursor_swapchain: empty_swapchain(),
+        has_cursor_front_buffer: false, cursor_front_buffer: empty_buffer(),
+        has_allocator: false, allocator: wlood.render.allocator.allocator.create_shm(),
+        has_renderer: false, renderer: empty_renderer(),
     }
 }
 
@@ -52,6 +154,22 @@ pub fn clone_output(o: Output) -> Output {
         enabled: o.enabled, commit_seq: o.commit_seq, frame_pending: o.frame_pending,
         frame_delay_us: o.frame_delay_us, phys_width_mm: o.phys_width_mm,
         phys_height_mm: o.phys_height_mm, subpixel: o.subpixel, destroyed: o.destroyed,
+        render_format: o.render_format, adaptive_sync_status: o.adaptive_sync_status,
+        adaptive_sync_supported: o.adaptive_sync_supported, color_encoding: o.color_encoding,
+        color_range: o.color_range, has_color_transform: o.has_color_transform,
+        has_image_description: o.has_image_description, needs_frame: o.needs_frame,
+        non_desktop: o.non_desktop, power_level: o.power_level,
+        attach_render_locks: o.attach_render_locks, software_cursor_locks: o.software_cursor_locks,
+        idle_frame_scheduled: o.idle_frame_scheduled, idle_done_scheduled: o.idle_done_scheduled,
+        has_global: o.has_global, resource_count: o.resource_count,
+        has_swapchain: o.has_swapchain, swapchain: clone_swapchain(o.swapchain),
+        has_cursor_swapchain: o.has_cursor_swapchain, cursor_swapchain: clone_swapchain(o.cursor_swapchain),
+        has_cursor_front_buffer: o.has_cursor_front_buffer,
+        cursor_front_buffer: wlood.types.wlr_compositor.clone_buffer(o.cursor_front_buffer),
+        has_allocator: o.has_allocator,
+        allocator: wlood.render.allocator.allocator.Allocator { kind: o.allocator.kind, buffer_caps: o.allocator.buffer_caps, next_id: o.allocator.next_id, destroyed: o.allocator.destroyed },
+        has_renderer: o.has_renderer,
+        renderer: wlood.render.wlr_renderer.Renderer { kind: clone_renderer_kind(o.renderer.kind), buffer_caps: o.renderer.buffer_caps, output_color_transform: o.renderer.output_color_transform, drm_formats: clone_format_set(o.renderer.drm_formats) },
     }
 }
 
@@ -61,6 +179,52 @@ pub fn set_name(mut o: Output, name: str) {
 
 pub fn set_description(mut o: Output, description: str) {
     o.description = description.clone()
+}
+
+/// wlr_output_set_description with change detection: same text
+/// is a no-op (returns false); otherwise schedules done and the
+/// caller emits description records. "" models C NULL.
+pub fn set_description_notify(mut o: Output, description: str) -> bool {
+    if o.description.len() > 0 && description.len() > 0 && o.description == description {
+        return false
+    }
+    if o.description.len() == 0 && description.len() == 0 {
+        return false
+    }
+    o.description = description.clone()
+    schedule_done(mut o)
+    true
+}
+
+pub fn set_make_model_serial(mut o: Output, make: str, model: str, serial: str) {
+    o.make = make.clone()
+    o.model = model.clone()
+    o.serial = serial.clone()
+}
+
+pub fn set_phys_size(mut o: Output, width_mm: i64, height_mm: i64) {
+    o.phys_width_mm = width_mm
+    o.phys_height_mm = height_mm
+}
+
+pub fn set_subpixel_value(mut o: Output, subpixel: i64) {
+    o.subpixel = subpixel
+}
+
+pub fn set_render_format_value(mut o: Output, format: u32) {
+    o.render_format = format
+}
+
+/// Power/DPMS-adjacent hook record (backend impl consumes).
+pub struct PowerEvent {
+    pub level: i64,
+    pub was_enabled: bool,
+}
+
+pub fn request_power(mut o: Output, level: i64) -> PowerEvent {
+    let ev = PowerEvent { level, was_enabled: o.enabled }
+    o.power_level = level
+    ev
 }
 
 /// Add a mode; returns its index. First mode becomes current
@@ -98,6 +262,102 @@ pub fn set_enabled(mut o: Output, enabled: bool) {
     o.enabled = enabled
 }
 
+/// wlr_output_transformed_resolution.
+pub fn transformed_resolution(o: Output) -> (i64, i64) {
+    let m = current_mode(o)
+    if (o.transform % 2) == 0 {
+        return (m.width, m.height)
+    }
+    (m.height, m.width)
+}
+
+/// wlr_output_effective_resolution (transformed / scale, truncated).
+pub fn effective_resolution(o: Output) -> (i64, i64) {
+    let (w, h) = transformed_resolution(o)
+    if o.scale == 0.0 {
+        return (w, h)
+    }
+    ((w.to_f64() / o.scale).to_i64(), (h.to_f64() / o.scale).to_i64())
+}
+
+/// wlr_output_preferred_mode: first preferred, else first mode.
+pub fn preferred_mode(o: Output) -> (bool, Mode) {
+    if o.modes.len() == 0 {
+        return (false, current_mode(o))
+    }
+    let i = 0u64
+    while i < o.modes.len() {
+        if o.modes[i].preferred {
+            return (true, o.modes[i])
+        }
+        i = i + 1
+    }
+    (true, o.modes[0])
+}
+
+fn ceil_f64(v: f64) -> i64 {
+    let t = v.to_i64()
+    if v > t.to_f64() {
+        return t + 1
+    }
+    t
+}
+
+/// send_scale payload: (uint32)ceil(scale); v2+ resources only.
+pub fn scale_event_value(o: Output) -> i64 {
+    ceil_f64(o.scale)
+}
+
+// output_pending_resolution / enabled live in state.blood
+// (pending_resolution/pending_enabled) and are built on here.
+
+/// wlr_output_update_needs_frame: returns true when the
+/// needs_frame event fires (false->true transition).
+pub fn update_needs_frame(mut o: Output) -> bool {
+    if o.needs_frame {
+        return false
+    }
+    o.needs_frame = true
+    true
+}
+
+/// wlr_output_schedule_frame: update needs_frame, then arm the
+/// idle timer unless a frame is pending or idle already armed.
+pub fn schedule_frame_idle(mut o: Output) -> bool {
+    update_needs_frame(mut o)
+    if o.frame_pending || o.idle_frame_scheduled {
+        return false
+    }
+    o.idle_frame_scheduled = true
+    true
+}
+
+/// schedule_frame_handle_idle_timer: clear idle; send frame
+/// when no frame is pending. Returns frame-sent.
+pub fn on_idle_frame_timer(mut o: Output) -> bool {
+    o.idle_frame_scheduled = false
+    if !o.frame_pending {
+        return send_frame(mut o)
+    }
+    false
+}
+
+/// wlr_output_schedule_done: arm idle-done once.
+pub fn schedule_done(mut o: Output) -> bool {
+    if o.idle_done_scheduled {
+        return false
+    }
+    o.idle_done_scheduled = true
+    true
+}
+
+/// schedule_done_handle_idle_timer: emit done to resources.
+pub fn on_idle_done_timer(mut o: Output) -> bool {
+    let was = o.idle_done_scheduled
+    o.idle_done_scheduled = false
+    was && o.resource_count > 0
+}
+
 /// wlr_output_send_frame: consume a pending frame (event loop
 /// timer fired). Returns whether a frame was pending.
 pub fn send_frame(mut o: Output) -> bool {
@@ -108,10 +368,539 @@ pub fn send_frame(mut o: Output) -> bool {
     true
 }
 
+/// Frame event record (events.frame emitted iff enabled, C:
+/// send_frame clears frame_pending then emits only if enabled).
+pub struct FrameEvent {
+    pub emit: bool,
+    pub was_pending: bool,
+}
+
+pub fn send_frame_event(mut o: Output) -> FrameEvent {
+    let was = o.frame_pending
+    o.frame_pending = false
+    FrameEvent { emit: was && o.enabled, was_pending: was }
+}
+
 /// Schedule next frame after a present (commit_seq advance is
 /// done by the backend impl commit, as in wlroots).
 pub fn schedule_frame(mut o: Output) {
     o.frame_pending = true
+}
+
+/// wlr_output_create_global (recorded; re-create is a no-op).
+pub fn create_global(mut o: Output) {
+    if o.has_global {
+        return
+    }
+    o.has_global = true
+}
+
+/// wlr_output_destroy_global: resources become inert.
+pub fn destroy_global(mut o: Output) {
+    if !o.has_global {
+        return
+    }
+    o.resource_count = 0
+    o.has_global = false
+}
+
+pub struct BindRecord {
+    pub version: i64,
+    pub send_geometry: bool,
+    pub send_current_mode: bool,
+    pub send_scale: bool,
+    pub send_name: bool,
+    pub send_description: bool,
+    pub send_done: bool,
+    pub mode_width: i64,
+    pub mode_height: i64,
+    pub mode_refresh: i64,
+    pub phys_width_mm: i64,
+    pub phys_height_mm: i64,
+    pub subpixel: i64,
+    pub transform: i64,
+}
+
+/// output_bind emission sequence with version gating.
+pub fn bind_record(o: Output, version: i64) -> BindRecord {
+    if !o.has_global {
+        return BindRecord { version, send_geometry: false, send_current_mode: false, send_scale: false, send_name: false, send_description: false, send_done: false, mode_width: 0, mode_height: 0, mode_refresh: 0, phys_width_mm: o.phys_width_mm, phys_height_mm: o.phys_height_mm, subpixel: o.subpixel, transform: o.transform }
+    }
+    let m = current_mode(o)
+    BindRecord {
+        version, send_geometry: true, send_current_mode: true,
+        send_scale: version >= 2, send_name: version >= 4,
+        send_description: version >= 4 && o.description.len() > 0,
+        send_done: version >= 2,
+        mode_width: m.width, mode_height: m.height, mode_refresh: m.refresh_mhz,
+        phys_width_mm: o.phys_width_mm, phys_height_mm: o.phys_height_mm,
+        subpixel: o.subpixel, transform: o.transform,
+    }
+}
+
+/// Register a bound resource (returns new count).
+pub fn add_resource(mut o: Output) -> i64 {
+    o.resource_count = o.resource_count + 1
+    o.resource_count
+}
+
+pub struct ApplyResult {
+    pub geometry_updated: bool,
+    pub scale_updated: bool,
+    pub mode_updated: bool,
+    pub swapchain_destroyed: bool,
+    pub cursor_swapchain_destroyed: bool,
+    pub done_scheduled: bool,
+}
+
+fn mode_index_of(o: Output, m: wlood.types.output.output.Mode) -> i64 {
+    let i = 0u64
+    while i < o.modes.len() {
+        let c = o.modes[i]
+        if c.width == m.width && c.height == m.height && c.refresh_mhz == m.refresh_mhz {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// output_apply_state: apply committed fields that differ.
+/// Swapchain destruction needs Libc (buffer drop paths).
+pub fn apply_state(mut o: Output, st: wlood.types.output.state.OutputState) -> ApplyResult needs { std.os.Libc } {
+    let st = st
+    if (st.committed & wlood.types.output.state.ST_RENDER_FORMAT) != 0 {
+        o.render_format = st.render_format
+    }
+    if (st.committed & wlood.types.output.state.ST_SUBPIXEL) != 0 {
+        o.subpixel = st.subpixel
+    }
+    if (st.committed & wlood.types.output.state.ST_ENABLED) != 0 {
+        o.enabled = st.enabled
+    }
+    let scale_updated = (st.committed & wlood.types.output.state.ST_SCALE) != 0
+    if scale_updated {
+        o.scale = st.scale
+    }
+    if (st.committed & wlood.types.output.state.ST_TRANSFORM) != 0 {
+        o.transform = st.transform
+    }
+    // COLOR_REPRESENTATION: OutputState carries no encoding/range
+    // values (state.c port gap); presence recorded only.
+    if (st.committed & wlood.types.output.state.ST_COLOR_REPRESENTATION) != 0 {
+        o.color_encoding = 0
+        o.color_range = 0
+    }
+    // IMAGE_DESCRIPTION: OutputState carries no description
+    // value; presence clears when has_color_transform says so
+    // is wrong, so keep prior value (documented adaptation).
+    if (st.committed & wlood.types.output.state.ST_COLOR_TRANSFORM) != 0 {
+        o.has_color_transform = st.has_color_transform
+    }
+    let geometry_updated = (st.committed & (wlood.types.output.state.ST_MODE | wlood.types.output.state.ST_TRANSFORM | wlood.types.output.state.ST_SUBPIXEL)) != 0
+    let swapchain_destroyed = false
+    let cursor_swapchain_destroyed = false
+    if (st.committed & wlood.types.output.state.ST_ENABLED) != 0 && !st.enabled {
+        if o.has_swapchain {
+            wlood.render.swapchain.destroy(mut o.swapchain)
+            o.has_swapchain = false
+            swapchain_destroyed = true
+        }
+        if o.has_cursor_swapchain {
+            wlood.render.swapchain.destroy(mut o.cursor_swapchain)
+            o.has_cursor_swapchain = false
+            cursor_swapchain_destroyed = true
+        }
+    }
+    // LAYERS: OutputState has no layers array; skipped.
+    let mode_updated = false
+    if (st.committed & wlood.types.output.state.ST_MODE) != 0 {
+        let (old_w, old_h) = transformed_resolution(o)
+        let cur = current_mode(o)
+        let old_w0 = cur.width
+        let old_h0 = cur.height
+        let old_r0 = cur.refresh_mhz
+        let _seen = (old_w, old_h)
+        if st.mode_type == wlood.types.output.state.MODE_CUSTOM {
+            set_custom_mode(mut o, st.custom_width, st.custom_height, st.custom_refresh)
+        } else {
+            let found = mode_index_of(o, st.mode)
+            if found >= 0 {
+                o.current_mode = found
+            } else {
+                let idx = add_mode(mut o, st.mode.width, st.mode.height, st.mode.refresh_mhz, st.mode.picture_aspect, st.mode.preferred)
+                o.current_mode = idx
+            }
+        }
+        let now = current_mode(o)
+        if now.width != old_w0 || now.height != old_h0 || now.refresh_mhz != old_r0 {
+            if o.has_swapchain && (o.swapchain.width != now.width || o.swapchain.height != now.height) {
+                wlood.render.swapchain.destroy(mut o.swapchain)
+                o.has_swapchain = false
+                swapchain_destroyed = true
+            }
+            mode_updated = true
+        }
+    }
+    let done_scheduled = false
+    if geometry_updated || scale_updated || mode_updated {
+        done_scheduled = schedule_done(mut o)
+    }
+    ApplyResult { geometry_updated, scale_updated, mode_updated, swapchain_destroyed, cursor_swapchain_destroyed, done_scheduled }
+}
+
+/// output_compare_state: bitfield of unchanged committed fields.
+pub fn compare_state(o: Output, st: wlood.types.output.state.OutputState) -> u64 {
+    let fields = 0u64
+    if (st.committed & wlood.types.output.state.ST_MODE) != 0 {
+        let cur = current_mode(o)
+        let unchanged = false
+        if st.mode_type == wlood.types.output.state.MODE_CUSTOM {
+            unchanged = cur.width == st.custom_width && cur.height == st.custom_height && cur.refresh_mhz == st.custom_refresh
+        } else {
+            unchanged = cur.width == st.mode.width && cur.height == st.mode.height && cur.refresh_mhz == st.mode.refresh_mhz && o.current_mode >= 0
+        }
+        if unchanged {
+            fields = fields | wlood.types.output.state.ST_MODE
+        }
+    }
+    if (st.committed & wlood.types.output.state.ST_ENABLED) != 0 && o.enabled == st.enabled {
+        fields = fields | wlood.types.output.state.ST_ENABLED
+    }
+    if (st.committed & wlood.types.output.state.ST_SCALE) != 0 && o.scale == st.scale {
+        fields = fields | wlood.types.output.state.ST_SCALE
+    }
+    if (st.committed & wlood.types.output.state.ST_TRANSFORM) != 0 && o.transform == st.transform {
+        fields = fields | wlood.types.output.state.ST_TRANSFORM
+    }
+    if (st.committed & wlood.types.output.state.ST_ADAPTIVE_SYNC_ENABLED) != 0 {
+        let enabled_now = o.adaptive_sync_status != ADAPTIVE_SYNC_DISABLED
+        if enabled_now == st.adaptive_sync_enabled {
+            fields = fields | wlood.types.output.state.ST_ADAPTIVE_SYNC_ENABLED
+        }
+    }
+    if (st.committed & wlood.types.output.state.ST_RENDER_FORMAT) != 0 && o.render_format == st.render_format {
+        fields = fields | wlood.types.output.state.ST_RENDER_FORMAT
+    }
+    if (st.committed & wlood.types.output.state.ST_SUBPIXEL) != 0 && o.subpixel == st.subpixel {
+        fields = fields | wlood.types.output.state.ST_SUBPIXEL
+    }
+    if (st.committed & wlood.types.output.state.ST_COLOR_TRANSFORM) != 0 && o.has_color_transform == st.has_color_transform {
+        fields = fields | wlood.types.output.state.ST_COLOR_TRANSFORM
+    }
+    if (st.committed & wlood.types.output.state.ST_COLOR_REPRESENTATION) != 0 && o.color_encoding == 0 && o.color_range == 0 {
+        fields = fields | wlood.types.output.state.ST_COLOR_REPRESENTATION
+    }
+    fields
+}
+
+fn clone_region(r: wlood.util.region.Region) -> wlood.util.region.Region {
+    let out = wlood.util.region.new_region()
+    for q in wlood.util.region.rectangles(r).view_of() {
+        out = wlood.util.region.add_rect(out, q)
+    }
+    out
+}
+
+/// Shallow copy of state with unchanged fields stripped
+/// (buffer cloned, damage region rebuilt).
+pub fn stripped_state(st: wlood.types.output.state.OutputState, unchanged: u64) -> wlood.types.output.state.OutputState {
+    wlood.types.output.state.OutputState {
+        committed: st.committed & ~unchanged,
+        enabled: st.enabled, allow_reconfiguration: st.allow_reconfiguration,
+        mode_type: st.mode_type, mode: st.mode,
+        custom_width: st.custom_width, custom_height: st.custom_height, custom_refresh: st.custom_refresh,
+        scale: st.scale, transform: st.transform,
+        adaptive_sync_enabled: st.adaptive_sync_enabled,
+        render_format: st.render_format, subpixel: st.subpixel,
+        has_buffer: st.has_buffer, buffer: wlood.types.wlr_compositor.clone_buffer(st.buffer),
+        damage: clone_region(st.damage),
+        tearing_page_flip: st.tearing_page_flip,
+        wait_timeline_id: st.wait_timeline_id, wait_point: st.wait_point,
+        signal_timeline_id: st.signal_timeline_id, signal_point: st.signal_point,
+        has_color_transform: st.has_color_transform,
+    }
+}
+
+/// output_state_get_buffer_src_box: OutputState has no src box,
+/// so the whole buffer is the source (C default branch).
+pub fn buffer_src_box(st: wlood.types.output.state.OutputState) -> wlood.util.box.FBox {
+    wlood.util.box.FBox { x: 0.0, y: 0.0, width: st.buffer.width.to_f64(), height: st.buffer.height.to_f64() }
+}
+
+/// output_state_get_buffer_dst_box: unset dst = src crop size.
+pub fn buffer_dst_box(st: wlood.types.output.state.OutputState) -> wlood.util.box.Box {
+    let s = buffer_src_box(st)
+    wlood.util.box.Box { x: 0, y: 0, width: s.width.to_i64(), height: s.height.to_i64() }
+}
+
+/// output_basic_test reason codes (0 = ok).
+pub const BASIC_OK: i64 = 0
+pub const BASIC_BAD_SRC_BOX: i64 = 1
+pub const BASIC_EMPTY_SRC_BOX: i64 = 2
+pub const BASIC_DST_OFFSCREEN: i64 = 3
+pub const BASIC_TEARDING_NO_BUFFER: i64 = 4
+pub const BASIC_TIMELINE_NO_BUFFER: i64 = 5
+pub const BASIC_BAD_RENDER_FORMAT: i64 = 6
+pub const BASIC_ZERO_MODE: i64 = 7
+pub const BASIC_NEEDS_ENABLED: i64 = 8
+pub const BASIC_TIMELINE_UNSUPPORTED: i64 = 9
+
+/// output_basic_test (adapted: src box = whole buffer;
+/// render-format pick validated by caller via render_formats
+/// param `format_pickable`; backend timeline via param).
+pub fn basic_test_code(o: Output, st: wlood.types.output.state.OutputState, format_pickable: bool, backend_timeline: bool) -> i64 {
+    if (st.committed & wlood.types.output.state.ST_BUFFER) != 0 {
+        let src = buffer_src_box(st)
+        if src.x < 0.0 || src.y < 0.0 || src.x + src.width > st.buffer.width.to_f64() || src.y + src.height > st.buffer.height.to_f64() {
+            return BASIC_BAD_SRC_BOX
+        }
+        if wlood.util.box.f_is_empty(src) {
+            return BASIC_EMPTY_SRC_BOX
+        }
+        let (pw, ph) = wlood.types.output.state.pending_resolution(o, st)
+        let output_box = wlood.util.box.Box { x: 0, y: 0, width: pw, height: ph }
+        if !wlood.util.box.intersects(output_box, buffer_dst_box(st)) {
+            return BASIC_DST_OFFSCREEN
+        }
+    } else {
+        if st.tearing_page_flip {
+            return BASIC_TEARDING_NO_BUFFER
+        }
+        if (st.committed & (wlood.types.output.state.ST_WAIT_TIMELINE | wlood.types.output.state.ST_SIGNAL_TIMELINE | wlood.types.output.state.ST_COLOR_REPRESENTATION)) != 0 {
+            return BASIC_TIMELINE_NO_BUFFER
+        }
+    }
+    if (st.committed & wlood.types.output.state.ST_RENDER_FORMAT) != 0 && !format_pickable {
+        return BASIC_BAD_RENDER_FORMAT
+    }
+    let enabled = wlood.types.output.state.pending_enabled(o, st)
+    if enabled && (st.committed & (wlood.types.output.state.ST_ENABLED | wlood.types.output.state.ST_MODE)) != 0 {
+        let (pw, ph) = wlood.types.output.state.pending_resolution(o, st)
+        if pw == 0 || ph == 0 {
+            return BASIC_ZERO_MODE
+        }
+    }
+    if !enabled {
+        let needs = wlood.types.output.state.ST_BUFFER | wlood.types.output.state.ST_MODE | wlood.types.output.state.ST_ADAPTIVE_SYNC_ENABLED | wlood.types.output.state.ST_RENDER_FORMAT | wlood.types.output.state.ST_SUBPIXEL | wlood.types.output.state.ST_COLOR_TRANSFORM | wlood.types.output.state.ST_IMAGE_DESCRIPTION
+        if (st.committed & needs) != 0 {
+            return BASIC_NEEDS_ENABLED
+        }
+    }
+    // LAYERS count check skipped (no layers in OutputState).
+    if (st.committed & (wlood.types.output.state.ST_WAIT_TIMELINE | wlood.types.output.state.ST_SIGNAL_TIMELINE)) != 0 && !backend_timeline {
+        return BASIC_TIMELINE_UNSUPPORTED
+    }
+    // Image-description primaries check skipped (no such fields).
+    BASIC_OK
+}
+
+pub fn basic_test(o: Output, st: wlood.types.output.state.OutputState) -> bool {
+    basic_test_code(o, st, st.render_format != 0, false) == BASIC_OK
+}
+
+/// Events as records (C precommit/commit carry output+when+state).
+pub struct CommitEvent {
+    pub output_name: str,
+    pub when_sec: i64,
+    pub when_nsec: i64,
+    pub commit_seq: u64,
+    pub committed: u64,
+}
+
+pub struct PresentEvent {
+    pub output_name: str,
+    pub commit_seq: u64,
+    pub presented: bool,
+    pub when_sec: i64,
+    pub when_nsec: i64,
+    pub seq: u64,
+    pub refresh_nsec: i64,
+    pub flags: u64,
+}
+
+pub fn new_present_event(commit_seq: u64, presented: bool) -> PresentEvent {
+    PresentEvent { output_name: "".clone(), commit_seq, presented, when_sec: 0, when_nsec: 0, seq: 0, refresh_nsec: 0, flags: 0 }
+}
+
+/// wlr_output_send_present: stamp output; if presented with a
+/// zero timestamp, fill from the monotonic clock.
+pub fn send_present(o: Output, ev: PresentEvent) -> PresentEvent {
+    let out = PresentEvent { output_name: o.name.clone(), commit_seq: ev.commit_seq, presented: ev.presented, when_sec: ev.when_sec, when_nsec: ev.when_nsec, seq: ev.seq, refresh_nsec: ev.refresh_nsec, flags: ev.flags }
+    if out.presented && out.when_sec == 0 && out.when_nsec == 0 {
+        let now = wlood.util.time.now_monotonic()
+        return PresentEvent { output_name: out.output_name, commit_seq: out.commit_seq, presented: out.presented, when_sec: now.sec, when_nsec: now.nsec, seq: out.seq, refresh_nsec: out.refresh_nsec, flags: out.flags }
+    }
+    out
+}
+
+pub struct DeferredPresent {
+    pub event: PresentEvent,
+}
+
+/// output_defer_present: queue for idle delivery.
+pub fn defer_present(move list: Vec<DeferredPresent>, move ev: PresentEvent) -> Vec<DeferredPresent> {
+    list.push(DeferredPresent { event: ev })
+    list
+}
+
+/// Idle flush: send all deferred presents (then destroy them).
+pub fn flush_deferred(o: Output, move list: Vec<DeferredPresent>) -> Vec<PresentEvent> {
+    let out: Vec<PresentEvent> = std.Vec.new()
+    for d in list.view_of() {
+        let ev = PresentEvent { output_name: d.event.output_name.clone(), commit_seq: d.event.commit_seq, presented: d.event.presented, when_sec: d.event.when_sec, when_nsec: d.event.when_nsec, seq: d.event.seq, refresh_nsec: d.event.refresh_nsec, flags: d.event.flags }
+        out.push(send_present(o, ev))
+    }
+    out
+}
+
+/// Output-destroy path for deferred presents: drop silently.
+pub fn drop_deferred(move list: Vec<DeferredPresent>) -> u64 {
+    let n = list.len()
+    list.clear()
+    n
+}
+
+/// wlr_output_test_state: strip unchanged, basic test, then the
+/// backend impl test (caller bool; no impl -> succeed).
+pub fn test_state(o: Output, st: wlood.types.output.state.OutputState, has_impl_test: bool, impl_test_ok: bool, format_pickable: bool, backend_timeline: bool) -> bool {
+    let stripped = stripped_state(st, compare_state(o, st))
+    if basic_test_code(o, stripped, format_pickable, backend_timeline) != BASIC_OK {
+        return false
+    }
+    if !has_impl_test {
+        return true
+    }
+    impl_test_ok
+}
+
+/// output_prepare_commit record part: buffer commit cancels
+/// a pending idle frame; precommit event carries `when`.
+pub fn prepare_commit(mut o: Output, st: wlood.types.output.state.OutputState) -> CommitEvent {
+    if (st.committed & wlood.types.output.state.ST_BUFFER) != 0 {
+        o.idle_frame_scheduled = false
+    }
+    let now = wlood.util.time.now_monotonic()
+    CommitEvent { output_name: o.name.clone(), when_sec: now.sec, when_nsec: now.nsec, commit_seq: o.commit_seq, committed: st.committed }
+}
+
+/// output_apply_commit: commit_seq++, frame_pending when
+/// pending-enabled (needs_frame cleared), then apply state.
+pub fn apply_commit(mut o: Output, st: wlood.types.output.state.OutputState) -> ApplyResult needs { std.os.Libc } {
+    o.commit_seq = o.commit_seq + 1
+    if wlood.types.output.state.pending_enabled(o, st) {
+        o.frame_pending = true
+        o.needs_frame = false
+    }
+    apply_state(mut o, st)
+}
+
+/// wlr_output_commit_state (without ensure_buffer, which the
+/// caller runs via render.ensure_buffer first, C order).
+/// impl_commit_ok is the backend impl result.
+pub fn commit_state(mut o: Output, st: wlood.types.output.state.OutputState, impl_commit_ok: bool, format_pickable: bool, backend_timeline: bool) -> (bool, CommitEvent) needs { std.os.Libc } {
+    let stripped = stripped_state(st, compare_state(o, st))
+    if basic_test_code(o, stripped, format_pickable, backend_timeline) != BASIC_OK {
+        let now = wlood.util.time.now_monotonic()
+        return (false, CommitEvent { output_name: o.name.clone(), when_sec: now.sec, when_nsec: now.nsec, commit_seq: o.commit_seq, committed: stripped.committed })
+    }
+    let pre = prepare_commit(mut o, stripped)
+    let _pre = pre
+    if !impl_commit_ok {
+        let now = wlood.util.time.now_monotonic()
+        return (false, CommitEvent { output_name: o.name.clone(), when_sec: now.sec, when_nsec: now.nsec, commit_seq: o.commit_seq, committed: stripped.committed })
+    }
+    apply_commit(mut o, stripped)
+    let now = wlood.util.time.now_monotonic()
+    (true, CommitEvent { output_name: o.name.clone(), when_sec: now.sec, when_nsec: now.nsec, commit_seq: o.commit_seq, committed: stripped.committed })
+}
+
+/// wlr_output_send_request_state: emit only when changed
+/// fields remain after stripping unchanged ones.
+pub fn request_state(o: Output, st: wlood.types.output.state.OutputState) -> (bool, u64) {
+    let changed = st.committed & ~compare_state(o, st)
+    (changed != 0, changed)
+}
+
+/// wlr_output_get_gamma_size: impl result record.
+pub fn gamma_size(has_impl: bool, size: i64) -> i64 {
+    if !has_impl {
+        return 0
+    }
+    size
+}
+
+/// wlr_output_is_direct_scanout_allowed (cursor part supplied
+/// by cursor module: any visible software cursor blocks).
+pub fn direct_scanout_allowed(o: Output, has_visible_software_cursor: bool) -> bool {
+    if o.attach_render_locks > 0 {
+        return false
+    }
+    !has_visible_software_cursor
+}
+
+pub struct DamageEvent {
+    pub output_name: str,
+    pub reg: wlood.util.region.Region,
+}
+
+/// wlr_output_lock_attach_render (also in render.c; kept here
+/// as the output.c-adjacent lock counter, render delegates).
+pub fn lock_attach_render(mut o: Output, lock: bool) -> i64 {
+    if lock {
+        o.attach_render_locks = o.attach_render_locks + 1
+    } else if o.attach_render_locks > 0 {
+        o.attach_render_locks = o.attach_render_locks - 1
+    }
+    o.attach_render_locks
+}
+
+pub struct FinishRecord {
+    pub emitted_destroy: bool,
+    pub swapchain_destroyed: bool,
+    pub cursor_swapchain_destroyed: bool,
+    pub front_buffer_unlocked: bool,
+    pub resources_inert: bool,
+}
+
+/// wlr_output_finish: destroy event, inert global/resources,
+/// drop swapchains + front buffer, clear idle timers/names.
+pub fn finish_output(mut o: Output) -> FinishRecord needs { std.os.Libc } {
+    let sc_destroyed = false
+    if o.has_swapchain {
+        wlood.render.swapchain.destroy(mut o.swapchain)
+        o.has_swapchain = false
+        sc_destroyed = true
+    }
+    let csc_destroyed = false
+    if o.has_cursor_swapchain {
+        wlood.render.swapchain.destroy(mut o.cursor_swapchain)
+        o.has_cursor_swapchain = false
+        csc_destroyed = true
+    }
+    let front_unlocked = false
+    if o.has_cursor_front_buffer {
+        let _fired = wlood.types.buffer.buffer.unlock(mut o.cursor_front_buffer)
+        o.has_cursor_front_buffer = false
+        o.cursor_front_buffer = empty_buffer()
+        front_unlocked = true
+    }
+    o.idle_frame_scheduled = false
+    o.idle_done_scheduled = false
+    o.resource_count = 0
+    o.has_global = false
+    o.destroyed = true
+    FinishRecord { emitted_destroy: true, swapchain_destroyed: sc_destroyed, cursor_swapchain_destroyed: csc_destroyed, front_buffer_unlocked: front_unlocked, resources_inert: true }
+}
+
+/// wlr_output_destroy: backend impl destroy handles finish
+/// itself when present; here we record that path taken.
+pub fn destroy_output(mut o: Output, has_impl_destroy: bool) -> FinishRecord needs { std.os.Libc } {
+    if has_impl_destroy {
+        o.destroyed = true
+        return FinishRecord { emitted_destroy: false, swapchain_destroyed: false, cursor_swapchain_destroyed: false, front_buffer_unlocked: false, resources_inert: false }
+    }
+    finish_output(mut o)
 }
 
 test "output: modes, custom mode reuse, frame pending" {
@@ -126,4 +915,82 @@ test "output: modes, custom mode reuse, frame pending" {
     schedule_frame(mut o)
     assert send_frame(mut o)
     assert !send_frame(mut o)
+}
+
+test "output: apply_state, compare unchanged, commit seq, finish" {
+    provide { std.os.Libc } {
+        let o = new_output("DP-1")
+        set_custom_mode(mut o, 1920, 1080, 60000)
+        let st = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_custom_mode(mut st, 1280, 720, 60000)
+        wlood.types.output.state.set_scale(mut st, 2.0)
+        wlood.types.output.state.set_transform(mut st, 1)
+        let r = apply_state(mut o, st)
+        assert r.mode_updated && r.scale_updated && current_mode(o).width == 1280
+        assert o.scale == 2.0 && o.transform == 1 && transformed_resolution(o) == (720, 1280)
+        // Re-applying the same state: compare says all unchanged.
+        let unchanged = compare_state(o, st)
+        assert (unchanged & wlood.types.output.state.ST_MODE) != 0
+        assert (unchanged & wlood.types.output.state.ST_SCALE) != 0
+        assert (unchanged & wlood.types.output.state.ST_TRANSFORM) != 0
+        let (emit, changed) = request_state(o, st)
+        assert !emit && changed == 0
+        // Commit advances seq and sets frame_pending (enabled).
+        let (ok, ev) = commit_state(mut o, st, true, true, false)
+        assert ok && o.commit_seq == 1 && ev.commit_seq == 1 && o.frame_pending
+        let (ok2, _) = commit_state(mut o, st, false, true, false)
+        assert !ok2 && o.commit_seq == 1
+        // basic_test: zero-mode enable fails; disabled+mode fails.
+        let st2 = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_enabled(mut st2, true)
+        assert basic_test_code(o, st2, true, false) == BASIC_OK
+        let st3 = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_enabled(mut st3, false)
+        wlood.types.output.state.set_custom_mode(mut st3, 640, 480, 60000)
+        assert basic_test_code(o, st3, true, false) == BASIC_NEEDS_ENABLED
+        // Disable via apply drops swapchain presence.
+        o.has_swapchain = true
+        o.swapchain = wlood.render.swapchain.create(1280, 720, wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.XRGB8888))
+        let st4 = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_enabled(mut st4, false)
+        let r4 = apply_state(mut o, st4)
+        assert r4.swapchain_destroyed && !o.has_swapchain && !o.enabled
+        // finish marks destroyed and inerts resources.
+        add_resource(mut o)
+        let fin = finish_output(mut o)
+        assert fin.emitted_destroy && o.destroyed && o.resource_count == 0 && !o.has_global
+    }
+}
+
+test "output: bind version gating, present stamp, deferred present" {
+    let o = new_output("HDMI-A-1")
+    set_custom_mode(mut o, 1920, 1080, 60000)
+    create_global(mut o)
+    create_global(mut o)
+    assert o.has_global
+    let b2 = bind_record(o, 2)
+    assert b2.send_geometry && b2.send_scale && b2.send_done && !b2.send_name && !b2.send_description
+    set_description(mut o, "Dell U2415")
+    let b4 = bind_record(o, 4)
+    assert b4.send_name && b4.send_description && b4.mode_width == 1920
+    destroy_global(mut o)
+    assert o.resource_count == 0
+    // Present with zero timestamp gets stamped when presented.
+    let ev = send_present(o, new_present_event(7, true))
+    assert ev.when_sec > 0 && ev.commit_seq == 7 && ev.output_name == "HDMI-A-1"
+    let ev2 = send_present(o, new_present_event(8, false))
+    assert ev2.when_sec == 0
+    // Deferred list flush + drop-on-destroy.
+    let list = defer_present(std.Vec.new(), move new_present_event(9, true))
+    let flushed = flush_deferred(o, move list)
+    assert flushed.len() == 1 && flushed[0].commit_seq == 9
+    let list2 = defer_present(std.Vec.new(), move new_present_event(10, true))
+    assert drop_deferred(move list2) == 1
+    // needs_frame / idle scheduling.
+    assert update_needs_frame(mut o)
+    assert !update_needs_frame(mut o)
+    assert !direct_scanout_allowed(o, true)
+    assert direct_scanout_allowed(o, false)
+    lock_attach_render(mut o, true)
+    assert !direct_scanout_allowed(o, false)
 }

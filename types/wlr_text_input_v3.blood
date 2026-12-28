@@ -1,0 +1,347 @@
+/// Converted from wlroots `types/wlr_text_input_v3.c`:
+/// text-input objects per seat client with pending/current
+/// state, enable/disable/commit lifecycle and enter/leave +
+/// preedit/commit_string/delete/done outgoing records.
+///
+/// Adaptations: wl_resources -> records in the manager;
+/// seat/surface pointers -> u64 ids (0 = none); the
+/// enable/commit/disable/destroy signals -> `TextInputEvent`
+/// records appended to the object's event queue (the last
+/// commit's event kind is also returned from `commit`).
+/// C asserts (send_enter with focus held etc.) become false
+/// returns with no event queued.
+namespace wlood.types.wlr_text_input_v3
+
+pub const MANAGER_VERSION: u64 = 1
+
+pub const FEATURE_SURROUNDING_TEXT: u32 = 1 << 0
+pub const FEATURE_CONTENT_TYPE: u32 = 1 << 1
+pub const FEATURE_CURSOR_RECTANGLE: u32 = 1 << 2
+
+/// TextInputEvent kinds; Enable/Commit/Disable are the C
+/// lifecycle signals, emitted by `commit`.
+pub const EV_ENTER: u32 = 1
+pub const EV_LEAVE: u32 = 2
+pub const EV_ENABLE: u32 = 3
+pub const EV_COMMIT: u32 = 4
+pub const EV_DISABLE: u32 = 5
+pub const EV_DESTROY: u32 = 6
+pub const EV_PREEDIT_STRING: u32 = 7
+pub const EV_COMMIT_STRING: u32 = 8
+pub const EV_DELETE_SURROUNDING: u32 = 9
+pub const EV_DONE: u32 = 10
+
+pub struct State {
+    pub surrounding_text: str,
+    pub surrounding_cursor: u32,
+    pub surrounding_anchor: u32,
+    pub text_change_cause: u32,
+    pub content_hint: u32,
+    pub content_purpose: u32,
+    pub cursor_x: i64,
+    pub cursor_y: i64,
+    pub cursor_width: i64,
+    pub cursor_height: i64,
+    pub features: u32,
+}
+
+pub fn default_state() -> State {
+    State {
+        surrounding_text: "".clone(),
+        surrounding_cursor: 0, surrounding_anchor: 0,
+        text_change_cause: 0,
+        content_hint: 0, content_purpose: 0,
+        cursor_x: 0, cursor_y: 0, cursor_width: 0, cursor_height: 0,
+        features: 0,
+    }
+}
+
+pub fn clone_state(s: State) -> State {
+    State {
+        surrounding_text: s.surrounding_text.clone(),
+        surrounding_cursor: s.surrounding_cursor,
+        surrounding_anchor: s.surrounding_anchor,
+        text_change_cause: s.text_change_cause,
+        content_hint: s.content_hint,
+        content_purpose: s.content_purpose,
+        cursor_x: s.cursor_x, cursor_y: s.cursor_y,
+        cursor_width: s.cursor_width, cursor_height: s.cursor_height,
+        features: s.features,
+    }
+}
+
+pub struct TextInputEvent {
+    pub kind: u32,
+    pub surface_id: u64,
+    pub serial: u32,
+    pub text: str,
+    pub cursor_begin: i64,
+    pub cursor_end: i64,
+    pub before_length: u32,
+    pub after_length: u32,
+}
+
+fn make_event(kind: u32, surface_id: u64, serial: u32) -> TextInputEvent {
+    TextInputEvent {
+        kind, surface_id, serial,
+        text: "".clone(),
+        cursor_begin: 0, cursor_end: 0,
+        before_length: 0, after_length: 0,
+    }
+}
+
+pub struct TextInput {
+    pub id: u64,
+    pub seat_id: u64,
+    pub client_id: u64,
+    pub focused_surface_id: u64,
+    pub pending: State,
+    pub current: State,
+    pub current_serial: u32,
+    pub pending_enabled: bool,
+    pub current_enabled: bool,
+    pub active_features: u32,
+    pub destroyed: bool,
+    pub events: Vec<TextInputEvent>,
+}
+
+pub struct Manager {
+    pub id: u64,
+    pub valid: bool,
+    pub next_id: u64,
+    pub text_inputs: Vec<TextInput>,
+}
+
+/// wlr_text_input_manager_v3_create (minus wl_global).
+pub fn create_manager(id: u64) -> Manager {
+    Manager { id, valid: true, next_id: 1, text_inputs: std.Vec.new() }
+}
+
+pub fn new_text_input(seat_id: u64, client_id: u64, id: u64) -> TextInput {
+    TextInput {
+        id, seat_id, client_id,
+        focused_surface_id: 0,
+        pending: default_state(), current: default_state(),
+        current_serial: 0,
+        pending_enabled: false, current_enabled: false,
+        active_features: 0,
+        destroyed: false,
+        events: std.Vec.new(),
+    }
+}
+
+/// manager get_text_input: returns the new object's index.
+pub fn get_text_input(mut mgr: Manager, seat_id: u64, client_id: u64) -> u64 {
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    let at = mgr.text_inputs.len()
+    mgr.text_inputs.push(new_text_input(seat_id, client_id, id))
+    at
+}
+
+fn input_at(mgr: Manager, idx: u64) -> TextInput {
+    // Caller guarantees idx valid; re-reads are done via mgr in
+    // the public functions below (this helper is test-facing).
+    let ti = mgr.text_inputs[idx]
+    TextInput {
+        id: ti.id, seat_id: ti.seat_id, client_id: ti.client_id,
+        focused_surface_id: ti.focused_surface_id,
+        pending: clone_state(ti.pending), current: clone_state(ti.current),
+        current_serial: ti.current_serial,
+        pending_enabled: ti.pending_enabled, current_enabled: ti.current_enabled,
+        active_features: ti.active_features,
+        destroyed: ti.destroyed, events: std.Vec.new(),
+    }
+}
+
+/// text_input_enable: pending resets to defaults.
+pub fn enable(mut ti: TextInput) {
+    if ti.destroyed {
+        return
+    }
+    ti.pending = default_state()
+    ti.pending_enabled = true
+}
+
+/// text_input_disable.
+pub fn disable(mut ti: TextInput) {
+    if ti.destroyed {
+        return
+    }
+    ti.pending_enabled = false
+}
+
+pub fn set_surrounding_text(mut ti: TextInput, text: str, cursor: u32, anchor: u32) {
+    if ti.destroyed {
+        return
+    }
+    ti.pending.surrounding_text = text.clone()
+    ti.pending.surrounding_cursor = cursor
+    ti.pending.surrounding_anchor = anchor
+    ti.pending.features = ti.pending.features | FEATURE_SURROUNDING_TEXT
+}
+
+pub fn set_text_change_cause(mut ti: TextInput, cause: u32) {
+    if ti.destroyed {
+        return
+    }
+    ti.pending.text_change_cause = cause
+}
+
+pub fn set_content_type(mut ti: TextInput, hint: u32, purpose: u32) {
+    if ti.destroyed {
+        return
+    }
+    ti.pending.features = ti.pending.features | FEATURE_CONTENT_TYPE
+    ti.pending.content_hint = hint
+    ti.pending.content_purpose = purpose
+}
+
+pub fn set_cursor_rectangle(mut ti: TextInput, x: i64, y: i64, width: i64, height: i64) {
+    if ti.destroyed {
+        return
+    }
+    ti.pending.features = ti.pending.features | FEATURE_CURSOR_RECTANGLE
+    ti.pending.cursor_x = x
+    ti.pending.cursor_y = y
+    ti.pending.cursor_width = width
+    ti.pending.cursor_height = height
+}
+
+/// text_input_commit: returns the emitted event kind
+/// (EV_ENABLE / EV_COMMIT / EV_DISABLE); 0 when destroyed.
+pub fn commit(mut ti: TextInput) -> u32 {
+    if ti.destroyed {
+        return 0
+    }
+    ti.current = clone_state(ti.pending)
+    let old_enabled = ti.current_enabled
+    ti.current_enabled = ti.pending_enabled
+    ti.current_serial = ti.current_serial + 1
+    if !old_enabled && ti.current_enabled {
+        ti.active_features = ti.current.features
+        ti.events.push(make_event(EV_ENABLE, ti.focused_surface_id, ti.current_serial))
+        return EV_ENABLE
+    }
+    if old_enabled && !ti.current_enabled {
+        ti.active_features = 0
+        ti.events.push(make_event(EV_DISABLE, ti.focused_surface_id, ti.current_serial))
+        return EV_DISABLE
+    }
+    ti.events.push(make_event(EV_COMMIT, ti.focused_surface_id, ti.current_serial))
+    EV_COMMIT
+}
+
+/// wlr_text_input_v3_send_enter; false if already focused or destroyed.
+pub fn send_enter(mut ti: TextInput, surface_id: u64) -> bool {
+    if ti.destroyed || ti.focused_surface_id != 0 {
+        return false
+    }
+    ti.focused_surface_id = surface_id
+    ti.events.push(make_event(EV_ENTER, surface_id, ti.current_serial))
+    true
+}
+
+/// wlr_text_input_v3_send_leave.
+pub fn send_leave(mut ti: TextInput) -> bool {
+    if ti.destroyed || ti.focused_surface_id == 0 {
+        return false
+    }
+    let s = ti.focused_surface_id
+    ti.events.push(make_event(EV_LEAVE, s, ti.current_serial))
+    ti.focused_surface_id = 0
+    true
+}
+
+/// Focused-surface destroy listener: clears focus, no event.
+pub fn on_focused_surface_destroyed(mut ti: TextInput) {
+    ti.focused_surface_id = 0
+}
+
+pub fn send_preedit_string(mut ti: TextInput, text: str, cursor_begin: i64, cursor_end: i64) {
+    if ti.destroyed {
+        return
+    }
+    ti.events.push(TextInputEvent { kind: EV_PREEDIT_STRING, surface_id: ti.focused_surface_id, serial: ti.current_serial, text: text.clone(), cursor_begin: cursor_begin, cursor_end: cursor_end, before_length: 0, after_length: 0 })
+}
+
+pub fn send_commit_string(mut ti: TextInput, text: str) {
+    if ti.destroyed {
+        return
+    }
+    ti.events.push(TextInputEvent { kind: EV_COMMIT_STRING, surface_id: ti.focused_surface_id, serial: ti.current_serial, text: text.clone(), cursor_begin: 0, cursor_end: 0, before_length: 0, after_length: 0 })
+}
+
+pub fn send_delete_surrounding_text(mut ti: TextInput, before_length: u32, after_length: u32) {
+    if ti.destroyed {
+        return
+    }
+    ti.events.push(TextInputEvent { kind: EV_DELETE_SURROUNDING, surface_id: ti.focused_surface_id, serial: ti.current_serial, text: "".clone(), cursor_begin: 0, cursor_end: 0, before_length: before_length, after_length: after_length })
+}
+
+/// wlr_text_input_v3_send_done: carries current_serial.
+pub fn send_done(mut ti: TextInput) {
+    if ti.destroyed {
+        return
+    }
+    ti.events.push(make_event(EV_DONE, ti.focused_surface_id, ti.current_serial))
+}
+
+/// wlr_text_input_destroy (+ seat-destroy path): queues the
+/// destroy event once and clears focus/links.
+pub fn destroy_text_input(mut ti: TextInput) -> bool {
+    if ti.destroyed {
+        return false
+    }
+    ti.events.push(make_event(EV_DESTROY, ti.focused_surface_id, ti.current_serial))
+    ti.destroyed = true
+    ti.focused_surface_id = 0
+    true
+}
+
+/// Manager-level seat destroy: destroys every input on the seat.
+pub fn destroy_manager_seat(mut mgr: Manager, seat_id: u64) {
+    let i = 0u64
+    while i < mgr.text_inputs.len() {
+        if mgr.text_inputs[i].seat_id == seat_id {
+            // Destroy in place via a fresh handle value copy is
+            // not possible for Vec fields; mark directly.
+            mgr.text_inputs[i].destroyed = true
+            mgr.text_inputs[i].focused_surface_id = 0
+        }
+        i = i + 1
+    }
+}
+
+test "text input v3: enable/commit/disable lifecycle and enter/leave" {
+    let mgr = create_manager(1)
+    let mut_mgr = mgr
+    let idx = get_text_input(mut mut_mgr, 10, 7)
+    assert idx == 0
+    let ti = input_at(mut_mgr, idx)
+    assert send_enter(mut ti, 55)
+    assert !send_enter(mut ti, 56)
+    enable(mut ti)
+    set_surrounding_text(mut ti, "héllo".clone(), 5, 5)
+    set_content_type(mut ti, 1, 0)
+    set_cursor_rectangle(mut ti, 10, 20, 30, 40)
+    assert commit(mut ti) == EV_ENABLE
+    assert ti.current_enabled
+    assert ti.active_features == (FEATURE_SURROUNDING_TEXT | FEATURE_CONTENT_TYPE | FEATURE_CURSOR_RECTANGLE)
+    assert ti.current.surrounding_text == "héllo"
+    assert ti.current_serial == 1
+    send_preedit_string(mut ti, "h".clone(), 0, 1)
+    send_commit_string(mut ti, "h".clone())
+    send_delete_surrounding_text(mut ti, 1, 2)
+    send_done(mut ti)
+    let n = ti.events.len()
+    assert ti.events[n - 1].kind == EV_DONE && ti.events[n - 1].serial == 1
+    assert commit(mut ti) == EV_COMMIT
+    disable(mut ti)
+    assert commit(mut ti) == EV_DISABLE
+    assert ti.active_features == 0
+    assert send_leave(mut ti)
+    assert ti.focused_surface_id == 0
+    assert destroy_text_input(mut ti)
+    assert !destroy_text_input(mut ti)
+}

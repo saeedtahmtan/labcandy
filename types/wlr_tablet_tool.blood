@@ -1,0 +1,257 @@
+/// Converted from wlroots `types/wlr_tablet_tool.c` (+ the
+/// `wlr_tablet_tool.h` device structs): tablet and tablet-tool
+/// device state. The C signals (axis/proximity/tip/button)
+/// become event records queued on the Tablet for the seat /
+/// tablet-v2 layers to dispatch.
+namespace wlood.types.wlr_tablet_tool
+
+pub const INPUT_DEVICE_TABLET: u32 = 4
+
+pub const AXIS_X: u32 = 1 << 0
+pub const AXIS_Y: u32 = 1 << 1
+pub const AXIS_DISTANCE: u32 = 1 << 2
+pub const AXIS_PRESSURE: u32 = 1 << 3
+pub const AXIS_TILT_X: u32 = 1 << 4
+pub const AXIS_TILT_Y: u32 = 1 << 5
+pub const AXIS_ROTATION: u32 = 1 << 6
+pub const AXIS_SLIDER: u32 = 1 << 7
+pub const AXIS_WHEEL: u32 = 1 << 8
+
+pub const PROXIMITY_OUT: u32 = 0
+pub const PROXIMITY_IN: u32 = 1
+pub const TIP_UP: u32 = 0
+pub const TIP_DOWN: u32 = 1
+pub const BUTTON_RELEASED: u32 = 0
+pub const BUTTON_PRESSED: u32 = 1
+
+@derive(Copy)
+pub enum ToolType {
+    Pen,
+    Eraser,
+    Brush,
+    Pencil,
+    Airbrush,
+    Mouse,
+    Lens,
+    Totem,
+}
+
+/// wlr_tablet_tool_type values (1-based, C order).
+pub fn tool_type_from_wlr(v: u32) -> Option<ToolType> {
+    if v == 1 {
+        return Option<ToolType>.Some(ToolType.Pen)
+    }
+    if v == 2 {
+        return Option<ToolType>.Some(ToolType.Eraser)
+    }
+    if v == 3 {
+        return Option<ToolType>.Some(ToolType.Brush)
+    }
+    if v == 4 {
+        return Option<ToolType>.Some(ToolType.Pencil)
+    }
+    if v == 5 {
+        return Option<ToolType>.Some(ToolType.Airbrush)
+    }
+    if v == 6 {
+        return Option<ToolType>.Some(ToolType.Mouse)
+    }
+    if v == 7 {
+        return Option<ToolType>.Some(ToolType.Lens)
+    }
+    if v == 8 {
+        return Option<ToolType>.Some(ToolType.Totem)
+    }
+    Option<ToolType>.None
+}
+
+pub fn tool_type_to_wlr(t: ToolType) -> u32 {
+    match t {
+        ToolType.Pen => 1,
+        ToolType.Eraser => 2,
+        ToolType.Brush => 3,
+        ToolType.Pencil => 4,
+        ToolType.Airbrush => 5,
+        ToolType.Mouse => 6,
+        ToolType.Lens => 7,
+        ToolType.Totem => 8,
+    }
+}
+
+/// zwp_tablet_tool_v2 type, or -1 for totem (unsupported in v2).
+pub fn tool_type_to_protocol(t: ToolType) -> i64 {
+    match t {
+        ToolType.Pen => 1,
+        ToolType.Eraser => 2,
+        ToolType.Brush => 3,
+        ToolType.Pencil => 4,
+        ToolType.Airbrush => 5,
+        ToolType.Mouse => 6,
+        ToolType.Lens => 7,
+        ToolType.Totem => -1,
+    }
+}
+
+@derive(Copy)
+pub struct AxisEvent {
+    pub tablet_id: u64,
+    pub tool_id: u64,
+    pub time_msec: u32,
+    pub updated_axes: u32,
+    pub x: f64,
+    pub y: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub pressure: f64,
+    pub distance: f64,
+    pub tilt_x: f64,
+    pub tilt_y: f64,
+    pub rotation: f64,
+    pub slider: f64,
+    pub wheel_delta: f64,
+}
+
+@derive(Copy)
+pub struct ProximityEvent {
+    pub tablet_id: u64,
+    pub tool_id: u64,
+    pub time_msec: u32,
+    pub x: f64,
+    pub y: f64,
+    pub state: u32,
+}
+
+@derive(Copy)
+pub struct TipEvent {
+    pub tablet_id: u64,
+    pub tool_id: u64,
+    pub time_msec: u32,
+    pub x: f64,
+    pub y: f64,
+    pub state: u32,
+}
+
+@derive(Copy)
+pub struct ButtonEvent {
+    pub tablet_id: u64,
+    pub tool_id: u64,
+    pub time_msec: u32,
+    pub button: u32,
+    pub state: u32,
+}
+
+pub struct TabletTool {
+    pub id: u64,
+    pub tool_type: ToolType,
+    pub hardware_serial: u64,
+    pub hardware_wacom: u64,
+    pub tilt: bool,
+    pub pressure: bool,
+    pub distance: bool,
+    pub rotation: bool,
+    pub slider: bool,
+    pub wheel: bool,
+    pub destroyed: bool,
+}
+
+/// wlr_tablet_init: tool capabilities are set at creation;
+/// use `init_tablet_tool` then flip capability flags by rebuild
+/// via `with_capabilities` if needed by a backend.
+pub fn init_tablet_tool(id: u64, tool_type: ToolType, hardware_serial: u64, hardware_wacom: u64) -> TabletTool {
+    TabletTool {
+        id, tool_type, hardware_serial, hardware_wacom,
+        tilt: false, pressure: false, distance: false,
+        rotation: false, slider: false, wheel: false,
+        destroyed: false,
+    }
+}
+
+pub fn with_capabilities(mut tool: TabletTool, tilt: bool, pressure: bool, distance: bool, rotation: bool, slider: bool, wheel: bool) -> TabletTool {
+    tool.tilt = tilt
+    tool.pressure = pressure
+    tool.distance = distance
+    tool.rotation = rotation
+    tool.slider = slider
+    tool.wheel = wheel
+    tool
+}
+
+/// wlr_tablet_finish (minus the empty-listener asserts).
+pub fn finish_tablet_tool(mut tool: TabletTool) {
+    tool.destroyed = true
+}
+
+pub struct Tablet {
+    pub id: u64,
+    pub name: str,
+    pub usb_vendor_id: u32,
+    pub usb_product_id: u32,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub paths: Vec<str>,
+    pub destroyed: bool,
+    pub axis_events: Vec<AxisEvent>,
+    pub proximity_events: Vec<ProximityEvent>,
+    pub tip_events: Vec<TipEvent>,
+    pub button_events: Vec<ButtonEvent>,
+}
+
+/// wlr_tablet_init.
+pub fn init_tablet(id: u64, name: str) -> Tablet {
+    Tablet {
+        id, name: name.clone(),
+        usb_vendor_id: 0, usb_product_id: 0,
+        width_mm: 0.0, height_mm: 0.0,
+        paths: std.Vec.new(), destroyed: false,
+        axis_events: std.Vec.new(), proximity_events: std.Vec.new(),
+        tip_events: std.Vec.new(), button_events: std.Vec.new(),
+    }
+}
+
+/// wlr_tablet_finish (minus the empty-listener asserts).
+pub fn finish_tablet(mut tablet: Tablet) {
+    tablet.destroyed = true
+    tablet.paths = std.Vec.new()
+}
+
+pub fn add_path(mut tablet: Tablet, path: str) {
+    tablet.paths.push(path.clone())
+}
+
+/// wlr_tablet_from_input_device: kind is the device id type
+/// tag the caller supplies (INPUT_DEVICE_TABLET).
+pub fn tablet_from_input_device(kind: u32) -> bool {
+    kind == INPUT_DEVICE_TABLET
+}
+
+pub fn emit_axis(mut tablet: Tablet, ev: AxisEvent) {
+    tablet.axis_events.push(ev)
+}
+
+pub fn emit_proximity(mut tablet: Tablet, ev: ProximityEvent) {
+    tablet.proximity_events.push(ev)
+}
+
+pub fn emit_tip(mut tablet: Tablet, ev: TipEvent) {
+    tablet.tip_events.push(ev)
+}
+
+pub fn emit_button(mut tablet: Tablet, ev: ButtonEvent) {
+    tablet.button_events.push(ev)
+}
+
+test "tablet tool: type mapping and device state" {
+    assert tool_type_to_protocol(ToolType.Pen) == 1
+    assert tool_type_to_protocol(ToolType.Lens) == 7
+    assert tool_type_to_protocol(ToolType.Totem) == -1
+    let t = init_tablet(1, "Wacom Intuos".clone())
+    let mut_t = t
+    add_path(mut mut_t, "/dev/hidraw0".clone())
+    assert mut_t.paths.len() == 1
+    assert tablet_from_input_device(INPUT_DEVICE_TABLET)
+    assert !tablet_from_input_device(0)
+    let tool0 = init_tablet_tool(9, ToolType.Pen, 0x1234, 0)
+    let tool = with_capabilities(mut tool0, true, false, false, false, false, false)
+    assert tool.tilt
+    assert tool_type_to_wlr(tool.tool_type) == 1
+}

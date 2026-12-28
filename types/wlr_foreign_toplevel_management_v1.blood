@@ -1,0 +1,615 @@
+/// Converted from wlroots `types/wlr_foreign_toplevel_management_v1.c`
+/// (zwlr_foreign_toplevel_manager_v1 v3).
+///
+/// Adaptations: wl_resources -> client ids in the manager; wl_signals ->
+/// returned Event records (request_* / set_rectangle / destroy) and
+/// outbound Event records for title/app_id/state/parent/output/done/
+/// closed; the idle "done" coalescing in C becomes an explicit
+/// `done_pending` flag flushed by `flush_done`; outputs are u64 ids
+/// (per-client output resources in C are collapsed to one record per
+/// output); seats/surfaces are u64 ids supplied by the caller (see
+/// task note: do not depend on in-progress seat/xdg modules); per-client
+/// protocol version is collapsed to the manager's version for the
+/// setters, while `protocol_states(state, version)` keeps the C
+/// version gating (fullscreen since v2, parent since v3) testable.
+/// Invalid rectangles return ERR_INVALID_RECTANGLE instead of
+/// wl_resource_post_error.
+namespace wlood.types.wlr_foreign_toplevel_management_v1
+
+pub const MANAGER_VERSION: u32 = 3
+pub const STATE_FULLSCREEN_SINCE_VERSION: u32 = 2
+pub const PARENT_SINCE_VERSION: u32 = 3
+pub const STATE_MAXIMIZED: u32 = 1
+pub const STATE_MINIMIZED: u32 = 2
+pub const STATE_ACTIVATED: u32 = 4
+pub const STATE_FULLSCREEN: u32 = 8
+pub const ERR_INVALID_RECTANGLE: i64 = 1
+
+@derive(Copy, std.Eq)
+pub enum EventKind {
+    Toplevel,
+    Title,
+    AppId,
+    State,
+    Parent,
+    OutputEnter,
+    OutputLeave,
+    Done,
+    Closed,
+    Finished,
+    RequestMaximize,
+    RequestMinimize,
+    RequestActivate,
+    RequestFullscreen,
+    RequestClose,
+    SetRectangle,
+    Destroyed,
+    ManagerDestroyed,
+}
+
+pub struct Event {
+    pub kind: EventKind,
+    pub toplevel_id: u64,
+    pub client_id: u64,
+    pub parent_id: u64,
+    pub output_id: u64,
+    pub seat_id: u64,
+    pub surface_id: u64,
+    pub state: u32,
+    pub states: Vec<u32>,
+    pub title: str,
+    pub app_id: str,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub fullscreen: bool,
+    pub cancelled: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+fn blank(kind: EventKind, toplevel_id: u64) -> Event {
+    Event {
+        kind, toplevel_id, client_id: 0, parent_id: 0, output_id: 0,
+        seat_id: 0, surface_id: 0, state: 0, states: std.Vec.new(),
+        title: "".clone(), app_id: "".clone(), maximized: false,
+        minimized: false, fullscreen: false, cancelled: false,
+        x: 0, y: 0, width: 0, height: 0,
+    }
+}
+
+pub struct Toplevel {
+    pub id: u64,
+    pub surface_id: u64,
+    pub title: str,
+    pub has_title: bool,
+    pub app_id: str,
+    pub has_app_id: bool,
+    pub parent_id: u64,
+    pub state: u32,
+    pub outputs: Vec<u64>,
+    pub done_pending: bool,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub version: u32,
+    pub next_id: u64,
+    pub clients: Vec<u64>,
+    pub toplevels: Vec<Toplevel>,
+}
+
+pub fn create_manager() -> Manager {
+    create_manager_version(MANAGER_VERSION)
+}
+
+pub fn create_manager_version(version: u32) -> Manager {
+    let v = if version > MANAGER_VERSION { MANAGER_VERSION } else { version }
+    Manager { valid: true, version: v, next_id: 1, clients: std.Vec.new(), toplevels: std.Vec.new() }
+}
+
+/// fill_array_from_toplevel_state: protocol values maximized=0,
+/// minimized=1, activated=2, fullscreen=3 (fullscreen gated v>=2),
+/// in that C order.
+pub fn protocol_states(state: u32, version: u32) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.new()
+    if (state & STATE_MAXIMIZED) != 0 {
+        out.push(0u32)
+    }
+    if (state & STATE_MINIMIZED) != 0 {
+        out.push(1u32)
+    }
+    if (state & STATE_ACTIVATED) != 0 {
+        out.push(2u32)
+    }
+    if version >= STATE_FULLSCREEN_SINCE_VERSION && (state & STATE_FULLSCREEN) != 0 {
+        out.push(3u32)
+    }
+    out
+}
+
+fn index_of(mgr: Manager, id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.toplevels.len() {
+        if mgr.toplevels[i].id == id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+fn clone_toplevel(t: Toplevel) -> Toplevel {
+    let outs: Vec<u64> = std.Vec.new()
+    for o in t.outputs.view_of() {
+        outs.push(o)
+    }
+    Toplevel {
+        id: t.id, surface_id: t.surface_id, title: t.title.clone(),
+        has_title: t.has_title, app_id: t.app_id.clone(),
+        has_app_id: t.has_app_id, parent_id: t.parent_id, state: t.state,
+        outputs: outs, done_pending: t.done_pending,
+    }
+}
+
+fn per_client(mgr: Manager, move ev: Event) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    if mgr.clients.len() == 0 {
+        ev.client_id = 0
+        out.push(move ev)
+        return out
+    }
+    let i = 0u64
+    while i < mgr.clients.len() {
+        let cid = mgr.clients[i]
+        out.push(Event {
+            kind: ev.kind, toplevel_id: ev.toplevel_id, client_id: cid,
+            parent_id: ev.parent_id, output_id: ev.output_id,
+            seat_id: ev.seat_id, surface_id: ev.surface_id, state: ev.state,
+            states: clone_states(ev.states), title: ev.title.clone(),
+            app_id: ev.app_id.clone(), maximized: ev.maximized,
+            minimized: ev.minimized, fullscreen: ev.fullscreen,
+            cancelled: ev.cancelled, x: ev.x, y: ev.y,
+            width: ev.width, height: ev.height,
+        })
+        i = i + 1
+    }
+    out
+}
+
+fn clone_states(v: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.new()
+    for s in v.view_of() {
+        out.push(s)
+    }
+    out
+}
+
+fn append_all(move dst: Vec<Event>, src: Vec<Event>) -> Vec<Event> {
+    let i = 0u64
+    while i < src.len() {
+        let e = src[i]
+        dst.push(Event {
+            kind: e.kind, toplevel_id: e.toplevel_id, client_id: e.client_id,
+            parent_id: e.parent_id, output_id: e.output_id,
+            seat_id: e.seat_id, surface_id: e.surface_id, state: e.state,
+            states: clone_states(e.states), title: e.title.clone(),
+            app_id: e.app_id.clone(), maximized: e.maximized,
+            minimized: e.minimized, fullscreen: e.fullscreen,
+            cancelled: e.cancelled, x: e.x, y: e.y, width: e.width, height: e.height,
+        })
+        i = i + 1
+    }
+    dst
+}
+
+/// foreign_toplevel_manager_bind: register a client, then two loops —
+/// first a Toplevel record per existing toplevel, then details
+/// (title/app_id/outputs/state/parent) + Done per toplevel.
+pub fn bind_client(mut mgr: Manager, client_id: u64, version: u32) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if !mgr.valid {
+        return events
+    }
+    mgr.clients.push(client_id)
+    let i = 0u64
+    while i < mgr.toplevels.len() {
+        let ev = blank(EventKind.Toplevel, mgr.toplevels[i].id)
+        ev.client_id = client_id
+        ev.surface_id = mgr.toplevels[i].surface_id
+        events.push(ev)
+        i = i + 1
+    }
+    let j = 0u64
+    while j < mgr.toplevels.len() {
+        let t = mgr.toplevels[j]
+        if t.has_title {
+            let ev = blank(EventKind.Title, t.id)
+            ev.client_id = client_id
+            ev.title = t.title.clone()
+            events.push(ev)
+        }
+        if t.has_app_id {
+            let ev = blank(EventKind.AppId, t.id)
+            ev.client_id = client_id
+            ev.app_id = t.app_id.clone()
+            events.push(ev)
+        }
+        let k = 0u64
+        while k < t.outputs.len() {
+            let ev = blank(EventKind.OutputEnter, t.id)
+            ev.client_id = client_id
+            ev.output_id = t.outputs[k]
+            events.push(ev)
+            k = k + 1
+        }
+        let ev = blank(EventKind.State, t.id)
+        ev.client_id = client_id
+        ev.state = t.state
+        ev.states = protocol_states(t.state, version)
+        events.push(ev)
+        if version >= PARENT_SINCE_VERSION {
+            let ev2 = blank(EventKind.Parent, t.id)
+            ev2.client_id = client_id
+            ev2.parent_id = t.parent_id
+            events.push(ev2)
+        }
+        let ev3 = blank(EventKind.Done, t.id)
+        ev3.client_id = client_id
+        events.push(ev3)
+        j = j + 1
+    }
+    events
+}
+
+/// foreign_toplevel_manager_handle_stop: Finished + drop the client.
+pub fn stop_client(mut mgr: Manager, client_id: u64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    let kept: Vec<u64> = std.Vec.new()
+    for c in mgr.clients.view_of() {
+        if c != client_id {
+            kept.push(c)
+        }
+    }
+    if kept.len() == mgr.clients.len() {
+        return events
+    }
+    mgr.clients = kept
+    let ev = blank(EventKind.Finished, 0)
+    ev.client_id = client_id
+    events.push(ev)
+    events
+}
+
+/// wlr_foreign_toplevel_handle_v1_create: notify every bound client.
+pub fn create_toplevel(mut mgr: Manager, surface_id: u64) -> (u64, Vec<Event>) {
+    if !mgr.valid {
+        return (0, std.Vec.new())
+    }
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    mgr.toplevels.push(Toplevel {
+        id, surface_id, title: "".clone(), has_title: false,
+        app_id: "".clone(), has_app_id: false, parent_id: 0, state: 0,
+        outputs: std.Vec.new(), done_pending: false,
+    })
+    let ev = blank(EventKind.Toplevel, id)
+    ev.surface_id = surface_id
+    (id, per_client(mgr, move ev))
+}
+
+pub fn num_toplevels(mgr: Manager) -> u64 {
+    mgr.toplevels.len()
+}
+
+pub fn get_toplevel(mgr: Manager, id: u64) -> Option<Toplevel> {
+    let idx = index_of(mgr, id)
+    if idx < 0 {
+        return Option.None
+    }
+    Option.Some(clone_toplevel(mgr.toplevels[idx.to_u64()]))
+}
+
+pub fn set_title(mut mgr: Manager, id: u64, title: str) -> Vec<Event> {
+    let idx = index_of(mgr, id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    mgr.toplevels[u].title = title.clone()
+    mgr.toplevels[u].has_title = true
+    mgr.toplevels[u].done_pending = true
+    let ev = blank(EventKind.Title, id)
+    ev.title = title.clone()
+    per_client(mgr, move ev)
+}
+
+pub fn set_app_id(mut mgr: Manager, id: u64, app_id: str) -> Vec<Event> {
+    let idx = index_of(mgr, id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    mgr.toplevels[u].app_id = app_id.clone()
+    mgr.toplevels[u].has_app_id = true
+    mgr.toplevels[u].done_pending = true
+    let ev = blank(EventKind.AppId, id)
+    ev.app_id = app_id.clone()
+    per_client(mgr, move ev)
+}
+
+/// toplevel_idle_send_done: one Done if any update is pending.
+pub fn flush_done(mut mgr: Manager, id: u64) -> Vec<Event> {
+    let idx = index_of(mgr, id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    if !mgr.toplevels[u].done_pending {
+        return std.Vec.new()
+    }
+    mgr.toplevels[u].done_pending = false
+    per_client(mgr, blank(EventKind.Done, id))
+}
+
+fn set_state_bit(mut mgr: Manager, id: u64, bit: u32, on: bool) -> Vec<Event> {
+    let idx = index_of(mgr, id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    let cur = (mgr.toplevels[u].state & bit) != 0
+    if cur == on {
+        return std.Vec.new()
+    }
+    if on {
+        mgr.toplevels[u].state = mgr.toplevels[u].state | bit
+    } else {
+        mgr.toplevels[u].state = mgr.toplevels[u].state & ~bit
+    }
+    mgr.toplevels[u].done_pending = true
+    let ev = blank(EventKind.State, id)
+    ev.state = mgr.toplevels[u].state
+    ev.states = protocol_states(ev.state, mgr.version)
+    per_client(mgr, move ev)
+}
+
+pub fn set_maximized(mut mgr: Manager, id: u64, v: bool) -> Vec<Event> {
+    set_state_bit(mut mgr, id, STATE_MAXIMIZED, v)
+}
+
+pub fn set_minimized(mut mgr: Manager, id: u64, v: bool) -> Vec<Event> {
+    set_state_bit(mut mgr, id, STATE_MINIMIZED, v)
+}
+
+pub fn set_activated(mut mgr: Manager, id: u64, v: bool) -> Vec<Event> {
+    set_state_bit(mut mgr, id, STATE_ACTIVATED, v)
+}
+
+pub fn set_fullscreen(mut mgr: Manager, id: u64, v: bool) -> Vec<Event> {
+    set_state_bit(mut mgr, id, STATE_FULLSCREEN, v)
+}
+
+/// wlr_foreign_toplevel_handle_v1_output_enter: dedup by output id.
+pub fn output_enter(mut mgr: Manager, id: u64, output_id: u64) -> Vec<Event> {
+    let idx = index_of(mgr, id)
+    if idx < 0 || output_id == 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    let k = 0u64
+    while k < mgr.toplevels[u].outputs.len() {
+        if mgr.toplevels[u].outputs[k] == output_id {
+            return std.Vec.new()
+        }
+        k = k + 1
+    }
+    mgr.toplevels[u].outputs.push(output_id)
+    mgr.toplevels[u].done_pending = true
+    let ev = blank(EventKind.OutputEnter, id)
+    ev.output_id = output_id
+    per_client(mgr, move ev)
+}
+
+/// output leave (also used when an output is destroyed).
+pub fn output_leave(mut mgr: Manager, id: u64, output_id: u64) -> Vec<Event> {
+    let idx = index_of(mgr, id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    let kept: Vec<u64> = std.Vec.new()
+    for o in mgr.toplevels[u].outputs.view_of() {
+        if o != output_id {
+            kept.push(o)
+        }
+    }
+    if kept.len() == mgr.toplevels[u].outputs.len() {
+        return std.Vec.new()
+    }
+    mgr.toplevels[u].outputs = kept
+    mgr.toplevels[u].done_pending = true
+    let ev = blank(EventKind.OutputLeave, id)
+    ev.output_id = output_id
+    per_client(mgr, move ev)
+}
+
+/// wlr_foreign_toplevel_handle_v1_set_parent: only on change.
+pub fn set_parent(mut mgr: Manager, id: u64, parent_id: u64) -> Vec<Event> {
+    let idx = index_of(mgr, id)
+    if idx < 0 || mgr.toplevels[idx.to_u64()].parent_id == parent_id {
+        return std.Vec.new()
+    }
+    mgr.toplevels[idx.to_u64()].parent_id = parent_id
+    mgr.toplevels[idx.to_u64()].done_pending = true
+    let ev = blank(EventKind.Parent, id)
+    ev.parent_id = parent_id
+    per_client(mgr, move ev)
+}
+
+// --- client requests (records for the compositor) ---
+
+pub fn request_maximize(mgr: Manager, id: u64, v: bool) -> Vec<Event> {
+    if index_of(mgr, id) < 0 {
+        return std.Vec.new()
+    }
+    let ev = blank(EventKind.RequestMaximize, id)
+    ev.maximized = v
+    let out: Vec<Event> = std.Vec.new()
+    out.push(ev)
+    out
+}
+
+pub fn request_minimize(mgr: Manager, id: u64, v: bool) -> Vec<Event> {
+    if index_of(mgr, id) < 0 {
+        return std.Vec.new()
+    }
+    let ev = blank(EventKind.RequestMinimize, id)
+    ev.minimized = v
+    let out: Vec<Event> = std.Vec.new()
+    out.push(ev)
+    out
+}
+
+pub fn request_fullscreen(mgr: Manager, id: u64, v: bool, output_id: u64) -> Vec<Event> {
+    if index_of(mgr, id) < 0 {
+        return std.Vec.new()
+    }
+    let ev = blank(EventKind.RequestFullscreen, id)
+    ev.fullscreen = v
+    ev.output_id = output_id
+    let out: Vec<Event> = std.Vec.new()
+    out.push(ev)
+    out
+}
+
+/// seat_id == 0 models a missing seat_client (C returns silently).
+pub fn request_activate(mgr: Manager, id: u64, seat_id: u64) -> Vec<Event> {
+    if index_of(mgr, id) < 0 || seat_id == 0 {
+        return std.Vec.new()
+    }
+    let ev = blank(EventKind.RequestActivate, id)
+    ev.seat_id = seat_id
+    let out: Vec<Event> = std.Vec.new()
+    out.push(ev)
+    out
+}
+
+pub fn request_close(mgr: Manager, id: u64) -> Vec<Event> {
+    if index_of(mgr, id) < 0 {
+        return std.Vec.new()
+    }
+    let out: Vec<Event> = std.Vec.new()
+    out.push(blank(EventKind.RequestClose, id))
+    out
+}
+
+/// Returns (error_code, events); width/height < 0 -> ERR_INVALID_RECTANGLE.
+pub fn request_set_rectangle(mgr: Manager, id: u64, surface_id: u64, x: i32, y: i32, w: i32, h: i32) -> (i64, Vec<Event>) {
+    if index_of(mgr, id) < 0 {
+        return (0, std.Vec.new())
+    }
+    if w < 0 || h < 0 {
+        return (ERR_INVALID_RECTANGLE, std.Vec.new())
+    }
+    let ev = blank(EventKind.SetRectangle, id)
+    ev.surface_id = surface_id
+    ev.x = x
+    ev.y = y
+    ev.width = w
+    ev.height = h
+    let out: Vec<Event> = std.Vec.new()
+    out.push(ev)
+    (0, out)
+}
+
+/// wlr_foreign_toplevel_handle_v1_destroy: Closed, clear children
+/// whose parent was this toplevel (Parent(NULL) records), remove.
+pub fn destroy_toplevel(mut mgr: Manager, id: u64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if index_of(mgr, id) < 0 {
+        return events
+    }
+    events = append_all(move events, per_client(mgr, blank(EventKind.Closed, id)))
+    let i = 0u64
+    while i < mgr.toplevels.len() {
+        if mgr.toplevels[i].parent_id == id {
+            mgr.toplevels[i].parent_id = 0
+            mgr.toplevels[i].done_pending = true
+            events = append_all(move events, per_client(mgr, blank(EventKind.Parent, mgr.toplevels[i].id)))
+        }
+        i = i + 1
+    }
+    let kept: Vec<Toplevel> = std.Vec.new()
+    for t in mgr.toplevels.view_of() {
+        if t.id != id {
+            kept.push(clone_toplevel(t))
+        }
+    }
+    mgr.toplevels = kept
+    events.push(blank(EventKind.Destroyed, id))
+    events
+}
+
+/// handle_display_destroy.
+pub fn destroy_manager(mut mgr: Manager) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if !mgr.valid {
+        return events
+    }
+    mgr.valid = false
+    mgr.toplevels = std.Vec.new()
+    mgr.clients = std.Vec.new()
+    events.push(blank(EventKind.ManagerDestroyed, 0))
+    events
+}
+
+test "foreign toplevel: bind replay, state, outputs, parent, requests, destroy" {
+    let mgr = create_manager()
+    let (t1, _e) = create_toplevel(mut mgr, 10)
+    let (t2, _e2) = create_toplevel(mut mgr, 11)
+    assert t1 == 1 && t2 == 2 && num_toplevels(mgr) == 2
+    assert set_title(mut mgr, t1, "Term".clone()).len() == 1
+    assert set_app_id(mut mgr, t1, "term".clone()).len() == 1
+    // done coalescing: two updates -> one flush, second flush empty.
+    assert flush_done(mut mgr, t1).len() == 1
+    assert flush_done(mut mgr, t1).len() == 0
+    let evs = set_maximized(mut mgr, t1, true)
+    assert evs.len() == 1 && evs[0].states.len() == 1 && evs[0].states[0] == 0u32
+    assert set_maximized(mut mgr, t1, true).len() == 0
+    assert set_activated(mut mgr, t1, true).len() == 1
+    assert set_fullscreen(mut mgr, t1, true).len() == 1
+    let st = protocol_states(STATE_MAXIMIZED | STATE_ACTIVATED | STATE_FULLSCREEN, 1)
+    assert st.len() == 2 && st[1] == 2u32
+    let st3 = protocol_states(STATE_MAXIMIZED | STATE_ACTIVATED | STATE_FULLSCREEN, 3)
+    assert st3.len() == 3 && st3[2] == 3u32
+    assert output_enter(mut mgr, t1, 77).len() == 1
+    assert output_enter(mut mgr, t1, 77).len() == 0
+    assert set_parent(mut mgr, t2, t1).len() == 1
+    assert set_parent(mut mgr, t2, t1).len() == 0
+    // bind replay for a late client.
+    let replay = bind_client(mut mgr, 500, 3)
+    assert replay.len() > 5 && replay[0].kind == EventKind.Toplevel && replay[1].kind == EventKind.Toplevel
+    assert mgr.clients.len() == 1
+    // client requests.
+    let req = request_fullscreen(mgr, t1, true, 77)
+    assert req.len() == 1 && req[0].fullscreen && req[0].output_id == 77
+    assert request_activate(mgr, t1, 0).len() == 0
+    assert request_activate(mgr, t1, 9).len() == 1
+    let (err, _ev) = request_set_rectangle(mgr, t1, 10, 0, 0, -1, 10)
+    assert err == ERR_INVALID_RECTANGLE
+    let (err2, ev2) = request_set_rectangle(mgr, t1, 10, 1, 2, 30, 40)
+    assert err2 == 0 && ev2.len() == 1 && ev2[0].width == 30
+    // destroy parent clears child parent.
+    let evs3 = destroy_toplevel(mut mgr, t1)
+    assert evs3.len() >= 2 && evs3[evs3.len() - 1].kind == EventKind.Destroyed
+    assert num_toplevels(mgr) == 1
+    let child = get_toplevel(mgr, t2)
+    assert child.is_some()
+    assert output_leave(mut mgr, t2, 999).len() == 0
+    assert stop_client(mut mgr, 500).len() == 1
+    assert destroy_manager(mut mgr).len() == 1
+    assert !mgr.valid
+    let _keep = evs
+}

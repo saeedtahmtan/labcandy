@@ -1,0 +1,138 @@
+/// Converted from wlroots `types/wlr_tablet_pad.c` (+ the
+/// `wlr_tablet_pad.h` device structs): tablet pad device
+/// state, pad groups and the button/ring/strip event records.
+/// The C signals (button/ring/strip/attach_tablet) become
+/// records queued on the pad or returned to the caller.
+namespace wlood.types.wlr_tablet_pad
+
+pub const INPUT_DEVICE_TABLET_PAD: u32 = 3
+
+pub const BUTTON_RELEASED: u32 = 0
+pub const BUTTON_PRESSED: u32 = 1
+
+pub const RING_SOURCE_UNKNOWN: u32 = 0
+pub const RING_SOURCE_FINGER: u32 = 1
+pub const STRIP_SOURCE_UNKNOWN: u32 = 0
+pub const STRIP_SOURCE_FINGER: u32 = 1
+
+pub struct PadGroup {
+    pub buttons: Vec<u32>,
+    pub strips: Vec<u32>,
+    pub rings: Vec<u32>,
+    pub mode_count: u32,
+}
+
+pub fn new_group(move buttons: Vec<u32>, move strips: Vec<u32>, move rings: Vec<u32>, mode_count: u32) -> PadGroup {
+    PadGroup { buttons, strips, rings, mode_count }
+}
+
+@derive(Copy)
+pub struct ButtonEvent {
+    pub time_msec: u32,
+    pub button: u32,
+    pub state: u32,
+    pub mode: u32,
+    pub group: u32,
+}
+
+@derive(Copy)
+pub struct RingEvent {
+    pub time_msec: u32,
+    pub source: u32,
+    pub ring: u32,
+    pub position: f64,
+    pub mode: u32,
+}
+
+@derive(Copy)
+pub struct StripEvent {
+    pub time_msec: u32,
+    pub source: u32,
+    pub strip: u32,
+    pub position: f64,
+    pub mode: u32,
+}
+
+pub struct TabletPad {
+    pub id: u64,
+    pub name: str,
+    pub button_count: u32,
+    pub ring_count: u32,
+    pub strip_count: u32,
+    pub groups: Vec<PadGroup>,
+    pub paths: Vec<str>,
+    /// attach_tablet signal payload, 0 = none.
+    pub attached_tablet_id: u64,
+    pub has_attach_tablet: bool,
+    pub destroyed: bool,
+    pub button_events: Vec<ButtonEvent>,
+    pub ring_events: Vec<RingEvent>,
+    pub strip_events: Vec<StripEvent>,
+}
+
+/// wlr_tablet_pad_init.
+pub fn init_tablet_pad(id: u64, name: str, button_count: u32, ring_count: u32, strip_count: u32) -> TabletPad {
+    TabletPad {
+        id, name: name.clone(), button_count, ring_count, strip_count,
+        groups: std.Vec.new(), paths: std.Vec.new(),
+        attached_tablet_id: 0, has_attach_tablet: false,
+        destroyed: false,
+        button_events: std.Vec.new(), ring_events: std.Vec.new(),
+        strip_events: std.Vec.new(),
+    }
+}
+
+/// wlr_tablet_pad_finish: returns false (and logs in C) when
+/// groups remain, matching the C error path.
+pub fn finish_tablet_pad(mut pad: TabletPad) -> bool {
+    pad.destroyed = true
+    pad.paths = std.Vec.new()
+    pad.groups.len() == 0
+}
+
+/// wlr_tablet_pad_from_input_device (kind tag supplied by caller).
+pub fn pad_from_input_device(kind: u32) -> bool {
+    kind == INPUT_DEVICE_TABLET_PAD
+}
+
+pub fn add_group(mut pad: TabletPad, move group: PadGroup) {
+    pad.groups.push(group)
+}
+
+pub fn add_path(mut pad: TabletPad, path: str) {
+    pad.paths.push(path.clone())
+}
+
+/// attach_tablet signal -> record on the pad.
+pub fn attach_tablet(mut pad: TabletPad, tablet_id: u64) {
+    pad.attached_tablet_id = tablet_id
+    pad.has_attach_tablet = true
+}
+
+pub fn emit_button(mut pad: TabletPad, ev: ButtonEvent) {
+    pad.button_events.push(ev)
+}
+
+pub fn emit_ring(mut pad: TabletPad, ev: RingEvent) {
+    pad.ring_events.push(ev)
+}
+
+pub fn emit_strip(mut pad: TabletPad, ev: StripEvent) {
+    pad.strip_events.push(ev)
+}
+
+test "tablet pad: groups, attach and finish" {
+    let pad = init_tablet_pad(1, "Intuos Pad".clone(), 4, 1, 1)
+    let mut_pad = pad
+    let buttons: Vec<u32> = std.Vec.new()
+    buttons.push(0)
+    add_group(mut mut_pad, new_group(move buttons, std.Vec.new(), std.Vec.new(), 2))
+    assert mut_pad.groups.len() == 1
+    assert mut_pad.groups[0].mode_count == 2
+    assert !finish_tablet_pad(mut mut_pad)
+    attach_tablet(mut mut_pad, 42)
+    assert mut_pad.has_attach_tablet && mut_pad.attached_tablet_id == 42
+    emit_button(mut mut_pad, ButtonEvent { time_msec: 1, button: 0, state: BUTTON_PRESSED, mode: 0, group: 0 })
+    assert mut_pad.button_events.len() == 1
+    assert pad_from_input_device(INPUT_DEVICE_TABLET_PAD)
+}

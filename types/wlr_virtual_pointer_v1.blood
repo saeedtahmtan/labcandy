@@ -1,0 +1,378 @@
+/// Converted from wlroots `types/wlr_virtual_pointer_v1.c`
+/// (zwlr_virtual_pointer_manager_v1 v2).
+///
+/// Adaptations: wl_resources/wlr_pointer -> VirtualPointer records
+/// keyed by u64 ids (seat/output/surface are caller-supplied ids);
+/// wlr_pointer signals -> returned Event records. Axis events are
+/// buffered per pointer exactly like C (axis_valid[2] +
+/// axis_event[2]) and flushed by `frame`; axis_source stamps all
+/// pending axis slots. Protocol errors (invalid axis / axis
+/// source) become returned codes ERR_INVALID_AXIS /
+/// ERR_INVALID_AXIS_SOURCE. This protocol version has no
+/// set_cursor request (cursor surface/serial handling belongs to
+/// wl_pointer, not here), so none is invented. Suggested seat /
+/// output are carried on the NewPointer event (may be 0 = NULL).
+namespace wlood.types.wlr_virtual_pointer_v1
+
+pub const MANAGER_VERSION: u32 = 2
+pub const AXIS_VERTICAL: u32 = 0
+pub const AXIS_HORIZONTAL: u32 = 1
+pub const AXIS_SOURCE_WHEEL: u32 = 0
+pub const AXIS_SOURCE_WHEEL_TILT: u32 = 3
+pub const AXIS_DISCRETE_STEP: f64 = 120.0
+pub const ERR_INVALID_AXIS: i64 = 1
+pub const ERR_INVALID_AXIS_SOURCE: i64 = 2
+pub const BUTTON_PRESSED: u32 = 1
+pub const BUTTON_RELEASED: u32 = 0
+
+@derive(Copy, std.Eq)
+pub enum EventKind {
+    NewPointer,
+    Motion,
+    MotionAbsolute,
+    Button,
+    Axis,
+    Frame,
+    Destroyed,
+    ManagerDestroyed,
+}
+
+pub struct Event {
+    pub kind: EventKind,
+    pub pointer_id: u64,
+    pub seat_id: u64,
+    pub output_id: u64,
+    pub time_msec: u32,
+    pub button: u32,
+    pub state: u32,
+    pub axis: u32,
+    pub source: u32,
+    pub delta: f64,
+    pub delta_discrete: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+fn blank(kind: EventKind, pointer_id: u64) -> Event {
+    Event {
+        kind, pointer_id, seat_id: 0, output_id: 0, time_msec: 0,
+        button: 0, state: 0, axis: 0, source: 0, delta: 0.0,
+        delta_discrete: 0.0, dx: 0.0, dy: 0.0, x: 0.0, y: 0.0,
+    }
+}
+
+/// Pending per-axis event (C axis_event[axis] + axis_valid[axis]).
+pub struct AxisSlot {
+    pub valid: bool,
+    pub time_msec: u32,
+    pub orientation: u32,
+    pub source: u32,
+    pub delta: f64,
+    pub delta_discrete: f64,
+}
+
+fn empty_slot() -> AxisSlot {
+    AxisSlot { valid: false, time_msec: 0, orientation: 0, source: 0, delta: 0.0, delta_discrete: 0.0 }
+}
+
+pub struct VirtualPointer {
+    pub id: u64,
+    pub seat_id: u64,
+    pub output_id: u64,
+    pub name: str,
+    pub axes: Vec<AxisSlot>,
+}
+
+pub struct Manager {
+    pub valid: bool,
+    pub version: u32,
+    pub next_id: u64,
+    pub pointers: Vec<VirtualPointer>,
+}
+
+pub fn create_manager() -> Manager {
+    Manager { valid: true, version: MANAGER_VERSION, next_id: 1, pointers: std.Vec.new() }
+}
+
+fn index_of(mgr: Manager, id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.pointers.len() {
+        if mgr.pointers[i].id == id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+fn clone_slot(s: AxisSlot) -> AxisSlot {
+    AxisSlot { valid: s.valid, time_msec: s.time_msec, orientation: s.orientation, source: s.source, delta: s.delta, delta_discrete: s.delta_discrete }
+}
+
+fn clone_pointer(p: VirtualPointer) -> VirtualPointer {
+    let axes: Vec<AxisSlot> = std.Vec.new()
+    for s in p.axes.view_of() {
+        axes.push(clone_slot(s))
+    }
+    VirtualPointer { id: p.id, seat_id: p.seat_id, output_id: p.output_id, name: p.name.clone(), axes }
+}
+
+/// virtual_pointer_manager_create_virtual_pointer[_with_output]:
+/// emits the NewPointer record with suggested seat/output (0=NULL).
+pub fn create_virtual_pointer(mut mgr: Manager, seat_id: u64, output_id: u64) -> (u64, Vec<Event>) {
+    let events: Vec<Event> = std.Vec.new()
+    if !mgr.valid {
+        return (0, events)
+    }
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    let axes: Vec<AxisSlot> = std.Vec.new()
+    axes.push(empty_slot())
+    axes.push(empty_slot())
+    mgr.pointers.push(VirtualPointer { id, seat_id, output_id, name: "wlr_virtual_pointer_v1".clone(), axes })
+    let ev = blank(EventKind.NewPointer, id)
+    ev.seat_id = seat_id
+    ev.output_id = output_id
+    events.push(ev)
+    (id, events)
+}
+
+pub fn num_pointers(mgr: Manager) -> u64 {
+    mgr.pointers.len()
+}
+
+pub fn get_pointer(mgr: Manager, id: u64) -> Option<VirtualPointer> {
+    let idx = index_of(mgr, id)
+    if idx < 0 {
+        return Option.None
+    }
+    Option.Some(clone_pointer(mgr.pointers[idx.to_u64()]))
+}
+
+/// virtual_pointer_motion.
+pub fn motion(mgr: Manager, id: u64, time_msec: u32, dx: f64, dy: f64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if index_of(mgr, id) < 0 {
+        return events
+    }
+    let ev = blank(EventKind.Motion, id)
+    ev.time_msec = time_msec
+    ev.dx = dx
+    ev.dy = dy
+    events.push(ev)
+    events
+}
+
+/// virtual_pointer_motion_absolute: zero extent dropped (C);
+/// position normalized to [0,1] by extent.
+pub fn motion_absolute(mgr: Manager, id: u64, time_msec: u32, x: u32, y: u32, x_extent: u32, y_extent: u32) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if index_of(mgr, id) < 0 || x_extent == 0 || y_extent == 0 {
+        return events
+    }
+    let ev = blank(EventKind.MotionAbsolute, id)
+    ev.time_msec = time_msec
+    ev.x = x.to_f64() / x_extent.to_f64()
+    ev.y = y.to_f64() / y_extent.to_f64()
+    events.push(ev)
+    events
+}
+
+/// virtual_pointer_button: state nonzero -> pressed.
+pub fn button(mgr: Manager, id: u64, time_msec: u32, btn: u32, state: u32) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if index_of(mgr, id) < 0 {
+        return events
+    }
+    let ev = blank(EventKind.Button, id)
+    ev.time_msec = time_msec
+    ev.button = btn
+    ev.state = if state != 0 { BUTTON_PRESSED } else { BUTTON_RELEASED }
+    events.push(ev)
+    events
+}
+
+fn axis_valid(a: u32) -> bool {
+    a == AXIS_VERTICAL || a == AXIS_HORIZONTAL
+}
+
+fn slot_mut(mgr: Manager, id: u64, axis: u32) -> AxisSlot {
+    let u = index_of(mgr, id).to_u64()
+    clone_slot(mgr.pointers[u].axes[axis.to_u64()])
+}
+
+fn store_slot(mut mgr: Manager, id: u64, axis: u32, move s: AxisSlot) {
+    let u = index_of(mgr, id).to_u64()
+    mgr.pointers[u].axes[axis.to_u64()] = s
+}
+
+/// virtual_pointer_axis: buffers (does not emit) until `frame`.
+pub fn axis(mut mgr: Manager, id: u64, time_msec: u32, a: u32, value: f64) -> i64 {
+    if !axis_valid(a) {
+        return ERR_INVALID_AXIS
+    }
+    if index_of(mgr, id) < 0 {
+        return 0
+    }
+    let s = slot_mut(mgr, id, a)
+    s.valid = true
+    s.time_msec = time_msec
+    s.orientation = a
+    s.delta = value
+    store_slot(mut mgr, id, a, move s)
+    0
+}
+
+/// virtual_pointer_axis_stop: buffers a zero-delta axis event.
+pub fn axis_stop(mut mgr: Manager, id: u64, time_msec: u32, a: u32) -> i64 {
+    if !axis_valid(a) {
+        return ERR_INVALID_AXIS
+    }
+    if index_of(mgr, id) < 0 {
+        return 0
+    }
+    let s = slot_mut(mgr, id, a)
+    s.valid = true
+    s.time_msec = time_msec
+    s.orientation = a
+    s.delta = 0.0
+    s.delta_discrete = 0.0
+    store_slot(mut mgr, id, a, move s)
+    0
+}
+
+/// virtual_pointer_axis_discrete: delta_discrete = discrete * 120.
+pub fn axis_discrete(mut mgr: Manager, id: u64, time_msec: u32, a: u32, value: f64, discrete: i32) -> i64 {
+    if !axis_valid(a) {
+        return ERR_INVALID_AXIS
+    }
+    if index_of(mgr, id) < 0 {
+        return 0
+    }
+    let s = slot_mut(mgr, id, a)
+    s.valid = true
+    s.time_msec = time_msec
+    s.orientation = a
+    s.delta = value
+    s.delta_discrete = discrete.to_f64() * AXIS_DISCRETE_STEP
+    store_slot(mut mgr, id, a, move s)
+    0
+}
+
+/// virtual_pointer_axis_source: stamps both slots; > wheel_tilt
+/// is ERR_INVALID_AXIS_SOURCE.
+pub fn axis_source(mut mgr: Manager, id: u64, source: u32) -> i64 {
+    if source > AXIS_SOURCE_WHEEL_TILT {
+        return ERR_INVALID_AXIS_SOURCE
+    }
+    if index_of(mgr, id) < 0 {
+        return 0
+    }
+    let u = index_of(mgr, id).to_u64()
+    mgr.pointers[u].axes[0].source = source
+    mgr.pointers[u].axes[1].source = source
+    0
+}
+
+/// virtual_pointer_frame: emit buffered axis events (in slot
+/// order, clearing them), then a Frame record.
+pub fn frame(mut mgr: Manager, id: u64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    let idx = index_of(mgr, id)
+    if idx < 0 {
+        return events
+    }
+    let u = idx.to_u64()
+    let a = 0u64
+    while a < 2 {
+        let s = clone_slot(mgr.pointers[u].axes[a])
+        if s.valid {
+            let ev = blank(EventKind.Axis, id)
+            ev.time_msec = s.time_msec
+            ev.axis = s.orientation
+            ev.source = s.source
+            ev.delta = s.delta
+            ev.delta_discrete = s.delta_discrete
+            events.push(ev)
+        }
+        mgr.pointers[u].axes[a] = empty_slot()
+        a = a + 1
+    }
+    events.push(blank(EventKind.Frame, id))
+    events
+}
+
+/// virtual_pointer_destroy_resource / destroy.
+pub fn destroy_pointer(mut mgr: Manager, id: u64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if index_of(mgr, id) < 0 {
+        return events
+    }
+    let kept: Vec<VirtualPointer> = std.Vec.new()
+    for p in mgr.pointers.view_of() {
+        if p.id != id {
+            kept.push(clone_pointer(p))
+        }
+    }
+    mgr.pointers = kept
+    events.push(blank(EventKind.Destroyed, id))
+    events
+}
+
+/// handle_display_destroy: destroys every virtual pointer.
+pub fn destroy_manager(mut mgr: Manager) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if !mgr.valid {
+        return events
+    }
+    let i = 0u64
+    while i < mgr.pointers.len() {
+        events.push(blank(EventKind.Destroyed, mgr.pointers[i].id))
+        i = i + 1
+    }
+    mgr.valid = false
+    mgr.pointers = std.Vec.new()
+    events.push(blank(EventKind.ManagerDestroyed, 0))
+    events
+}
+
+test "virtual pointer: motion, absolute extent guard, button, axis buffering" {
+    let mgr = create_manager()
+    let (p1, evs) = create_virtual_pointer(mut mgr, 7, 0)
+    assert p1 == 1 && evs.len() == 1 && evs[0].kind == EventKind.NewPointer && evs[0].seat_id == 7
+    let (p2, evs2) = create_virtual_pointer(mut mgr, 0, 9)
+    assert p2 == 2 && evs2[0].output_id == 9
+    assert num_pointers(mgr) == 2
+    let m = motion(mgr, p1, 100, 3.5, -1.0)
+    assert m.len() == 1 && m[0].dx == 3.5 && m[0].dy == -1.0 && m[0].time_msec == 100
+    assert motion(mgr, 999, 100, 1.0, 1.0).len() == 0
+    assert motion_absolute(mgr, p1, 101, 50, 25, 0, 100).len() == 0
+    let ma = motion_absolute(mgr, p1, 101, 50, 25, 100, 100)
+    assert ma.len() == 1 && ma[0].x == 0.5 && ma[0].y == 0.25
+    let b = button(mgr, p1, 102, 272, 1)
+    assert b.len() == 1 && b[0].state == BUTTON_PRESSED && b[0].button == 272
+    let b2 = button(mgr, p1, 103, 272, 0)
+    assert b2.len() == 1 && b2[0].state == BUTTON_RELEASED
+    // axis: invalid axis/source codes, buffering until frame.
+    assert axis(mut mgr, p1, 104, 5, 10.0) == ERR_INVALID_AXIS
+    assert axis_source(mut mgr, p1, 9) == ERR_INVALID_AXIS_SOURCE
+    assert axis_source(mut mgr, p1, AXIS_SOURCE_WHEEL) == 0
+    assert axis(mut mgr, p1, 105, AXIS_VERTICAL, 4.5) == 0
+    assert axis_discrete(mut mgr, p1, 106, AXIS_HORIZONTAL, 2.0, -3) == 0
+    let fr = frame(mut mgr, p1)
+    assert fr.len() == 3 && fr[0].kind == EventKind.Axis && fr[0].axis == 0 && fr[0].delta == 4.5
+    assert fr[1].kind == EventKind.Axis && fr[1].delta_discrete == -360.0 && fr[1].source == 0
+    assert fr[2].kind == EventKind.Frame
+    // frame with nothing buffered emits only Frame.
+    assert frame(mut mgr, p1).len() == 1
+    assert axis_stop(mut mgr, p1, 107, AXIS_VERTICAL) == 0
+    let fr2 = frame(mut mgr, p1)
+    assert fr2.len() == 2 && fr2[0].delta == 0.0
+    assert destroy_pointer(mut mgr, p1).len() == 1
+    assert num_pointers(mgr) == 1
+    assert motion(mgr, p1, 1, 1.0, 1.0).len() == 0
+    let gone = destroy_manager(mut mgr)
+    assert gone.len() == 2 && !mgr.valid && num_pointers(mgr) == 0
+}

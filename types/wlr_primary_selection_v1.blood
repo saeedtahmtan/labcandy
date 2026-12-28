@@ -1,0 +1,423 @@
+/// Converted from wlroots `types/wlr_primary_selection_v1.c`:
+/// the primary-selection-unstable-v1 protocol on top of the
+/// core `wlr_primary_selection` state machine (sources, serial
+/// validation, replacement).
+///
+/// Adaptations: wl_resources -> records (device resources,
+/// offers, client sources) in the manager; seat keyboard
+/// focus -> an explicit focused client id per device;
+/// data_offer/selection/cancelled/send wire events ->
+/// returned `SelectionEvent` records; receive closes the fd
+/// when there is no live source (recorded as EV_FD_CLOSED).
+/// Per the porting spec, `source.offer` after the source was
+/// committed via set_selection is rejected with ERR_FINALIZED
+/// (C only logs and still appends; see PORTING notes).
+namespace wlood.types.wlr_primary_selection_v1
+
+pub const DEVICE_MANAGER_VERSION: u64 = 1
+
+pub const EV_DATA_OFFER: u32 = 1
+pub const EV_OFFER_MIME: u32 = 2
+pub const EV_SELECTION: u32 = 3
+pub const EV_SELECTION_NULL: u32 = 4
+pub const EV_SOURCE_SEND: u32 = 5
+pub const EV_SOURCE_CANCELLED: u32 = 6
+pub const EV_FD_CLOSED: u32 = 7
+pub const EV_OFFER_DESTROYED: u32 = 8
+
+pub const OK: u32 = 0
+pub const ERR_FINALIZED: u32 = 1
+pub const ERR_DUPLICATE: u32 = 2
+pub const ERR_INERT: u32 = 3
+
+pub struct SelectionEvent {
+    pub kind: u32,
+    pub device_resource_id: u64,
+    pub offer_id: u64,
+    pub client_id: u64,
+    pub source_idx: i64,
+    pub mime_type: str,
+    pub fd_id: u64,
+}
+
+fn blank_event(kind: u32) -> SelectionEvent {
+    SelectionEvent { kind, device_resource_id: 0, offer_id: 0, client_id: 0, source_idx: -1, mime_type: "".clone(), fd_id: 0 }
+}
+
+pub fn clone_selection_event(e: SelectionEvent) -> SelectionEvent {
+    SelectionEvent { kind: e.kind, device_resource_id: e.device_resource_id, offer_id: e.offer_id, client_id: e.client_id, source_idx: e.source_idx, mime_type: e.mime_type.clone(), fd_id: e.fd_id }
+}
+
+/// client_data_source: a core PrimarySource plus its client.
+pub struct ClientSource {
+    pub core_idx: u64,
+    pub client_id: u64,
+    pub finalized: bool,
+    pub inert: bool,
+    pub cancelled_sent: bool,
+}
+
+pub struct Offer {
+    pub id: u64,
+    pub seat_id: u64,
+    pub client_id: u64,
+    pub source_core_idx: i64,
+    pub mime_types: Vec<str>,
+    pub destroyed: bool,
+}
+
+pub struct DeviceResource {
+    pub id: u64,
+    pub client_id: u64,
+    pub inert: bool,
+}
+
+pub struct Device {
+    pub seat_id: u64,
+    pub resources: Vec<DeviceResource>,
+    pub offer_ids: Vec<u64>,
+    /// seat keyboard focused client, 0 = none.
+    pub focused_client_id: u64,
+    pub destroyed: bool,
+}
+
+pub struct Manager {
+    pub core: wlood.types.wlr_primary_selection.PrimarySelectionManager,
+    pub devices: Vec<Device>,
+    pub sources: Vec<ClientSource>,
+    pub offers: Vec<Offer>,
+    pub valid: bool,
+    pub next_id: u64,
+}
+
+/// wlr_primary_selection_v1_device_manager_create (minus global).
+pub fn create_manager() -> Manager {
+    Manager {
+        core: wlood.types.wlr_primary_selection.new_manager(),
+        devices: std.Vec.new(), sources: std.Vec.new(), offers: std.Vec.new(),
+        valid: true, next_id: 1,
+    }
+}
+
+fn alloc_id(mut mgr: Manager) -> u64 {
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    id
+}
+
+pub fn device_index(mgr: Manager, seat_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.devices.len() {
+        if mgr.devices[i].seat_id == seat_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+/// get_or_create_device.
+pub fn get_or_create_device(mut mgr: Manager, seat_id: u64) -> u64 {
+    let found = device_index(mgr, seat_id)
+    if found >= 0 {
+        return found.to_u64()
+    }
+    let at = mgr.devices.len()
+    mgr.devices.push(Device {
+        seat_id, resources: std.Vec.new(), offer_ids: std.Vec.new(),
+        focused_client_id: 0, destroyed: false,
+    })
+    // Keep the core seat registered alongside the device.
+    let _core_seat = wlood.types.wlr_primary_selection.seat_index(mut mgr.core, seat_id)
+    at
+}
+
+/// device_manager create_source.
+pub fn create_source(mut mgr: Manager, client_id: u64) -> u64 {
+    let core_idx = wlood.types.wlr_primary_selection.create_source(mut mgr.core, std.Vec.new())
+    let at = mgr.sources.len()
+    mgr.sources.push(ClientSource { core_idx, client_id, finalized: false, inert: false, cancelled_sent: false })
+    at
+}
+
+/// source_handle_offer: ERR_FINALIZED after set_selection,
+/// ERR_DUPLICATE for an already-offered mime, ERR_INERT when
+/// the source resource is gone.
+pub fn source_offer(mut mgr: Manager, src_idx: u64, mime_type: str) -> u32 {
+    if mgr.sources[src_idx].inert {
+        return ERR_INERT
+    }
+    if mgr.sources[src_idx].finalized {
+        return ERR_FINALIZED
+    }
+    let core_idx = mgr.sources[src_idx].core_idx
+    let i = 0u64
+    while i < mgr.core.sources[core_idx].mime_types.len() {
+        if mgr.core.sources[core_idx].mime_types[i] == mime_type {
+            return ERR_DUPLICATE
+        }
+        i = i + 1
+    }
+    mgr.core.sources[core_idx].mime_types.push(mime_type.clone())
+    OK
+}
+
+/// create_offer: data_offer + mime offers + selection for one
+/// device resource. Returns the offer index (in mgr.offers).
+fn create_offer(mut mgr: Manager, dev_idx: u64, res: DeviceResource, source_core_idx: i64) -> (u64, Vec<SelectionEvent>) {
+    let events: Vec<SelectionEvent> = std.Vec.new()
+    let id = alloc_id(mut mgr)
+    let seat_id = mgr.devices[dev_idx].seat_id
+    let mimes: Vec<str> = std.Vec.new()
+    if source_core_idx >= 0 {
+        let i = 0u64
+        while i < mgr.core.sources[source_core_idx.to_u64()].mime_types.len() {
+            mimes.push(mgr.core.sources[source_core_idx.to_u64()].mime_types[i].clone())
+            i = i + 1
+        }
+    }
+    let at = mgr.offers.len()
+    mgr.offers.push(Offer { id, seat_id, client_id: res.client_id, source_core_idx, mime_types: mimes, destroyed: false })
+    mgr.devices[dev_idx].offer_ids.push(id)
+    events.push(SelectionEvent { kind: EV_DATA_OFFER, device_resource_id: res.id, offer_id: id, client_id: res.client_id, source_idx: source_core_idx, mime_type: "".clone(), fd_id: 0 })
+    let j = 0u64
+    while j < mgr.offers[at].mime_types.len() {
+        events.push(SelectionEvent { kind: EV_OFFER_MIME, device_resource_id: res.id, offer_id: id, client_id: res.client_id, source_idx: source_core_idx, mime_type: mgr.offers[at].mime_types[j].clone(), fd_id: 0 })
+        j = j + 1
+    }
+    events.push(SelectionEvent { kind: EV_SELECTION, device_resource_id: res.id, offer_id: id, client_id: res.client_id, source_idx: source_core_idx, mime_type: "".clone(), fd_id: 0 })
+    (at, events)
+}
+
+/// device_resource_send_selection: offer when a source exists,
+/// null selection otherwise.
+fn send_selection_to_resource(mut mgr: Manager, dev_idx: u64, res: DeviceResource) -> Vec<SelectionEvent> {
+    let seat_id = mgr.devices[dev_idx].seat_id
+    let core_seat = wlood.types.wlr_primary_selection.seat_index(mut mgr.core, seat_id)
+    let src = mgr.core.seats[core_seat].source_idx
+    if src >= 0 {
+        let r = create_offer(mut mgr, dev_idx, res, src)
+        return r.1
+    }
+    let events: Vec<SelectionEvent> = std.Vec.new()
+    events.push(SelectionEvent { kind: EV_SELECTION_NULL, device_resource_id: res.id, offer_id: 0, client_id: res.client_id, source_idx: -1, mime_type: "".clone(), fd_id: 0 })
+    events
+}
+
+/// device_send_selection: only the focused client's resources.
+fn device_send_selection(mut mgr: Manager, dev_idx: u64) -> Vec<SelectionEvent> {
+    let events: Vec<SelectionEvent> = std.Vec.new()
+    let focused = mgr.devices[dev_idx].focused_client_id
+    if focused == 0 {
+        return events
+    }
+    let i = 0u64
+    while i < mgr.devices[dev_idx].resources.len() {
+        let res = mgr.devices[dev_idx].resources[i]
+        if !res.inert && res.client_id == focused {
+            let more = send_selection_to_resource(mut mgr, dev_idx, res)
+            let j = 0u64
+            while j < more.len() {
+                events.push(clone_selection_event(more[j]))
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    events
+}
+
+fn offer_index_by_id(mgr: Manager, offer_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.offers.len() {
+        if mgr.offers[i].id == offer_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+/// destroy_offer + seat_set_primary_selection handler part 1:
+/// make every live offer of the device inert.
+fn destroy_device_offers(mut mgr: Manager, dev_idx: u64) -> Vec<SelectionEvent> {
+    let events: Vec<SelectionEvent> = std.Vec.new()
+    let i = 0u64
+    while i < mgr.devices[dev_idx].offer_ids.len() {
+        let oid = mgr.devices[dev_idx].offer_ids[i]
+        let oi = offer_index_by_id(mgr, oid)
+        if oi >= 0 {
+            let o_destroyed = mgr.offers[oi.to_u64()].destroyed
+            let o_client = mgr.offers[oi.to_u64()].client_id
+            let o_src = mgr.offers[oi.to_u64()].source_core_idx
+            if !o_destroyed {
+                mgr.offers[oi.to_u64()].destroyed = true
+                events.push(SelectionEvent { kind: EV_OFFER_DESTROYED, device_resource_id: 0, offer_id: oid, client_id: o_client, source_idx: o_src, mime_type: "".clone(), fd_id: 0 })
+            }
+        }
+        i = i + 1
+    }
+    events
+}
+
+/// device_manager get_device: registers a resource; if this
+/// client already holds keyboard focus it immediately gets the
+/// current selection. Returns (resource id, events).
+pub fn get_device(mut mgr: Manager, seat_id: u64, client_id: u64) -> (u64, Vec<SelectionEvent>) {
+    let dev_idx = get_or_create_device(mut mgr, seat_id)
+    let id = alloc_id(mut mgr)
+    let res = DeviceResource { id, client_id, inert: false }
+    mgr.devices[dev_idx].resources.push(DeviceResource { id, client_id, inert: false })
+    let focused = mgr.devices[dev_idx].focused_client_id
+    if focused == client_id && focused != 0 {
+        let events = send_selection_to_resource(mut mgr, dev_idx, res)
+        return (id, events)
+    }
+    (id, std.Vec.new())
+}
+
+/// Seat keyboard focus change: re-send selection to the new
+/// focused client's devices.
+pub fn set_keyboard_focus(mut mgr: Manager, seat_id: u64, client_id: u64) -> Vec<SelectionEvent> {
+    let dev_idx = get_or_create_device(mut mgr, seat_id)
+    mgr.devices[dev_idx].focused_client_id = client_id
+    device_send_selection(mut mgr, dev_idx)
+}
+
+/// device_handle_set_selection. `source_idx` is an index into
+/// mgr.sources, or -1 for a null source. accepted=false when
+/// the seat-client check or serial validation fails.
+pub fn set_selection(mut mgr: Manager, seat_id: u64, client_id: u64, source_idx: i64, serial: u32, serial_valid: bool, seat_client_exists: bool) -> (bool, Vec<SelectionEvent>) {
+    let events: Vec<SelectionEvent> = std.Vec.new()
+    if !seat_client_exists {
+        return (false, events)
+    }
+    let dev_idx = get_or_create_device(mut mgr, seat_id)
+    let core_seat = wlood.types.wlr_primary_selection.seat_index(mut mgr.core, seat_id)
+    let core_src: i64 = -1
+    if source_idx >= 0 {
+        if mgr.sources[source_idx.to_u64()].inert {
+            return (false, events)
+        }
+        mgr.sources[source_idx.to_u64()].finalized = true
+        core_src = mgr.sources[source_idx.to_u64()].core_idx.to_i64()
+    }
+    if !wlood.types.wlr_primary_selection.request_set_primary(mgr.core, core_seat, serial, serial_valid) {
+        return (false, events)
+    }
+    wlood.types.wlr_primary_selection.set_primary(mut mgr.core, core_seat, core_src, serial)
+    let _ = client_id
+    // seat_set_primary_selection: destroy old offers, re-send.
+    let destroyed = destroy_device_offers(mut mgr, dev_idx)
+    let i = 0u64
+    while i < destroyed.len() {
+        events.push(clone_selection_event(destroyed[i]))
+        i = i + 1
+    }
+    let sent = device_send_selection(mut mgr, dev_idx)
+    let j = 0u64
+    while j < sent.len() {
+        events.push(clone_selection_event(sent[j]))
+        j = j + 1
+    }
+    (true, events)
+}
+
+/// offer_handle_receive: forwards to the current source send;
+/// with no live source/focused offer the fd is closed.
+pub fn offer_receive(mut mgr: Manager, offer_idx: u64, mime_type: str, fd_id: u64) -> Vec<SelectionEvent> {
+    let events: Vec<SelectionEvent> = std.Vec.new()
+    let offer = mgr.offers[offer_idx]
+    if offer.destroyed || offer.source_core_idx < 0 {
+        events.push(SelectionEvent { kind: EV_FD_CLOSED, device_resource_id: 0, offer_id: offer.id, client_id: offer.client_id, source_idx: -1, mime_type: mime_type.clone(), fd_id })
+        return events
+    }
+    let src = offer.source_core_idx.to_u64()
+    if mgr.core.sources[src].destroyed {
+        events.push(SelectionEvent { kind: EV_FD_CLOSED, device_resource_id: 0, offer_id: offer.id, client_id: offer.client_id, source_idx: offer.source_core_idx, mime_type: mime_type.clone(), fd_id })
+        return events
+    }
+    wlood.types.wlr_primary_selection.source_send(mut mgr.core, src, mime_type.clone(), fd_id)
+    events.push(SelectionEvent { kind: EV_SOURCE_SEND, device_resource_id: 0, offer_id: offer.id, client_id: offer.client_id, source_idx: offer.source_core_idx, mime_type: mime_type.clone(), fd_id })
+    events
+}
+
+/// client_source_destroy: cancelled + inert, core source
+/// destroyed, seat selection cleared if it pointed here.
+pub fn on_client_source_destroyed(mut mgr: Manager, src_idx: u64) -> Vec<SelectionEvent> {
+    let events: Vec<SelectionEvent> = std.Vec.new()
+    if mgr.sources[src_idx].inert {
+        return events
+    }
+    mgr.sources[src_idx].inert = true
+    mgr.sources[src_idx].cancelled_sent = true
+    let core_idx = mgr.sources[src_idx].core_idx
+    mgr.core.sources[core_idx].destroyed = true
+    let client_id = mgr.sources[src_idx].client_id
+    events.push(SelectionEvent { kind: EV_SOURCE_CANCELLED, device_resource_id: 0, offer_id: 0, client_id: client_id, source_idx: core_idx.to_i64(), mime_type: "".clone(), fd_id: 0 })
+    let i = 0u64
+    while i < mgr.core.seats.len() {
+        if mgr.core.seats[i].source_idx == core_idx.to_i64() {
+            wlood.types.wlr_primary_selection.on_source_destroyed(mut mgr.core, i, core_idx.to_i64())
+        }
+        i = i + 1
+    }
+    events
+}
+
+/// device_destroy / seat destroy: offers + resources inert.
+pub fn destroy_device(mut mgr: Manager, seat_id: u64) {
+    let di = device_index(mgr, seat_id)
+    if di < 0 {
+        return
+    }
+    let dev_idx = di.to_u64()
+    let _gone = destroy_device_offers(mut mgr, dev_idx)
+    let i = 0u64
+    while i < mgr.devices[dev_idx].resources.len() {
+        mgr.devices[dev_idx].resources[i].inert = true
+        i = i + 1
+    }
+    mgr.devices[dev_idx].destroyed = true
+    mgr.devices[dev_idx].focused_client_id = 0
+}
+
+/// display destroy: all devices gone.
+pub fn destroy_manager(mut mgr: Manager) {
+    let i = 0u64
+    while i < mgr.devices.len() {
+        mgr.devices[i].destroyed = true
+        i = i + 1
+    }
+    mgr.valid = false
+}
+
+test "primary selection v1: offer flow, finalize gate, cancel" {
+    let mgr = create_manager()
+    let mut_mgr = mgr
+    let focused_events = set_keyboard_focus(mut mut_mgr, 10, 7)
+    assert focused_events.len() == 0
+    let src = create_source(mut mut_mgr, 7)
+    assert source_offer(mut mut_mgr, src, "text/plain".clone()) == OK
+    assert source_offer(mut mut_mgr, src, "text/plain".clone()) == ERR_DUPLICATE
+    let (res_id, gev) = get_device(mut mut_mgr, 10, 7)
+    assert res_id > 0 && gev.len() == 1 && gev[0].kind == EV_SELECTION_NULL
+    let (ok, evs) = set_selection(mut mut_mgr, 10, 7, src.to_i64(), 10, true, true)
+    assert ok
+    // data_offer + one mime + selection for the focused client
+    assert evs.len() == 3
+    assert evs[1].kind == EV_OFFER_MIME && evs[1].mime_type == "text/plain"
+    assert source_offer(mut mut_mgr, src, "text/html".clone()) == ERR_FINALIZED
+    let offer_idx = mut_mgr.offers.len() - 1
+    let recv = offer_receive(mut mut_mgr, offer_idx, "text/plain".clone(), 42)
+    assert recv.len() == 1 && recv[0].kind == EV_SOURCE_SEND && recv[0].fd_id == 42
+    assert mut_mgr.core.sources[mut_mgr.sources[src].core_idx].send_requests.len() == 1
+    let (ok_bad, _eb) = set_selection(mut mut_mgr, 10, 7, -1, 9, true, true)
+    assert !ok_bad
+    let cancelled = on_client_source_destroyed(mut mut_mgr, src)
+    assert cancelled.len() == 1 && cancelled[0].kind == EV_SOURCE_CANCELLED
+    assert source_offer(mut mut_mgr, src, "x".clone()) == ERR_INERT
+    // Source cleared on destroy: serial validation no longer gates.
+    let (ok2, _e2) = set_selection(mut mut_mgr, 10, 7, -1, 5, true, true)
+    assert ok2
+}

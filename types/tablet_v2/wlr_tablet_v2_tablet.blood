@@ -1,0 +1,151 @@
+/// Converted from wlroots `types/tablet_v2/wlr_tablet_v2_tablet.c`:
+/// zwp_tablet_v2 objects per seat client for one tablet
+/// device (name/id/paths/done on creation, removed on device
+/// destroy).
+///
+/// Adaptations: wl_resources -> `TabletClient` records owned
+/// by the `TabletV2Tablet`; the seat-client fan-out in C
+/// (`add_tablet_client` for every seat client) is the
+/// caller's loop over seat client ids, feeding
+/// `add_tablet_client` here. Client identity is a u64 id.
+namespace wlood.types.tablet_v2.wlr_tablet_v2_tablet
+
+pub const EV_REMOVED: u32 = 1
+
+pub struct TabletClient {
+    pub id: u64,
+    pub client_id: u64,
+    pub seat_client_id: u64,
+    pub name: str,
+    pub has_name: bool,
+    pub usb_vendor_id: u32,
+    pub usb_product_id: u32,
+    pub has_id: bool,
+    pub paths: Vec<str>,
+    pub destroyed: bool,
+    pub removed_sent: bool,
+}
+
+pub struct TabletV2Tablet {
+    pub id: u64,
+    pub seat_id: u64,
+    pub tablet_id: u64,
+    pub name: str,
+    pub usb_vendor_id: u32,
+    pub usb_product_id: u32,
+    pub paths: Vec<str>,
+    pub clients: Vec<TabletClient>,
+    /// Index into clients, -1 = none (C current_client).
+    pub current_client_idx: i64,
+    pub destroyed: bool,
+    pub next_client_id: u64,
+}
+
+fn paths_copy(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = std.Vec.new()
+    let i = 0u64
+    while i < src.len() {
+        out.push(src[i].clone())
+        i = i + 1
+    }
+    out
+}
+
+/// wlr_tablet_create: snapshot the device identity from the
+/// seat-side `wlr_tablet_tool.Tablet` record.
+pub fn create_tablet(id: u64, seat_id: u64, device: wlood.types.wlr_tablet_tool.Tablet) -> TabletV2Tablet {
+    TabletV2Tablet {
+        id, seat_id, tablet_id: device.id,
+        name: device.name.clone(),
+        usb_vendor_id: device.usb_vendor_id,
+        usb_product_id: device.usb_product_id,
+        paths: paths_copy(device.paths),
+        clients: std.Vec.new(),
+        current_client_idx: -1,
+        destroyed: false,
+        next_client_id: 1,
+    }
+}
+
+/// add_tablet_client: returns the new client index, or -1
+/// after the tablet was destroyed.
+pub fn add_tablet_client(mut tablet: TabletV2Tablet, seat_client_id: u64, client_id: u64) -> i64 {
+    if tablet.destroyed {
+        return -1i64
+    }
+    let id = tablet.next_client_id
+    tablet.next_client_id = id + 1
+    let at = tablet.clients.len()
+    tablet.clients.push(TabletClient {
+        id, client_id, seat_client_id,
+        name: tablet.name.clone(),
+        has_name: tablet.name.len() > 0,
+        usb_vendor_id: tablet.usb_vendor_id,
+        usb_product_id: tablet.usb_product_id,
+        has_id: tablet.usb_vendor_id != 0,
+        paths: paths_copy(tablet.paths),
+        destroyed: false, removed_sent: false,
+    })
+    at.to_i64()
+}
+
+pub fn client_index_by_client_id(tablet: TabletV2Tablet, client_id: u64) -> i64 {
+    let i = 0u64
+    while i < tablet.clients.len() {
+        if tablet.clients[i].client_id == client_id && !tablet.clients[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+/// destroy_tablet_v2 for one client record.
+pub fn destroy_tablet_client(mut tablet: TabletV2Tablet, client_idx: u64) {
+    if tablet.clients[client_idx].destroyed {
+        return
+    }
+    tablet.clients[client_idx].destroyed = true
+    if tablet.current_client_idx == client_idx.to_i64() {
+        tablet.current_client_idx = -1
+    }
+}
+
+/// handle_wlr_tablet_destroy: removed to every live client;
+/// returns the client indices that were sent `removed`.
+pub fn destroy_tablet(mut tablet: TabletV2Tablet) -> Vec<u64> {
+    let removed: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < tablet.clients.len() {
+        if !tablet.clients[i].destroyed {
+            tablet.clients[i].removed_sent = true
+            removed.push(i)
+        }
+        i = i + 1
+    }
+    tablet.destroyed = true
+    tablet.current_client_idx = -1
+    removed
+}
+
+test "tablet v2 tablet: client fan-out and removed" {
+    let dev = wlood.types.wlr_tablet_tool.init_tablet(5, "Wacom".clone())
+    dev.usb_vendor_id = 0x56a
+    dev.usb_product_id = 0x123
+    wlood.types.wlr_tablet_tool.add_path(mut dev, "/dev/hidraw0".clone())
+    let tablet = create_tablet(1, 10, dev)
+    let mut_tablet = tablet
+    let a = add_tablet_client(mut mut_tablet, 100, 7)
+    let b = add_tablet_client(mut mut_tablet, 101, 8)
+    assert a == 0 && b == 1
+    assert mut_tablet.clients[0].has_id && mut_tablet.clients[0].usb_vendor_id == 0x56a
+    assert mut_tablet.clients[0].paths.len() == 1
+    assert client_index_by_client_id(mut_tablet, 8) == 1
+    mut_tablet.current_client_idx = 0
+    destroy_tablet_client(mut mut_tablet, 0)
+    assert mut_tablet.current_client_idx == -1
+    let removed = destroy_tablet(mut mut_tablet)
+    assert removed.len() == 1 && removed[0] == 1
+    assert mut_tablet.clients[1].removed_sent
+    assert add_tablet_client(mut mut_tablet, 102, 9) == -1
+}

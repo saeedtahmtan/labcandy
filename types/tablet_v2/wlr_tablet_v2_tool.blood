@@ -1,0 +1,744 @@
+/// Converted from wlroots `types/tablet_v2/wlr_tablet_v2_tool.c`:
+/// zwp_tablet_tool_v2 objects: tool-added fan-out (hardware
+/// serial/id, type, capabilities), proximity in/out, tip
+/// down/up, motion/pressure/distance/tilt/rotation/slider/
+/// wheel, pressed-button set with serials, idle frame
+/// batching, set_cursor events, and the default/implicit/
+/// custom grab dispatch.
+///
+/// Adaptations: wl_resources/clients/surfaces -> u64 ids in
+/// `ToolClient` records; `wlr_seat_client_next_serial` is a
+/// caller-supplied serial argument; wire events -> `ToolEvent`
+/// records queued per client (frame events appended by
+/// `flush_frames`, mirroring the C idle frame source);
+/// grab vtables -> a `GrabKind` tag: events for a custom grab
+/// are returned in the tool's `grab_events` queue instead of
+/// invoking a callback, implicit-grab behaviour is real.
+namespace wlood.types.tablet_v2.wlr_tablet_v2_tool
+
+pub const TOOL_BUTTONS_CAP: u64 = 16
+
+pub const CAP_TILT: u32 = 1
+pub const CAP_PRESSURE: u32 = 2
+pub const CAP_DISTANCE: u32 = 3
+pub const CAP_ROTATION: u32 = 4
+pub const CAP_SLIDER: u32 = 5
+pub const CAP_WHEEL: u32 = 6
+
+pub const BUTTON_RELEASED: u32 = 0
+pub const BUTTON_PRESSED: u32 = 1
+
+pub const EV_PROXIMITY_IN: u32 = 1
+pub const EV_PROXIMITY_OUT: u32 = 2
+pub const EV_DOWN: u32 = 3
+pub const EV_UP: u32 = 4
+pub const EV_MOTION: u32 = 5
+pub const EV_PRESSURE: u32 = 6
+pub const EV_DISTANCE: u32 = 7
+pub const EV_TILT: u32 = 8
+pub const EV_ROTATION: u32 = 9
+pub const EV_SLIDER: u32 = 10
+pub const EV_WHEEL: u32 = 11
+pub const EV_BUTTON: u32 = 12
+pub const EV_FRAME: u32 = 13
+pub const EV_REMOVED: u32 = 14
+
+@derive(Copy)
+pub struct ToolEvent {
+    pub kind: u32,
+    pub serial: u32,
+    pub button: u32,
+    pub state: u32,
+    pub x: f64,
+    pub y: f64,
+    pub value: f64,
+    pub clicks: i64,
+    pub time_msec: u32,
+    pub surface_id: u64,
+    pub tablet_client_id: u64,
+}
+
+fn blank(kind: u32) -> ToolEvent {
+    ToolEvent { kind, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+}
+
+@derive(Copy)
+pub struct CursorEvent {
+    pub surface_id: u64,
+    pub serial: u32,
+    pub hotspot_x: i64,
+    pub hotspot_y: i64,
+    pub seat_client_id: u64,
+}
+
+@derive(Copy, std.Eq)
+pub enum GrabKind {
+    Default,
+    Implicit,
+    Custom,
+}
+
+pub struct ToolClient {
+    pub id: u64,
+    pub client_id: u64,
+    pub seat_client_id: u64,
+    pub hardware_serial_hi: u32,
+    pub hardware_serial_lo: u32,
+    pub has_hardware_serial: bool,
+    pub hardware_wacom_hi: u32,
+    pub hardware_wacom_lo: u32,
+    pub has_hardware_wacom: bool,
+    pub protocol_type: i64,
+    pub capabilities: Vec<u32>,
+    pub destroyed: bool,
+    pub removed_sent: bool,
+    pub frame_pending: bool,
+    pub events: Vec<ToolEvent>,
+}
+
+pub struct TabletToolV2 {
+    pub id: u64,
+    pub seat_id: u64,
+    pub tool_id: u64,
+    pub clients: Vec<ToolClient>,
+    pub current_client_idx: i64,
+    pub focused_surface_id: u64,
+    pub proximity_serial: u32,
+    pub is_down: bool,
+    pub down_serial: u32,
+    pub pressed_buttons: Vec<u32>,
+    pub pressed_serials: Vec<u32>,
+    pub grab_kind: GrabKind,
+    pub grab_id: u64,
+    pub implicit_original_surface: u64,
+    pub implicit_focused_surface: u64,
+    pub implicit_released: bool,
+    pub destroyed: bool,
+    pub next_client_id: u64,
+    pub cursor_events: Vec<CursorEvent>,
+    pub grab_events: Vec<ToolEvent>,
+}
+
+/// zwp_tablet_tool_v2 type for a wlr tool type; totem (and any
+/// unknown) is unsupported in v2 (C returns NULL from create).
+pub fn protocol_type_supported(t: wlood.types.wlr_tablet_tool.ToolType) -> bool {
+    wlood.types.wlr_tablet_tool.tool_type_to_protocol(t) >= 0
+}
+
+/// Direct constructor (no supported-type gate).
+pub fn new_tool(id: u64, seat_id: u64, tool: wlood.types.wlr_tablet_tool.TabletTool) -> TabletToolV2 {
+    TabletToolV2 {
+        id, seat_id, tool_id: tool.id,
+        clients: std.Vec.new(), current_client_idx: -1,
+        focused_surface_id: 0, proximity_serial: 0,
+        is_down: false, down_serial: 0,
+        pressed_buttons: std.Vec.new(), pressed_serials: std.Vec.new(),
+        grab_kind: GrabKind.Default, grab_id: 0,
+        implicit_original_surface: 0, implicit_focused_surface: 0,
+        implicit_released: false,
+        destroyed: false, next_client_id: 1,
+        cursor_events: std.Vec.new(), grab_events: std.Vec.new(),
+    }
+}
+
+/// wlr_tablet_tool_create. Returns None for unsupported types.
+pub fn create_tool(id: u64, seat_id: u64, tool: wlood.types.wlr_tablet_tool.TabletTool) -> Option<TabletToolV2> {
+    if !protocol_type_supported(tool.tool_type) {
+        return Option<TabletToolV2>.None
+    }
+    let device_tool = tool
+    Option<TabletToolV2>.Some(new_tool(id, seat_id, device_tool))
+}
+
+fn capabilities_of(tool: wlood.types.wlr_tablet_tool.TabletTool) -> Vec<u32> {
+    let caps: Vec<u32> = std.Vec.new()
+    if tool.tilt {
+        caps.push(CAP_TILT)
+    }
+    if tool.pressure {
+        caps.push(CAP_PRESSURE)
+    }
+    if tool.distance {
+        caps.push(CAP_DISTANCE)
+    }
+    if tool.rotation {
+        caps.push(CAP_ROTATION)
+    }
+    if tool.slider {
+        caps.push(CAP_SLIDER)
+    }
+    if tool.wheel {
+        caps.push(CAP_WHEEL)
+    }
+    caps
+}
+
+/// add_tablet_tool_client: snapshot of the tool identity the
+/// C sends on creation. Returns the client index or -1.
+pub fn add_tool_client(mut toolv2: TabletToolV2, device_tool: wlood.types.wlr_tablet_tool.TabletTool, seat_client_id: u64, client_id: u64) -> i64 {
+    if toolv2.destroyed {
+        return -1i64
+    }
+    let id = toolv2.next_client_id
+    toolv2.next_client_id = id + 1
+    let at = toolv2.clients.len()
+    toolv2.clients.push(ToolClient {
+        id, client_id, seat_client_id,
+        hardware_serial_hi: (device_tool.hardware_serial >> 32).to_u32(),
+        hardware_serial_lo: (device_tool.hardware_serial & 4294967295u64).to_u32(),
+        has_hardware_serial: device_tool.hardware_serial != 0,
+        hardware_wacom_hi: (device_tool.hardware_wacom >> 32).to_u32(),
+        hardware_wacom_lo: (device_tool.hardware_wacom & 4294967295u64).to_u32(),
+        has_hardware_wacom: device_tool.hardware_wacom != 0,
+        protocol_type: wlood.types.wlr_tablet_tool.tool_type_to_protocol(device_tool.tool_type),
+        capabilities: capabilities_of(device_tool),
+        destroyed: false, removed_sent: false,
+        frame_pending: false, events: std.Vec.new(),
+    })
+    at.to_i64()
+}
+
+pub fn client_index_by_client_id(toolv2: TabletToolV2, client_id: u64) -> i64 {
+    let i = 0u64
+    while i < toolv2.clients.len() {
+        if toolv2.clients[i].client_id == client_id && !toolv2.clients[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+fn queue_frame(mut toolv2: TabletToolV2) {
+    if toolv2.current_client_idx < 0 {
+        return
+    }
+    let ci = toolv2.current_client_idx.to_u64()
+    toolv2.clients[ci].frame_pending = true
+}
+
+/// send_tool_frame / idle callback: appends a frame event to
+/// every client with a pending frame, clearing the flag.
+pub fn flush_frames(mut toolv2: TabletToolV2, time_msec: u32) {
+    let i = 0u64
+    while i < toolv2.clients.len() {
+        if toolv2.clients[i].frame_pending && !toolv2.clients[i].destroyed {
+            let ev = ToolEvent { kind: EV_FRAME, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: time_msec, surface_id: 0, tablet_client_id: 0 }
+            toolv2.clients[i].events.push(ev)
+            toolv2.clients[i].frame_pending = false
+        }
+        i = i + 1
+    }
+}
+
+fn push_current(mut toolv2: TabletToolV2, ev: ToolEvent) -> bool {
+    if toolv2.current_client_idx < 0 {
+        return false
+    }
+    let ci = toolv2.current_client_idx.to_u64()
+    toolv2.clients[ci].events.push(ev)
+    true
+}
+
+/// tablet_tool_button_update (util/set add/remove, cap 16).
+/// Returns the button index or -1; on remove the serial of the
+/// swapped-in last button is copied into the freed slot slot
+/// bookkeeping exactly as C `pressed_serials[i] =
+/// pressed_serials[num_buttons]` after removal.
+pub fn button_update(mut toolv2: TabletToolV2, button: u32, pressed: bool) -> i64 {
+    if pressed {
+        let i = 0u64
+        while i < toolv2.pressed_buttons.len() {
+            if toolv2.pressed_buttons[i] == button {
+                return i.to_i64()
+            }
+            i = i + 1
+        }
+        if toolv2.pressed_buttons.len() >= TOOL_BUTTONS_CAP {
+            return -1i64
+        }
+        let at = toolv2.pressed_buttons.len()
+        toolv2.pressed_buttons.push(button)
+        toolv2.pressed_serials.push(4294967295u32)
+        return at.to_i64()
+    }
+    let i = 0u64
+    while i < toolv2.pressed_buttons.len() {
+        if toolv2.pressed_buttons[i] == button {
+            let last = toolv2.pressed_buttons.len() - 1
+            toolv2.pressed_buttons[i] = toolv2.pressed_buttons[last]
+            toolv2.pressed_serials[i] = toolv2.pressed_serials[last]
+            toolv2.pressed_buttons = toolv2.pressed_buttons.slice(0, last)
+            toolv2.pressed_serials = toolv2.pressed_serials.slice(0, last)
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+/// wlr_send_tablet_v2_tablet_tool_button.
+pub fn send_button(mut toolv2: TabletToolV2, button: u32, pressed: bool, serial: u32) {
+    let idx = button_update(mut toolv2, button, pressed)
+    if toolv2.current_client_idx >= 0 {
+        if idx >= 0 && idx.to_u64() < toolv2.pressed_serials.len() {
+            toolv2.pressed_serials[idx.to_u64()] = serial
+        }
+        let ev = ToolEvent { kind: EV_BUTTON, serial: serial, button: button, state: if pressed { BUTTON_PRESSED } else { BUTTON_RELEASED }, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+        let _sent = push_current(mut toolv2, ev)
+        queue_frame(mut toolv2)
+    }
+}
+
+fn send_down_inner(mut toolv2: TabletToolV2, serial: u32) {
+    if toolv2.current_client_idx < 0 {
+        return
+    }
+    let ev = ToolEvent { kind: EV_DOWN, serial: serial, button: 0, state: 0, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+    let _sent = push_current(mut toolv2, ev)
+    queue_frame(mut toolv2)
+    toolv2.down_serial = serial
+}
+
+/// wlr_send_tablet_v2_tablet_tool_down.
+pub fn send_down(mut toolv2: TabletToolV2, serial: u32) {
+    if toolv2.is_down {
+        return
+    }
+    toolv2.is_down = true
+    send_down_inner(mut toolv2, serial)
+}
+
+/// wlr_send_tablet_v2_tablet_tool_up.
+pub fn send_up(mut toolv2: TabletToolV2) {
+    if !toolv2.is_down {
+        return
+    }
+    toolv2.is_down = false
+    toolv2.down_serial = 0
+    if toolv2.current_client_idx >= 0 {
+        let ev = blank(EV_UP)
+        let _sent = push_current(mut toolv2, ev)
+        queue_frame(mut toolv2)
+    }
+}
+
+pub fn send_motion(mut toolv2: TabletToolV2, x: f64, y: f64) {
+    if toolv2.current_client_idx < 0 {
+        return
+    }
+    let ev = ToolEvent { kind: EV_MOTION, serial: 0, button: 0, state: 0, x: x, y: y, value: 0.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+    let _sent = push_current(mut toolv2, ev)
+    queue_frame(mut toolv2)
+}
+
+pub fn send_pressure(mut toolv2: TabletToolV2, pressure: f64) {
+    if toolv2.current_client_idx < 0 {
+        return
+    }
+    let ev = ToolEvent { kind: EV_PRESSURE, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: pressure * 65535.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+    let _sent = push_current(mut toolv2, ev)
+    queue_frame(mut toolv2)
+}
+
+pub fn send_distance(mut toolv2: TabletToolV2, distance: f64) {
+    if toolv2.current_client_idx < 0 {
+        return
+    }
+    let ev = ToolEvent { kind: EV_DISTANCE, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: distance * 65535.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+    let _sent = push_current(mut toolv2, ev)
+    queue_frame(mut toolv2)
+}
+
+pub fn send_tilt(mut toolv2: TabletToolV2, x: f64, y: f64) {
+    if toolv2.current_client_idx < 0 {
+        return
+    }
+    let ev = ToolEvent { kind: EV_TILT, serial: 0, button: 0, state: 0, x: x, y: y, value: 0.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+    let _sent = push_current(mut toolv2, ev)
+    queue_frame(mut toolv2)
+}
+
+pub fn send_rotation(mut toolv2: TabletToolV2, degrees: f64) {
+    if toolv2.current_client_idx < 0 {
+        return
+    }
+    let ev = ToolEvent { kind: EV_ROTATION, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: degrees, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+    let _sent = push_current(mut toolv2, ev)
+    queue_frame(mut toolv2)
+}
+
+pub fn send_slider(mut toolv2: TabletToolV2, position: f64) {
+    if toolv2.current_client_idx < 0 {
+        return
+    }
+    let ev = ToolEvent { kind: EV_SLIDER, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: position * 65535.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+    let _sent = push_current(mut toolv2, ev)
+    queue_frame(mut toolv2)
+}
+
+pub fn send_wheel(mut toolv2: TabletToolV2, degrees: f64, clicks: i64) {
+    if toolv2.current_client_idx < 0 {
+        return
+    }
+    let ev = ToolEvent { kind: EV_WHEEL, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: degrees, clicks: clicks, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+    let _sent = push_current(mut toolv2, ev)
+    queue_frame(mut toolv2)
+}
+
+/// wlr_send_tablet_v2_tablet_tool_proximity_out: releases held
+/// buttons with their stored serials, up if down, frame,
+/// proximity_out, frame (C sends the idle frame twice here).
+pub fn send_proximity_out(mut toolv2: TabletToolV2, time_msec: u32) {
+    if toolv2.current_client_idx < 0 {
+        return
+    }
+    let ci = toolv2.current_client_idx.to_u64()
+    let has_frame = toolv2.clients[ci].frame_pending
+    let i = 0u64
+    while i < toolv2.pressed_buttons.len() {
+        let ev = ToolEvent { kind: EV_BUTTON, serial: toolv2.pressed_serials[i], button: toolv2.pressed_buttons[i], state: BUTTON_RELEASED, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+        toolv2.clients[ci].events.push(ev)
+        i = i + 1
+    }
+    if toolv2.is_down {
+        toolv2.clients[ci].events.push(blank(EV_UP))
+    }
+    if has_frame {
+        toolv2.clients[ci].events.push(ToolEvent { kind: EV_FRAME, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: time_msec, surface_id: 0, tablet_client_id: 0 })
+        toolv2.clients[ci].frame_pending = false
+    }
+    toolv2.clients[ci].events.push(ToolEvent { kind: EV_PROXIMITY_OUT, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: 0, surface_id: toolv2.focused_surface_id, tablet_client_id: 0 })
+    toolv2.clients[ci].events.push(ToolEvent { kind: EV_FRAME, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: time_msec, surface_id: 0, tablet_client_id: 0 })
+    toolv2.current_client_idx = -1
+    toolv2.focused_surface_id = 0
+}
+
+/// wlr_send_tablet_v2_tablet_tool_proximity_in. `tablet_client_id`
+/// is the surface client's tablet object id (0 = client has no
+/// binding for this seat -> no-op). `serial` is the next seat
+/// serial for the proximity event; button/down serials are
+/// derived by incrementing it, matching successive
+/// next_serial calls in C.
+pub fn send_proximity_in(mut toolv2: TabletToolV2, tablet_client_id: u64, surface_id: u64, surface_client_id: u64, serial: u32, time_msec: u32) {
+    if toolv2.focused_surface_id == surface_id && surface_id != 0 {
+        return
+    }
+    if tablet_client_id == 0 {
+        return
+    }
+    send_proximity_out(mut toolv2, time_msec)
+    let ci = client_index_by_client_id(toolv2, surface_client_id)
+    if ci < 0 {
+        return
+    }
+    toolv2.current_client_idx = ci
+    toolv2.focused_surface_id = surface_id
+    toolv2.proximity_serial = serial
+    let idx = ci.to_u64()
+    toolv2.clients[idx].events.push(ToolEvent { kind: EV_PROXIMITY_IN, serial: serial, button: 0, state: 0, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: 0, surface_id: surface_id, tablet_client_id: tablet_client_id })
+    // Replay pressed buttons (snapshot first: send_button mutates).
+    let held_buttons: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < toolv2.pressed_buttons.len() {
+        held_buttons.push(toolv2.pressed_buttons[i])
+        i = i + 1
+    }
+    let j = 0u64
+    while j < held_buttons.len() {
+        send_button(mut toolv2, held_buttons[j], true, serial + 1 + j.to_u32())
+        j = j + 1
+    }
+    if toolv2.is_down {
+        send_down_inner(mut toolv2, serial + 1 + held_buttons.len().to_u32())
+    }
+    queue_frame(mut toolv2)
+}
+
+/// Focused surface destroy listener.
+pub fn on_focused_surface_destroyed(mut toolv2: TabletToolV2, time_msec: u32) {
+    send_proximity_out(mut toolv2, time_msec)
+}
+
+/// handle_tablet_tool_v2_set_cursor: records the cursor event
+/// for the compositor; false when the client is inert/gone.
+pub fn handle_set_cursor(mut toolv2: TabletToolV2, client_idx: u64, surface_id: u64, serial: u32, hotspot_x: i64, hotspot_y: i64) -> bool {
+    if toolv2.clients[client_idx].destroyed {
+        return false
+    }
+    toolv2.cursor_events.push(CursorEvent {
+        surface_id: surface_id, serial: serial,
+        hotspot_x: hotspot_x, hotspot_y: hotspot_y,
+        seat_client_id: toolv2.clients[client_idx].seat_client_id,
+    })
+    true
+}
+
+// -- grabs --
+
+pub fn has_implicit_grab(toolv2: TabletToolV2) -> bool {
+    match toolv2.grab_kind {
+        GrabKind.Implicit => true,
+        GrabKind.Default => false,
+        GrabKind.Custom => false,
+    }
+}
+
+/// wlr_tablet_tool_v2_start_grab with an explicit kind/id.
+/// Starting a grab cancels the previous one (implicit grabs
+/// run their release check first).
+pub fn start_grab(mut toolv2: TabletToolV2, kind: GrabKind, grab_id: u64) {
+    if toolv2.grab_kind == GrabKind.Implicit {
+        check_and_release_implicit_grab(mut toolv2)
+    }
+    toolv2.grab_kind = kind
+    toolv2.grab_id = grab_id
+}
+
+/// wlr_tablet_tool_v2_end_grab.
+pub fn end_grab(mut toolv2: TabletToolV2) {
+    if toolv2.grab_kind == GrabKind.Implicit {
+        check_and_release_implicit_grab(mut toolv2)
+    }
+    toolv2.grab_kind = GrabKind.Default
+    toolv2.grab_id = 0
+}
+
+/// check_and_release_implicit_grab. `time_msec` feeds the
+/// proximity-out frame timestamps.
+pub fn check_and_release_implicit_grab(mut toolv2: TabletToolV2) {
+    if toolv2.is_down || toolv2.pressed_buttons.len() > 0 || toolv2.implicit_released {
+        return
+    }
+    toolv2.implicit_released = true
+    if toolv2.implicit_original_surface == toolv2.implicit_focused_surface {
+        toolv2.grab_kind = GrabKind.Default
+        toolv2.grab_id = 0
+        return
+    }
+    let focused = toolv2.implicit_focused_surface
+    let ci = toolv2.current_client_idx
+    send_proximity_out(mut toolv2, 0)
+    if focused != 0 && ci >= 0 {
+        // Re-enter on the tracked surface for the same client
+        // (C re-resolves it via proximity_in's client lookups).
+        toolv2.current_client_idx = ci
+        toolv2.focused_surface_id = focused
+        let idx = ci.to_u64()
+        toolv2.clients[idx].events.push(ToolEvent { kind: EV_PROXIMITY_IN, serial: toolv2.proximity_serial, button: 0, state: 0, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: 0, surface_id: focused, tablet_client_id: 0 })
+    }
+    toolv2.grab_kind = GrabKind.Default
+    toolv2.grab_id = 0
+}
+
+/// wlr_tablet_tool_v2_start_implicit_grab.
+pub fn start_implicit_grab(mut toolv2: TabletToolV2) {
+    if has_implicit_grab(toolv2) || toolv2.focused_surface_id == 0 {
+        return
+    }
+    if !(toolv2.is_down || toolv2.pressed_buttons.len() > 0) {
+        return
+    }
+    toolv2.grab_kind = GrabKind.Implicit
+    toolv2.implicit_original_surface = toolv2.focused_surface_id
+    toolv2.implicit_focused_surface = toolv2.focused_surface_id
+    toolv2.implicit_released = false
+}
+
+// -- notify_* dispatch (grab interface) --
+
+fn is_custom(toolv2: TabletToolV2) -> bool {
+    match toolv2.grab_kind {
+        GrabKind.Custom => true,
+        GrabKind.Default => false,
+        GrabKind.Implicit => false,
+    }
+}
+
+pub fn notify_proximity_in(mut toolv2: TabletToolV2, tablet_client_id: u64, surface_id: u64, surface_client_id: u64, serial: u32, time_msec: u32) {
+    if toolv2.grab_kind == GrabKind.Implicit {
+        toolv2.implicit_focused_surface = surface_id
+        return
+    }
+    if is_custom(toolv2) {
+        toolv2.grab_events.push(ToolEvent { kind: EV_PROXIMITY_IN, serial: serial, button: 0, state: 0, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: 0, surface_id: surface_id, tablet_client_id: tablet_client_id })
+        return
+    }
+    send_proximity_in(mut toolv2, tablet_client_id, surface_id, surface_client_id, serial, time_msec)
+}
+
+pub fn notify_proximity_out(mut toolv2: TabletToolV2, time_msec: u32) {
+    if toolv2.grab_kind == GrabKind.Implicit {
+        toolv2.implicit_focused_surface = 0
+        return
+    }
+    if is_custom(toolv2) {
+        toolv2.grab_events.push(blank(EV_PROXIMITY_OUT))
+        return
+    }
+    send_proximity_out(mut toolv2, time_msec)
+}
+
+pub fn notify_down(mut toolv2: TabletToolV2, serial: u32) {
+    if is_custom(toolv2) {
+        let ev = ToolEvent { kind: EV_DOWN, serial: serial, button: 0, state: 0, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 }
+        toolv2.grab_events.push(ev)
+        return
+    }
+    send_down(mut toolv2, serial)
+}
+
+pub fn notify_up(mut toolv2: TabletToolV2) {
+    if is_custom(toolv2) {
+        toolv2.grab_events.push(blank(EV_UP))
+        return
+    }
+    send_up(mut toolv2)
+    if toolv2.grab_kind == GrabKind.Implicit {
+        check_and_release_implicit_grab(mut toolv2)
+    }
+}
+
+pub fn notify_motion(mut toolv2: TabletToolV2, x: f64, y: f64) {
+    if is_custom(toolv2) {
+        toolv2.grab_events.push(ToolEvent { kind: EV_MOTION, serial: 0, button: 0, state: 0, x: x, y: y, value: 0.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 })
+        return
+    }
+    send_motion(mut toolv2, x, y)
+}
+
+pub fn notify_pressure(mut toolv2: TabletToolV2, pressure: f64) {
+    if is_custom(toolv2) {
+        toolv2.grab_events.push(ToolEvent { kind: EV_PRESSURE, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: pressure * 65535.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 })
+        return
+    }
+    send_pressure(mut toolv2, pressure)
+}
+
+pub fn notify_distance(mut toolv2: TabletToolV2, distance: f64) {
+    if is_custom(toolv2) {
+        toolv2.grab_events.push(ToolEvent { kind: EV_DISTANCE, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: distance * 65535.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 })
+        return
+    }
+    send_distance(mut toolv2, distance)
+}
+
+pub fn notify_tilt(mut toolv2: TabletToolV2, x: f64, y: f64) {
+    if is_custom(toolv2) {
+        toolv2.grab_events.push(ToolEvent { kind: EV_TILT, serial: 0, button: 0, state: 0, x: x, y: y, value: 0.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 })
+        return
+    }
+    send_tilt(mut toolv2, x, y)
+}
+
+pub fn notify_rotation(mut toolv2: TabletToolV2, degrees: f64) {
+    if is_custom(toolv2) {
+        toolv2.grab_events.push(ToolEvent { kind: EV_ROTATION, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: degrees, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 })
+        return
+    }
+    send_rotation(mut toolv2, degrees)
+}
+
+pub fn notify_slider(mut toolv2: TabletToolV2, position: f64) {
+    if is_custom(toolv2) {
+        toolv2.grab_events.push(ToolEvent { kind: EV_SLIDER, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: position * 65535.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 })
+        return
+    }
+    send_slider(mut toolv2, position)
+}
+
+pub fn notify_wheel(mut toolv2: TabletToolV2, degrees: f64, clicks: i64) {
+    if is_custom(toolv2) {
+        toolv2.grab_events.push(ToolEvent { kind: EV_WHEEL, serial: 0, button: 0, state: 0, x: 0.0, y: 0.0, value: degrees, clicks: clicks, time_msec: 0, surface_id: 0, tablet_client_id: 0 })
+        return
+    }
+    send_wheel(mut toolv2, degrees, clicks)
+}
+
+pub fn notify_button(mut toolv2: TabletToolV2, button: u32, pressed: bool, serial: u32) {
+    if is_custom(toolv2) {
+        toolv2.grab_events.push(ToolEvent { kind: EV_BUTTON, serial: serial, button: button, state: if pressed { BUTTON_PRESSED } else { BUTTON_RELEASED }, x: 0.0, y: 0.0, value: 0.0, clicks: 0, time_msec: 0, surface_id: 0, tablet_client_id: 0 })
+        return
+    }
+    send_button(mut toolv2, button, pressed, serial)
+    if toolv2.grab_kind == GrabKind.Implicit {
+        check_and_release_implicit_grab(mut toolv2)
+    }
+}
+
+/// destroy_tablet_tool_v2 (one client): clears focus when it
+/// was the current client.
+pub fn destroy_tool_client(mut toolv2: TabletToolV2, client_idx: u64) {
+    if toolv2.clients[client_idx].destroyed {
+        return
+    }
+    toolv2.clients[client_idx].destroyed = true
+    toolv2.clients[client_idx].frame_pending = false
+    if toolv2.current_client_idx == client_idx.to_i64() {
+        toolv2.current_client_idx = -1
+        toolv2.focused_surface_id = 0
+    }
+}
+
+/// handle_wlr_tablet_tool_destroy: removed to every client.
+pub fn destroy_tool(mut toolv2: TabletToolV2) {
+    let i = 0u64
+    while i < toolv2.clients.len() {
+        if !toolv2.clients[i].destroyed {
+            toolv2.clients[i].removed_sent = true
+            toolv2.clients[i].events.push(blank(EV_REMOVED))
+        }
+        i = i + 1
+    }
+    toolv2.destroyed = true
+    toolv2.current_client_idx = -1
+    toolv2.focused_surface_id = 0
+}
+
+test "tablet v2 tool: proximity, buttons, frame batching, implicit grab" {
+    let device0 = wlood.types.wlr_tablet_tool.init_tablet_tool(9, wlood.types.wlr_tablet_tool.ToolType.Pen, 0x100000001, 0)
+    let device = wlood.types.wlr_tablet_tool.with_capabilities(mut device0, true, true, false, false, false, false)
+    let tv = new_tool(1, 10, device)
+    // Totem is unsupported in v2.
+    let totem = wlood.types.wlr_tablet_tool.init_tablet_tool(10, wlood.types.wlr_tablet_tool.ToolType.Totem, 0, 0)
+    assert create_tool(2, 10, totem).is_none()
+    let ci = add_tool_client(mut tv, device, 100, 7)
+    assert ci == 0
+    assert tv.clients[0].has_hardware_serial
+    assert tv.clients[0].hardware_serial_hi == 1 && tv.clients[0].hardware_serial_lo == 1
+    assert tv.clients[0].capabilities.len() == 2
+    send_proximity_in(mut tv, 55, 500, 7, 10, 100)
+    assert tv.focused_surface_id == 500
+    assert tv.current_client_idx == 0
+    send_motion(mut tv, 0.25, 0.5)
+    notify_down(mut tv, 11)
+    assert tv.is_down
+    send_button(mut tv, 0x110, true, 12)
+    assert tv.pressed_buttons.len() == 1
+    flush_frames(mut tv, 101)
+    let evs = tv.clients[0].events.len()
+    assert evs >= 4
+    assert tv.clients[0].events[0].kind == EV_PROXIMITY_IN
+    start_implicit_grab(mut tv)
+    assert has_implicit_grab(tv)
+    notify_proximity_in(mut tv, 55, 600, 7, 13, 102)
+    assert tv.implicit_focused_surface == 600
+    send_button(mut tv, 0x110, false, 14)
+    assert tv.pressed_buttons.len() == 0
+    notify_up(mut tv)
+    assert !tv.is_down
+    // Implicit grab released and focus moved to the new surface.
+    assert !has_implicit_grab(tv)
+    assert tv.focused_surface_id == 600
+    send_proximity_out(mut tv, 200)
+    assert tv.current_client_idx == -1
+    // Button cap.
+    let i = 0u64
+    while i < 17 {
+        let _r = button_update(mut tv, 1000 + i.to_u32(), true)
+        i = i + 1
+    }
+    assert tv.pressed_buttons.len() == TOOL_BUTTONS_CAP
+    destroy_tool(mut tv)
+    assert tv.clients[0].removed_sent
+}

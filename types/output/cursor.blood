@@ -1,0 +1,674 @@
+/// Converted from wlroots `types/output/cursor.c`:
+/// software/hardware cursor state per output: cursor create/
+/// destroy, set_buffer/set_texture, move, whole-cursor damage,
+/// visibility, locking software cursors, hardware cursor
+/// attempt (render_cursor_buffer through the cursor
+/// swapchain + pixman pass), and adding software cursors to a
+/// render pass.
+/// Adaptations: wlr_output_cursor pointers become indices
+/// into CursorState.cursors and hardware_index (-1 = none);
+/// output impl set_cursor/move_cursor become caller bools
+/// whose would-be arguments are returned as SetCursorRecord/
+/// MoveCursorRecord (impls live in backends); wl_signal damage
+/// becomes returned damage boxes in CursorOpResult; renderer
+/// destroy clearing the texture is a caller-driven
+/// set_texture(has_texture=false); color-transform refresh
+/// records presence only (no color-transform type yet);
+/// cursor format/size limits arrive as caller records
+/// (pick_ok/picked, CursorSize list) standing in for
+/// impl get_cursor_formats/get_cursor_sizes.
+namespace wlood.types.output.cursor
+
+@derive(Copy)
+pub struct CursorSize {
+    pub width: i64,
+    pub height: i64,
+}
+
+pub struct OutputCursor {
+    pub x: f64,
+    pub y: f64,
+    pub hotspot_x: i64,
+    pub hotspot_y: i64,
+    pub width: i64,
+    pub height: i64,
+    pub enabled: bool,
+    pub visible: bool,
+    pub has_texture: bool,
+    pub texture: wlood.render.wlr_texture.Texture,
+    pub src_box: wlood.util.box.FBox,
+    pub transform: i64,
+    pub own_texture: bool,
+    pub wait_timeline_id: u64,
+    pub wait_point: u64,
+    pub has_color_transform: bool,
+}
+
+pub struct CursorState {
+    pub cursors: Vec<OutputCursor>,
+    pub hardware_index: i64,
+    pub has_front_buffer: bool,
+    pub front_buffer: wlood.types.buffer.buffer.Buffer,
+}
+
+pub struct SetCursorRecord {
+    pub has_buffer: bool,
+    pub buffer_id: u64,
+    pub width: i64,
+    pub height: i64,
+    pub hotspot_x: i64,
+    pub hotspot_y: i64,
+    pub ok: bool,
+}
+
+@derive(Copy)
+pub struct MoveCursorRecord {
+    pub x: i64,
+    pub y: i64,
+    pub ok: bool,
+}
+
+pub struct CursorOpResult {
+    pub ok: bool,
+    pub damages: Vec<wlood.util.box.Box>,
+    pub set_record_has: bool,
+    pub set_record: SetCursorRecord,
+    pub move_record_has: bool,
+    pub move_record: MoveCursorRecord,
+    pub hardware_now: bool,
+    pub fell_back_to_software: bool,
+    pub no_op: bool,
+}
+
+fn empty_texture() -> wlood.render.wlr_texture.Texture {
+    wlood.render.wlr_texture.Texture { kind: wlood.render.wlr_texture.ImplKind.Pixman, width: 0, height: 0, drm_format: 0, pixels: std.Vec.new(), stride_bytes: 0 }
+}
+
+fn empty_buffer() -> wlood.types.buffer.buffer.Buffer {
+    wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.Shm, 0, 0, 0, 0, std.Vec.new())
+}
+
+fn empty_set_record() -> SetCursorRecord {
+    SetCursorRecord { has_buffer: false, buffer_id: 0, width: 0, height: 0, hotspot_x: 0, hotspot_y: 0, ok: false }
+}
+
+fn blank_result(ok: bool) -> CursorOpResult {
+    CursorOpResult { ok, damages: std.Vec.new(), set_record_has: false, set_record: empty_set_record(), move_record_has: false, move_record: MoveCursorRecord { x: 0, y: 0, ok: false }, hardware_now: false, fell_back_to_software: false, no_op: false }
+}
+
+pub fn new_cursor_state() -> CursorState {
+    CursorState { cursors: std.Vec.new(), hardware_index: -1, has_front_buffer: false, front_buffer: empty_buffer() }
+}
+
+/// wlr_output_cursor_create (visible defaults true at 0,0).
+pub fn create_cursor(mut cs: CursorState) -> i64 {
+    let idx = cs.cursors.len()
+    cs.cursors.push(OutputCursor {
+        x: 0.0, y: 0.0, hotspot_x: 0, hotspot_y: 0, width: 0, height: 0,
+        enabled: false, visible: true, has_texture: false, texture: empty_texture(),
+        src_box: wlood.util.box.FBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+        transform: 0, own_texture: false, wait_timeline_id: 0, wait_point: 0,
+        has_color_transform: false,
+    })
+    idx.to_i64()
+}
+
+/// output_cursor_get_box.
+pub fn cursor_box(c: OutputCursor) -> wlood.util.box.Box {
+    wlood.util.box.Box { x: c.x.to_i64() - c.hotspot_x, y: c.y.to_i64() - c.hotspot_y, width: c.width, height: c.height }
+}
+
+/// output_cursor_damage_whole box (events.damage record).
+pub fn damage_whole_box(c: OutputCursor) -> wlood.util.box.Box {
+    cursor_box(c)
+}
+
+fn clone_texture(t: wlood.render.wlr_texture.Texture) -> wlood.render.wlr_texture.Texture {
+    wlood.render.wlr_texture.Texture { kind: t.kind, width: t.width, height: t.height, drm_format: t.drm_format, pixels: t.pixels.clone(), stride_bytes: t.stride_bytes }
+}
+
+/// Owned copy of a cursor (indexing yields a view; texture
+/// must be cloned before rebuilding the stored cursor).
+fn clone_cursor(c: OutputCursor) -> OutputCursor {
+    OutputCursor {
+        x: c.x, y: c.y, hotspot_x: c.hotspot_x, hotspot_y: c.hotspot_y,
+        width: c.width, height: c.height, enabled: c.enabled, visible: c.visible,
+        has_texture: c.has_texture, texture: clone_texture(c.texture), src_box: c.src_box,
+        transform: c.transform, own_texture: c.own_texture,
+        wait_timeline_id: c.wait_timeline_id, wait_point: c.wait_point,
+        has_color_transform: c.has_color_transform,
+    }
+}
+
+/// output_cursor_update_visible: intersects transformed
+/// output box (computed, not stored).
+pub fn compute_visible(o: wlood.types.output.output.Output, c: OutputCursor) -> bool {
+    let (w, h) = wlood.types.output.output.transformed_resolution(o)
+    let output_box = wlood.util.box.Box { x: 0, y: 0, width: w, height: h }
+    wlood.util.box.intersects(output_box, cursor_box(c))
+}
+
+fn round_half(v: f64) -> i64 {
+    if v >= 0.0 {
+        return (v + 0.5).to_i64()
+    }
+    (v - 0.5).to_i64()
+}
+
+/// output_cursor_to_hardware_buffer_coords.
+pub fn to_hardware_buffer_coords(o: wlood.types.output.output.Output, hw_width: i64, hw_height: i64, b: wlood.util.box.Box) -> wlood.util.box.Box {
+    let (w, h) = wlood.util.transform.coords(o.transform, hw_width, hw_height)
+    wlood.util.box.transform(b, wlood.util.transform.invert(o.transform), w, h)
+}
+
+/// output_cursor_transform_coords (swap under 90-degree bit).
+pub fn transform_coords(o: wlood.types.output.output.Output, width: i64, height: i64) -> (i64, i64) {
+    wlood.util.transform.coords(o.transform, width, height)
+}
+
+/// First hardware size fitting (w,h); C linear scan.
+pub fn pick_cursor_size(width: i64, height: i64, sizes: Vec<CursorSize>) -> (bool, i64, i64) {
+    for s in sizes.view_of() {
+        if width <= s.width && height <= s.height {
+            return (true, s.width, s.height)
+        }
+    }
+    (false, width, height)
+}
+
+/// Any enabled+visible cursor that is not the hardware one
+/// (wlr_output_is_direct_scanout_allowed cursor clause).
+pub fn has_visible_software_cursor(cs: CursorState) -> bool {
+    let i = 0u64
+    while i < cs.cursors.len() {
+        let c = cs.cursors[i]
+        if c.enabled && c.visible && i.to_i64() != cs.hardware_index {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// output_set_hardware_cursor via impl record.
+pub fn set_hardware_cursor(mut o: wlood.types.output.output.Output, mut cs: CursorState, has_buffer: bool, buffer: wlood.types.buffer.buffer.Buffer, hotspot_x: i64, hotspot_y: i64, has_set_impl: bool, set_ok: bool) -> (bool, SetCursorRecord) needs { std.os.Libc } {
+    let rec = SetCursorRecord { has_buffer, buffer_id: buffer.id, width: buffer.width, height: buffer.height, hotspot_x, hotspot_y, ok: has_set_impl && set_ok }
+    if !has_set_impl || !set_ok {
+        return (false, rec)
+    }
+    wlood.types.output.output.update_needs_frame(mut o)
+    if cs.has_front_buffer {
+        let _f = wlood.types.buffer.buffer.unlock(mut cs.front_buffer)
+        cs.has_front_buffer = false
+        cs.front_buffer = empty_buffer()
+    }
+    if has_buffer {
+        let nb = wlood.types.wlr_compositor.clone_buffer(buffer)
+        wlood.types.buffer.buffer.lock(mut nb)
+        cs.front_buffer = nb
+        cs.has_front_buffer = true
+    }
+    (true, rec)
+}
+
+/// output_move_hardware_cursor via impl record.
+pub fn move_hardware_cursor(mut o: wlood.types.output.output.Output, x: i64, y: i64, has_move_impl: bool, move_ok: bool) -> (bool, MoveCursorRecord) {
+    let rec = MoveCursorRecord { x, y, ok: has_move_impl && move_ok }
+    if !has_move_impl || !move_ok {
+        return (false, rec)
+    }
+    wlood.types.output.output.update_needs_frame(mut o)
+    (true, rec)
+}
+
+/// output_disable_hardware_cursor: hide hw plane, damage the
+/// old hardware cursor whole, clear hardware role.
+pub fn disable_hardware_cursor(mut o: wlood.types.output.output.Output, mut cs: CursorState, has_set_impl: bool, set_ok: bool) -> CursorOpResult needs { std.os.Libc } {
+    let hw = cs.hardware_index
+    if hw < 0 {
+        return blank_result(true)
+    }
+    let (_, rec) = set_hardware_cursor(mut o, mut cs, false, empty_buffer(), 0, 0, has_set_impl, set_ok)
+    let res = blank_result(true)
+    res.set_record_has = true
+    res.set_record = rec
+    if hw.to_u64() < cs.cursors.len() {
+        res.damages.push(damage_whole_box(cs.cursors[hw.to_u64()]))
+    }
+    cs.hardware_index = -1
+    res
+}
+
+/// wlr_output_lock_software_cursors. Returns new lock count
+/// in CursorOpResult.ok-adjacent record via damages/set
+/// fields; lock count itself lives on the Output.
+pub fn lock_software_cursors(mut o: wlood.types.output.output.Output, mut cs: CursorState, lock: bool, has_set_impl: bool, set_ok: bool) -> CursorOpResult needs { std.os.Libc } {
+    if lock {
+        o.software_cursor_locks = o.software_cursor_locks + 1
+    } else if o.software_cursor_locks > 0 {
+        o.software_cursor_locks = o.software_cursor_locks - 1
+    }
+    if o.software_cursor_locks > 0 {
+        return disable_hardware_cursor(mut o, mut cs, has_set_impl, set_ok)
+    }
+    blank_result(true)
+}
+
+/// output_cursor_attempt_hardware: move hw cursor to the
+/// cursor position, then set the pre-rendered buffer.
+pub fn attempt_hardware(mut o: wlood.types.output.output.Output, mut cs: CursorState, idx: i64, has_set_impl: bool, set_ok: bool, has_move_impl: bool, move_ok: bool, hw_render_ok: bool, hw_has_buffer: bool, hw_buffer: wlood.types.buffer.buffer.Buffer, hw_hotspot_x: i64, hw_hotspot_y: i64) -> CursorOpResult needs { std.os.Libc } {
+    let res = blank_result(false)
+    if !has_set_impl || o.software_cursor_locks > 0 {
+        return res
+    }
+    if idx < 0 || idx.to_u64() >= cs.cursors.len() {
+        return res
+    }
+    let cur = cs.cursors[idx.to_u64()]
+    let (_, mrec) = move_hardware_cursor(mut o, cur.x.to_i64(), cur.y.to_i64(), has_move_impl, move_ok)
+    res.move_record_has = true
+    res.move_record = mrec
+    let buffer = wlood.types.wlr_compositor.clone_buffer(hw_buffer)
+    if !cur.has_texture {
+        buffer = empty_buffer()
+    } else if !hw_render_ok {
+        return res
+    }
+    let has_buf = cur.has_texture && hw_has_buffer
+    let (ok, srec) = set_hardware_cursor(mut o, mut cs, has_buf, buffer, hw_hotspot_x, hw_hotspot_y, has_set_impl, set_ok)
+    res.set_record_has = true
+    res.set_record = srec
+    res.ok = ok
+    if ok {
+        cs.hardware_index = idx
+        res.hardware_now = true
+    }
+    res
+}
+
+/// output_cursor_set_texture (core). The hardware-attempt
+/// buffer/hotspot arrive pre-rendered (render_cursor_buffer
+/// + to_hardware_buffer_coords run in the caller, C order).
+pub fn set_texture(mut o: wlood.types.output.output.Output, mut cs: CursorState, idx: i64, has_texture: bool, move texture: wlood.render.wlr_texture.Texture, own_texture: bool, src_box: wlood.util.box.FBox, dst_width: f64, dst_height: f64, transform: i64, hotspot_x: f64, hotspot_y: f64, wait_timeline_id: u64, wait_point: u64, has_set_impl: bool, set_ok: bool, has_move_impl: bool, move_ok: bool, hw_render_ok: bool, hw_has_buffer: bool, hw_buffer: wlood.types.buffer.buffer.Buffer, hw_hotspot_x: i64, hw_hotspot_y: i64) -> CursorOpResult needs { std.os.Libc } {
+    let res = blank_result(true)
+    if idx < 0 || idx.to_u64() >= cs.cursors.len() {
+        res.ok = false
+        return res
+    }
+    let i = idx.to_u64()
+    if !has_texture && !cs.cursors[i].enabled {
+        res.no_op = true
+        return res
+    }
+    if cs.hardware_index != idx {
+        res.damages.push(damage_whole_box(cs.cursors[i]))
+    }
+    let scale = o.scale
+    let c = clone_cursor(cs.cursors[i])
+    let nc = OutputCursor {
+        x: c.x, y: c.y,
+        hotspot_x: round_half(hotspot_x * scale), hotspot_y: round_half(hotspot_y * scale),
+        width: if has_texture { round_half(dst_width * scale) } else { 0 },
+        height: if has_texture { round_half(dst_height * scale) } else { 0 },
+        enabled: has_texture, visible: c.visible,
+        has_texture, texture: if has_texture { texture } else { c.texture },
+        src_box: if has_texture { src_box } else { c.src_box },
+        transform: if has_texture { transform } else { c.transform },
+        own_texture, wait_timeline_id: if wait_timeline_id != 0 { wait_timeline_id } else { 0 },
+        wait_point: if wait_timeline_id != 0 { wait_point } else { 0 },
+        has_color_transform: c.has_color_transform,
+    }
+    let visible = compute_visible(o, nc)
+    let nc2 = OutputCursor {
+        x: nc.x, y: nc.y, hotspot_x: nc.hotspot_x, hotspot_y: nc.hotspot_y,
+        width: nc.width, height: nc.height, enabled: nc.enabled, visible,
+        has_texture: nc.has_texture, texture: nc.texture, src_box: nc.src_box,
+        transform: nc.transform, own_texture: nc.own_texture,
+        wait_timeline_id: nc.wait_timeline_id, wait_point: nc.wait_point,
+        has_color_transform: nc.has_color_transform,
+    }
+    cs.cursors[i] = nc2
+    if cs.hardware_index < 0 || cs.hardware_index == idx {
+        let hw = attempt_hardware(mut o, mut cs, idx, has_set_impl, set_ok, has_move_impl, move_ok, hw_render_ok, hw_has_buffer, hw_buffer, hw_hotspot_x, hw_hotspot_y)
+        res.set_record_has = hw.set_record_has
+        res.set_record = hw.set_record
+        res.move_record_has = hw.move_record_has
+        res.move_record = hw.move_record
+        for d in hw.damages.view_of() {
+            res.damages.push(d)
+        }
+        if hw.ok {
+            res.hardware_now = true
+            return res
+        }
+        res.fell_back_to_software = true
+        let dis = disable_hardware_cursor(mut o, mut cs, has_set_impl, set_ok)
+        for d in dis.damages.view_of() {
+            res.damages.push(d)
+        }
+    }
+    res.damages.push(damage_whole_box(cs.cursors[i]))
+    res
+}
+
+fn texture_from_buffer(buffer: wlood.types.buffer.buffer.Buffer) -> (bool, wlood.render.wlr_texture.Texture) {
+    if buffer.width <= 0 || buffer.height <= 0 {
+        return (false, empty_texture())
+    }
+    let fmt = if buffer.drm_format != 0 { buffer.drm_format } else { wlood.render.drm_fourcc.ARGB8888 }
+    let stride = if buffer.stride > 0 { buffer.stride } else { buffer.width * 4 }
+    let pixels: Vec<u32> = std.Vec.new()
+    let total = (buffer.width * buffer.height).to_u64()
+    let j = 0u64
+    while j < total {
+        let y = if buffer.width > 0 { (j.to_i64() / buffer.width) } else { 0 }
+        let x = if buffer.width > 0 { (j.to_i64() % buffer.width) } else { 0 }
+        let off = (y * stride + x * 4).to_u64()
+        if off + 4 <= buffer.data.len() {
+            let px = buffer.data[off].to_u32() | (buffer.data[off + 1].to_u32() << 8) | (buffer.data[off + 2].to_u32() << 16) | (buffer.data[off + 3].to_u32() << 24)
+            pixels.push(px)
+        } else {
+            pixels.push(0xff000000u32)
+        }
+        j = j + 1
+    }
+    wlood.render.wlr_texture.from_pixels(wlood.render.wlr_texture.ImplKind.Pixman, fmt, stride, buffer.width, buffer.height, move pixels)
+}
+
+fn buffer_texture_info(scale: f64, has_buffer: bool, buffer: wlood.types.buffer.buffer.Buffer) -> (bool, bool, wlood.render.wlr_texture.Texture, wlood.util.box.FBox, f64, f64) {
+    if !has_buffer {
+        return (true, false, empty_texture(), wlood.util.box.FBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, 0.0, 0.0)
+    }
+    let (ok, t) = texture_from_buffer(buffer)
+    if !ok {
+        return (false, false, empty_texture(), wlood.util.box.FBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, 0.0, 0.0)
+    }
+    let src = wlood.util.box.FBox { x: 0.0, y: 0.0, width: t.width.to_f64(), height: t.height.to_f64() }
+    let tex = clone_texture(t)
+    if scale != 0.0 {
+        return (true, true, tex, src, t.width.to_f64() / scale, t.height.to_f64() / scale)
+    }
+    (true, true, tex, src, 0.0, 0.0)
+}
+
+/// wlr_output_cursor_set_buffer: texture from buffer, scaled
+/// destination size/hotspot, NORMAL transform, then set_texture.
+pub fn set_cursor_buffer(mut o: wlood.types.output.output.Output, mut cs: CursorState, idx: i64, has_buffer: bool, buffer: wlood.types.buffer.buffer.Buffer, hotspot_x: i64, hotspot_y: i64, has_set_impl: bool, set_ok: bool, has_move_impl: bool, move_ok: bool, hw_render_ok: bool, hw_has_buffer: bool, hw_buffer: wlood.types.buffer.buffer.Buffer, hw_hotspot_x: i64, hw_hotspot_y: i64) -> CursorOpResult needs { std.os.Libc } {
+    let (ok, has_tex, tex, src, dst_w, dst_h) = buffer_texture_info(o.scale, has_buffer, buffer)
+    if !ok {
+        return blank_result(false)
+    }
+    let hx = if o.scale != 0.0 { hotspot_x.to_f64() / o.scale } else { 0.0 }
+    let hy = if o.scale != 0.0 { hotspot_y.to_f64() / o.scale } else { 0.0 }
+    set_texture(mut o, mut cs, idx, has_tex, move tex, true, src, dst_w, dst_h, 0, hx, hy, 0, 0, has_set_impl, set_ok, has_move_impl, move_ok, hw_render_ok, hw_has_buffer, wlood.types.wlr_compositor.clone_buffer(hw_buffer), hw_hotspot_x, hw_hotspot_y)
+}
+
+/// wlr_output_cursor_move.
+pub fn move_cursor(mut o: wlood.types.output.output.Output, mut cs: CursorState, idx: i64, x_in: f64, y_in: f64, has_move_impl: bool, move_ok: bool) -> CursorOpResult needs { std.os.Libc } {
+    let res = blank_result(true)
+    if idx < 0 || idx.to_u64() >= cs.cursors.len() {
+        res.ok = false
+        return res
+    }
+    let i = idx.to_u64()
+    let x = x_in * o.scale
+    let y = y_in * o.scale
+    let c = clone_cursor(cs.cursors[i])
+    if c.x == x && c.y == y {
+        res.no_op = true
+        return res
+    }
+    if cs.hardware_index != idx {
+        res.damages.push(damage_whole_box(c))
+    }
+    let was_visible = c.visible
+    let moved = OutputCursor {
+        x, y, hotspot_x: c.hotspot_x, hotspot_y: c.hotspot_y,
+        width: c.width, height: c.height, enabled: c.enabled, visible: c.visible,
+        has_texture: c.has_texture, texture: c.texture, src_box: c.src_box,
+        transform: c.transform, own_texture: c.own_texture,
+        wait_timeline_id: c.wait_timeline_id, wait_point: c.wait_point,
+        has_color_transform: c.has_color_transform,
+    }
+    let visible = compute_visible(o, moved)
+    let moved2 = OutputCursor {
+        x: moved.x, y: moved.y, hotspot_x: moved.hotspot_x, hotspot_y: moved.hotspot_y,
+        width: moved.width, height: moved.height, enabled: moved.enabled, visible,
+        has_texture: moved.has_texture, texture: moved.texture, src_box: moved.src_box,
+        transform: moved.transform, own_texture: moved.own_texture,
+        wait_timeline_id: moved.wait_timeline_id, wait_point: moved.wait_point,
+        has_color_transform: moved.has_color_transform,
+    }
+    let new_box = damage_whole_box(moved2)
+    cs.cursors[i] = moved2
+    if !was_visible && !visible {
+        res.no_op = true
+        return res
+    }
+    if cs.hardware_index != idx {
+        res.damages.push(new_box)
+        return res
+    }
+    let (ok, mrec) = move_hardware_cursor(mut o, x.to_i64(), y.to_i64(), has_move_impl, move_ok)
+    res.move_record_has = true
+    res.move_record = mrec
+    res.ok = ok
+    res
+}
+
+/// render_cursor_buffer: hardware-sized buffer rendered via
+/// cursor swapchain + pass (clear rect + texture blit).
+pub fn render_cursor_buffer(mut o: wlood.types.output.output.Output, cs: CursorState, idx: i64, mut alloc: wlood.render.allocator.allocator.Allocator, has_sizes: bool, sizes: Vec<CursorSize>, pick_ok: bool, picked: wlood.render.drm_format_set.DrmFormat) -> (bool, wlood.types.buffer.buffer.Buffer) needs { std.os.Libc, std.sys.FsSys } {
+    if idx < 0 || idx.to_u64() >= cs.cursors.len() {
+        return (false, empty_buffer())
+    }
+    let c = cs.cursors[idx.to_u64()]
+    if !c.has_texture {
+        return (false, empty_buffer())
+    }
+    let (w, h) = transform_coords(o, c.width, c.height)
+    if has_sizes {
+        if sizes.len() == 0 {
+            return (false, empty_buffer())
+        }
+        let (found, sw, sh) = pick_cursor_size(w, h, sizes)
+        if !found {
+            return (false, empty_buffer())
+        }
+        w = sw
+        h = sh
+    }
+    if !o.has_cursor_swapchain || o.cursor_swapchain.width != w || o.cursor_swapchain.height != h {
+        if !pick_ok {
+            return (false, empty_buffer())
+        }
+        if o.has_cursor_swapchain {
+            wlood.render.swapchain.destroy(mut o.cursor_swapchain)
+        }
+        o.cursor_swapchain = wlood.render.swapchain.create(w, h, picked)
+        o.has_cursor_swapchain = true
+    }
+    let slot = wlood.render.swapchain.acquire(mut o.cursor_swapchain, mut alloc)
+    if slot < 0 {
+        return (false, empty_buffer())
+    }
+    let si = slot.to_u64()
+    let dst0 = wlood.util.box.Box { x: 0, y: 0, width: c.width, height: c.height }
+    let hw = o.cursor_swapchain.slots[si].buffer
+    let dst = to_hardware_buffer_coords(o, hw.width, hw.height, dst0)
+    let (pass_ok, pass) = wlood.render.pixman.pass.begin_pass(mut o.cursor_swapchain.slots[si].buffer)
+    if !pass_ok {
+        wlood.render.swapchain.release_slot(mut o.cursor_swapchain, si)
+        return (false, empty_buffer())
+    }
+    let (bw, bh) = (o.cursor_swapchain.slots[si].buffer.width, o.cursor_swapchain.slots[si].buffer.height)
+    wlood.render.pixman.pass.add_rect(pass, mut o.cursor_swapchain.slots[si].buffer, wlood.render.pixman.pass.RectOptions { box: wlood.util.box.Box { x: 0, y: 0, width: bw, height: bh }, r: 0.0, g: 0.0, b: 0.0, a: 0.0, blend_mode: wlood.render.pixman.pass.BLEND_NONE, clip: wlood.util.region.new_region() })
+    let tex_tr = wlood.util.transform.compose(wlood.util.transform.invert(c.transform), o.transform)
+    wlood.render.pixman.pass.add_texture(pass, mut o.cursor_swapchain.slots[si].buffer, c.texture, wlood.render.pixman.pass.TextureOptions { src_box: c.src_box, dst_box: dst, transform: tex_tr, blend_mode: wlood.render.pixman.pass.BLEND_PREMULTIPLIED, filter_mode: wlood.render.pixman.pass.FILTER_NEAREST, alpha: 1.0, clip: wlood.util.region.new_region() })
+    wlood.render.pixman.pass.submit(pass, mut o.cursor_swapchain.slots[si].buffer)
+    let out = wlood.types.wlr_compositor.clone_buffer(o.cursor_swapchain.slots[si].buffer)
+    let _rel = wlood.render.swapchain.release_slot(mut o.cursor_swapchain, si)
+    (true, out)
+}
+
+/// wlr_output_add_software_cursors_to_render_pass: returns
+/// the destination boxes actually blitted (damage-clipped).
+pub fn add_software_cursors_to_render_pass(o: wlood.types.output.output.Output, cs: CursorState, mut target: wlood.types.buffer.buffer.Buffer, has_damage: bool, damage: wlood.util.region.Region) -> Vec<wlood.util.box.Box> needs { std.os.Libc } {
+    let added: Vec<wlood.util.box.Box> = std.Vec.new()
+    let (pass_ok, pass) = wlood.render.pixman.pass.begin_pass(mut target)
+    if !pass_ok {
+        return added
+    }
+    let (tw, th) = wlood.types.output.output.transformed_resolution(o)
+    let i = 0u64
+    while i < cs.cursors.len() {
+        let c = cs.cursors[i]
+        if c.enabled && c.visible && i.to_i64() != cs.hardware_index && c.has_texture {
+            let raw = cursor_box(c)
+            let b = wlood.util.box.transform(raw, wlood.util.transform.invert(o.transform), tw, th)
+            let rect = wlood.util.region.Rect { x0: b.x, y0: b.y, x1: b.x + b.width, y1: b.y + b.height }
+            let clip = wlood.util.region.from_rect(rect)
+            if has_damage {
+                clip = wlood.util.region.intersect(clip, damage)
+            }
+            if !wlood.util.region.is_empty(clip) {
+                let tr = wlood.util.transform.compose(wlood.util.transform.invert(c.transform), o.transform)
+                wlood.render.pixman.pass.add_texture(pass, mut target, c.texture, wlood.render.pixman.pass.TextureOptions { src_box: c.src_box, dst_box: b, transform: tr, blend_mode: wlood.render.pixman.pass.BLEND_PREMULTIPLIED, filter_mode: wlood.render.pixman.pass.FILTER_NEAREST, alpha: 1.0, clip })
+                added.push(b)
+            }
+        }
+        i = i + 1
+    }
+    wlood.render.pixman.pass.submit(pass, mut target)
+    added
+}
+
+/// wlr_output_cursor_destroy.
+pub fn destroy_cursor(mut o: wlood.types.output.output.Output, mut cs: CursorState, idx: i64, has_set_impl: bool, set_ok: bool) -> CursorOpResult needs { std.os.Libc } {
+    let res = blank_result(true)
+    if idx < 0 || idx.to_u64() >= cs.cursors.len() {
+        res.ok = false
+        return res
+    }
+    if cs.hardware_index == idx {
+        let dis = disable_hardware_cursor(mut o, mut cs, has_set_impl, set_ok)
+        res.set_record_has = dis.set_record_has
+        res.set_record = dis.set_record
+        for d in dis.damages.view_of() {
+            res.damages.push(d)
+        }
+    } else {
+        res.damages.push(damage_whole_box(cs.cursors[idx.to_u64()]))
+    }
+    let kept: Vec<OutputCursor> = std.Vec.new()
+    let i = 0u64
+    while i < cs.cursors.len() {
+        if i.to_i64() != idx {
+            kept.push(clone_cursor(cs.cursors[i]))
+        }
+        i = i + 1
+    }
+    cs.cursors = kept
+    if cs.hardware_index > idx {
+        cs.hardware_index = cs.hardware_index - 1
+    }
+    res
+}
+
+/// output_cursor_refresh_color_transform: presence record
+/// only (primaries matrix pipeline has no Blood type yet).
+pub fn refresh_color_transform(mut cs: CursorState, idx: i64, has_image_description: bool) -> bool {
+    if idx < 0 || idx.to_u64() >= cs.cursors.len() {
+        return false
+    }
+    let i = idx.to_u64()
+    let c = clone_cursor(cs.cursors[i])
+    cs.cursors[i] = OutputCursor {
+        x: c.x, y: c.y, hotspot_x: c.hotspot_x, hotspot_y: c.hotspot_y,
+        width: c.width, height: c.height, enabled: c.enabled, visible: c.visible,
+        has_texture: c.has_texture, texture: c.texture, src_box: c.src_box,
+        transform: c.transform, own_texture: c.own_texture,
+        wait_timeline_id: c.wait_timeline_id, wait_point: c.wait_point,
+        has_color_transform: has_image_description,
+    }
+    true
+}
+
+test "cursor: software fallback set/move records, hw lock disables" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        let o = wlood.types.output.output.new_output("DP-1")
+        wlood.types.output.output.set_custom_mode(mut o, 800, 600, 60000)
+        let cs = new_cursor_state()
+        let ci = create_cursor(mut cs)
+        assert ci == 0 && cs.cursors[0].visible
+        let data = wlood.util.mem.filled_vec(8 * 8 * 4, 0xff)
+        let buf = wlood.types.buffer.buffer.init_buffer(1, wlood.types.buffer.buffer.BufferKind.Shm, 8, 8, wlood.render.drm_fourcc.ARGB8888, 32, data)
+        let empty = empty_buffer()
+        // No hw impl: falls back to software, damages old+new.
+        let r = set_cursor_buffer(mut o, mut cs, ci, true, buf, 2, 2, false, false, false, false, false, false, empty, 0, 0)
+        assert r.ok && r.fell_back_to_software && !r.hardware_now
+        assert cs.cursors[0].enabled && cs.cursors[0].width == 8 && cs.cursors[0].hotspot_x == 2
+        assert r.damages.len() >= 1
+        assert has_visible_software_cursor(cs)
+        // Same-position move is a no-op.
+        let m0 = move_cursor(mut o, mut cs, ci, 0.0, 0.0, false, false)
+        assert m0.ok && m0.no_op && m0.damages.len() == 0
+        // Software move damages old and new boxes.
+        let m1 = move_cursor(mut o, mut cs, ci, 10.0, 5.0, false, false)
+        assert m1.ok && m1.damages.len() == 2 && cs.cursors[0].x == 10.0
+        // Hardware path: impl ok -> hw cursor + front buffer.
+        let hwbuf = wlood.types.buffer.buffer.init_buffer(2, wlood.types.buffer.buffer.BufferKind.Shm, 8, 8, wlood.render.drm_fourcc.ARGB8888, 32, wlood.util.mem.filled_vec(256, 0xff))
+        let r2 = set_cursor_buffer(mut o, mut cs, ci, true, buf, 2, 2, true, true, true, true, true, true, hwbuf, 2, 2)
+        assert r2.ok && r2.hardware_now && cs.hardware_index == ci && cs.has_front_buffer
+        assert !has_visible_software_cursor(cs)
+        // Hardware move goes through the move record.
+        let m2 = move_cursor(mut o, mut cs, ci, 20.0, 7.0, true, true)
+        assert m2.ok && m2.move_record_has && m2.move_record.x == 20 && m2.move_record.y == 7
+        // Locking software cursors disables the hw cursor.
+        let lk = lock_software_cursors(mut o, mut cs, true, true, true)
+        assert o.software_cursor_locks == 1 && cs.hardware_index == -1 && !cs.has_front_buffer
+        assert lk.set_record_has && !lk.set_record.has_buffer && lk.damages.len() == 1
+        let lk2 = lock_software_cursors(mut o, mut cs, false, true, true)
+        assert o.software_cursor_locks == 0 && lk2.damages.len() == 0
+        // Destroy software cursor damages whole and removes it.
+        let d = destroy_cursor(mut o, mut cs, ci, true, true)
+        assert d.ok && cs.cursors.len() == 0 && d.damages.len() == 1
+    }
+}
+
+test "cursor: render_cursor_buffer size limits, pass adds clipped software cursors" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        let o = wlood.types.output.output.new_output("DP-1")
+        wlood.types.output.output.set_custom_mode(mut o, 800, 600, 60000)
+        let cs = new_cursor_state()
+        let ci = create_cursor(mut cs)
+        let buf = wlood.types.buffer.buffer.init_buffer(1, wlood.types.buffer.buffer.BufferKind.Shm, 8, 8, wlood.render.drm_fourcc.ARGB8888, 32, wlood.util.mem.filled_vec(256, 0xff))
+        let empty = empty_buffer()
+        let r = set_cursor_buffer(mut o, mut cs, ci, true, buf, 0, 0, false, false, false, false, false, false, empty, 0, 0)
+        assert r.ok && cs.cursors[0].enabled
+        let alloc = wlood.render.allocator.allocator.create_shm()
+        let picked = wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.ARGB8888)
+        wlood.render.drm_format_set.format_add(mut picked, wlood.render.wlr_renderer.FORMAT_MOD_LINEAR)
+        // No fitting hardware size -> render fails.
+        let small: Vec<CursorSize> = std.Vec.new()
+        small.push(CursorSize { width: 4, height: 4 })
+        let (rok, _) = render_cursor_buffer(mut o, cs, ci, mut alloc, true, small, true, picked)
+        assert !rok
+        // Fitting size -> buffer at hardware size.
+        let big: Vec<CursorSize> = std.Vec.new()
+        big.push(CursorSize { width: 16, height: 16 })
+        let (rok2, hwbuf) = render_cursor_buffer(mut o, cs, ci, mut alloc, true, big, true, picked)
+        assert rok2 && hwbuf.width == 16 && hwbuf.height == 16
+        // Software pass: damage clip excludes cursor at (0,0)
+        // when damage is far away; whole damage includes it.
+        move_cursor(mut o, mut cs, ci, 100.0, 100.0, false, false)
+        let target = wlood.types.buffer.buffer.init_buffer(9, wlood.types.buffer.buffer.BufferKind.Shm, 800, 600, wlood.render.drm_fourcc.ARGB8888, 3200, wlood.util.mem.filled_vec(800 * 600 * 4, 0))
+        let far = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 0, y0: 0, x1: 10, y1: 10 })
+        let added_far = add_software_cursors_to_render_pass(o, cs, mut target, true, far)
+        assert added_far.len() == 0
+        let added = add_software_cursors_to_render_pass(o, cs, mut target, false, wlood.util.region.new_region())
+        assert added.len() == 1 && added[0].x == 100 && added[0].y == 100 && added[0].width == 8
+        // Color transform presence record.
+        assert refresh_color_transform(mut cs, ci, true) && cs.cursors[0].has_color_transform
+    }
+}

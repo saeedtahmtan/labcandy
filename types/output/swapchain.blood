@@ -1,0 +1,137 @@
+/// Converted from wlroots `types/output/swapchain.c`:
+/// wlr_output_configure_primary_swapchain — reuse a matching
+/// swapchain, else create (format picked by the caller via
+/// render.pick_format, standing in for output_pick_format +
+/// wlr_output_get_primary_formats on the backend impl), test
+/// it, and on failure retry once without modifiers.
+/// Adaptations: backend impl test_state cannot run here
+/// (impls live in backends), so test results for the
+/// with-modifiers and modifier-less candidates arrive as the
+/// `test_with_modifiers` / `test_without_modifiers` bools the
+/// caller computed with output.test_state on acquired buffers
+/// (C test_swapchain). DRM_FORMAT_MOD_LINEAR=0 / INVALID are
+/// wlood.render.wlr_renderer constants. The empty-state
+/// fallback for a NULL state is an init_state() argument.
+namespace wlood.types.output.swapchain
+
+pub struct ConfigureRecord {
+    pub reused: bool,
+    pub created: bool,
+    pub retried_without_modifiers: bool,
+    pub attempts: i64,
+    pub ok: bool,
+}
+
+fn failed_record(attempts: i64, retried: bool) -> ConfigureRecord {
+    ConfigureRecord { reused: false, created: false, retried_without_modifiers: retried, attempts, ok: false }
+}
+
+/// Format selection in configure_primary_swapchain: pending
+/// render_format from state, else the output's current one.
+pub fn pending_format(o: wlood.types.output.output.Output, st: wlood.types.output.state.OutputState) -> u32 {
+    if (st.committed & wlood.types.output.state.ST_RENDER_FORMAT) != 0 {
+        return st.render_format
+    }
+    o.render_format
+}
+
+/// create_swapchain modifier handling: without modifiers the
+/// format must be exactly LINEAR, or collapse to implicit
+/// (INVALID-only) when INVALID is offered; otherwise fail.
+pub fn modifier_less_format(picked: wlood.render.drm_format_set.DrmFormat) -> (bool, wlood.render.drm_format_set.DrmFormat) {
+    if picked.modifiers.len() == 1 && picked.modifiers[0] == wlood.render.wlr_renderer.FORMAT_MOD_LINEAR {
+        return (true, wlood.render.drm_format_set.format_copy(picked))
+    }
+    if !wlood.render.drm_format_set.format_has(picked, wlood.render.wlr_renderer.FORMAT_MOD_INVALID) {
+        return (false, wlood.render.drm_format_set.format_init(picked.format))
+    }
+    let out = wlood.render.drm_format_set.format_init(picked.format)
+    wlood.render.drm_format_set.format_add(mut out, wlood.render.wlr_renderer.FORMAT_MOD_INVALID)
+    (true, out)
+}
+
+/// create_swapchain (format already picked by caller).
+pub fn create_swapchain(width: i64, height: i64, picked: wlood.render.drm_format_set.DrmFormat, allow_modifiers: bool) -> (bool, wlood.render.swapchain.Swapchain) {
+    if allow_modifiers {
+        return (true, wlood.render.swapchain.create(width, height, picked))
+    }
+    let (ok, fmt) = modifier_less_format(picked)
+    if !ok {
+        return (false, wlood.render.swapchain.create(width, height, picked))
+    }
+    (true, wlood.render.swapchain.create(width, height, fmt))
+}
+
+/// wlr_output_configure_primary_swapchain. On success the new
+/// swapchain replaces (and destroys) the output's old one.
+pub fn configure_primary_swapchain(mut o: wlood.types.output.output.Output, st: wlood.types.output.state.OutputState, pick_ok: bool, picked: wlood.render.drm_format_set.DrmFormat, test_with_modifiers: bool, test_without_modifiers: bool) -> (bool, ConfigureRecord) needs { std.os.Libc } {
+    let (width, height) = wlood.types.output.state.pending_resolution(o, st)
+    let format = pending_format(o, st)
+    if o.has_swapchain && o.swapchain.width == width && o.swapchain.height == height && o.swapchain.format.format == format {
+        return (true, ConfigureRecord { reused: true, created: false, retried_without_modifiers: false, attempts: 0, ok: true })
+    }
+    if !pick_ok {
+        return (false, failed_record(0, false))
+    }
+    let (ok1, cand) = create_swapchain(width, height, picked, true)
+    if !ok1 {
+        return (false, failed_record(1, false))
+    }
+    if !test_with_modifiers {
+        let (ok2, cand2) = create_swapchain(width, height, picked, false)
+        if !ok2 {
+            return (false, failed_record(2, true))
+        }
+        if !test_without_modifiers {
+            return (false, failed_record(2, true))
+        }
+        if o.has_swapchain {
+            wlood.render.swapchain.destroy(mut o.swapchain)
+        }
+        o.swapchain = cand2
+        o.has_swapchain = true
+        return (true, ConfigureRecord { reused: false, created: true, retried_without_modifiers: true, attempts: 2, ok: true })
+    }
+    if o.has_swapchain {
+        wlood.render.swapchain.destroy(mut o.swapchain)
+    }
+    o.swapchain = cand
+    o.has_swapchain = true
+    (true, ConfigureRecord { reused: false, created: true, retried_without_modifiers: false, attempts: 1, ok: true })
+}
+
+test "swapchain: reuse matching, create+test, modifier-less retry, double fail" {
+    provide { std.os.Libc } {
+        let o = wlood.types.output.output.new_output("DP-1")
+        wlood.types.output.output.set_custom_mode(mut o, 800, 600, 60000)
+        let st = wlood.types.output.state.init_state()
+        let picked = wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.XRGB8888)
+        wlood.render.drm_format_set.format_add(mut picked, wlood.render.wlr_renderer.FORMAT_MOD_LINEAR)
+        wlood.render.drm_format_set.format_add(mut picked, wlood.render.wlr_renderer.FORMAT_MOD_INVALID)
+        // Create path: first test passes.
+        let (ok, rec) = configure_primary_swapchain(mut o, st, true, picked, true, false)
+        assert ok && rec.created && !rec.reused && rec.attempts == 1 && o.has_swapchain
+        assert o.swapchain.width == 800 && o.swapchain.format.modifiers.len() == 2
+        // Reuse path: same dims/format, pick/test ignored.
+        let (ok2, rec2) = configure_primary_swapchain(mut o, st, false, wlood.render.drm_format_set.format_init(0), false, false)
+        assert ok2 && rec2.reused && rec2.attempts == 0
+        // Retry path: needs a different size to miss reuse.
+        wlood.types.output.state.set_custom_mode(mut st, 640, 480, 60000)
+        let (ok3, rec3) = configure_primary_swapchain(mut o, st, true, picked, false, true)
+        assert ok3 && rec3.retried_without_modifiers && rec3.attempts == 2
+        assert o.swapchain.width == 640 && o.swapchain.format.modifiers.len() == 1
+        assert o.swapchain.format.modifiers[0] == wlood.render.wlr_renderer.FORMAT_MOD_INVALID
+        // Both tests fail: output keeps the previous swapchain.
+        wlood.types.output.state.set_custom_mode(mut st, 320, 240, 60000)
+        let (ok4, rec4) = configure_primary_swapchain(mut o, st, true, picked, false, false)
+        assert !ok4 && rec4.attempts == 2 && o.swapchain.width == 640
+        // Pick failure: no creation attempted.
+        let (ok5, rec5) = configure_primary_swapchain(mut o, st, false, picked, true, true)
+        assert !ok5 && rec5.attempts == 0 && o.swapchain.width == 640
+        // Modifier-less impossible when no INVALID offered.
+        let lin = wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.XRGB8888)
+        wlood.render.drm_format_set.format_add(mut lin, 12345)
+        let (mok, _) = modifier_less_format(lin)
+        assert !mok
+    }
+}

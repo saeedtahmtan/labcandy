@@ -1,0 +1,74 @@
+/// Converted from wlroots `render/dmabuf_linux.c`: sync_file
+/// import/export availability is gated on kernel >= 5.20
+/// (parsed from /proc/sys/kernel/osrelease, mirroring the C
+/// uname check), then DRM_IOCTL calls go through the shim.
+namespace wlood.render.dmabuf_linux
+
+fn parse_version(s: str) -> (i64, i64, i64) {
+    let parts: Vec<i64> = std.Vec.new()
+    let cur = 0i64
+    let in_num = false
+    for b in std.bytes.of_str(s.clone()) {
+        if b >= 48 && b <= 57 {
+            cur = cur * 10 + (b.to_i64() - 48)
+            in_num = true
+        } else {
+            if in_num {
+                parts.push(cur)
+                cur = 0
+                in_num = false
+            }
+            if parts.len() >= 3 {
+                break
+            }
+        }
+    }
+    if in_num && parts.len() < 3 {
+        parts.push(cur)
+    }
+    let major = if parts.len() > 0 { parts[0] } else { 0 }
+    let minor = if parts.len() > 1 { parts[1] } else { 0 }
+    let patch = if parts.len() > 2 { parts[2] } else { 0 }
+    (major, minor, patch)
+}
+
+fn kernel_at_least_5_20() -> bool needs { std.sys.Fs } {
+    let ostype = try { std.sys.Fs.read("/proc/sys/kernel/ostype")? } catch { _ => return false }
+    let os_s = try { std.text.from_utf8_slice(ostype.view_of())? } catch { _ => return false }
+    if !os_s.trim().starts_with("Linux") {
+        return false
+    }
+    let rel_bytes = try { std.sys.Fs.read("/proc/sys/kernel/osrelease")? } catch { _ => return false }
+    let rel = try { std.text.from_utf8_slice(rel_bytes.view_of())? } catch { _ => return false }
+    let (major, minor, patch) = parse_version(rel.clone())
+    major > 5 || (major == 5 && minor > 20) || (major == 5 && minor == 20 && patch >= 0)
+}
+
+pub fn check_sync_file_import_export() -> bool needs { std.sys.Fs } {
+    kernel_at_least_5_20()
+}
+
+pub fn import_sync_file(lg: wlood.util.log.Logger, dmabuf_fd: i32, flags: u32, sync_file_fd: i32) -> bool needs { wlood.util.drm.DrmShim, std.sys.Stdio } fails { std.sys.IoError } {
+    let rc = wlood.util.drm.DrmShim.dmabuf_import_sync_file(dmabuf_fd, flags, sync_file_fd)
+    if rc != 0 {
+        let level = if rc == -2 { wlood.util.log.DEBUG } else { wlood.util.log.ERROR }
+        wlood.util.log.log_msg(lg, level, "drmIoctl(IMPORT_SYNC_FILE) failed")?
+        return false
+    }
+    true
+}
+
+pub fn export_sync_file(lg: wlood.util.log.Logger, dmabuf_fd: i32, flags: u32) -> i32 needs { wlood.util.drm.DrmShim, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = wlood.util.drm.DrmShim.dmabuf_export_sync_file(dmabuf_fd, flags)
+    if fd < 0 {
+        wlood.util.log.log_msg(lg, wlood.util.log.ERROR, "drmIoctl(EXPORT_SYNC_FILE) failed")?
+    }
+    fd
+}
+
+test "dmabuf_linux: kernel version parse" {
+    let (a, b, c) = parse_version("6.17.9-arch1-1")
+    assert a == 6 && b == 17 && c == 9
+    let (a2, b2, _) = parse_version("5.20.0")
+    assert a2 == 5 && b2 == 20
+}

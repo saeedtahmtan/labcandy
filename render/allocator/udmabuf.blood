@@ -1,0 +1,82 @@
+/// Converted from wlroots `render/allocator/udmabuf.c`:
+/// udmabuf allocator: memfd-backed buffers exported as
+/// dma-bufs via UDMABUF_CREATE ioctl (native/drmshim.c),
+/// answering both get_shm and get_dmabuf. Page-aligned size.
+namespace wlood.render.allocator.udmabuf
+
+pub struct UdmabufAllocator {
+    pub fd: i32,
+    pub next_id: u64,
+}
+
+/// wlr_udmabuf_allocator_create.
+pub fn create_allocator() -> (bool, UdmabufAllocator) needs { wlood.util.drm.DrmShim } {
+    let fd = wlood.util.drm.DrmShim.udmabuf_open()
+    if fd < 0 {
+        return (false, UdmabufAllocator { fd: -1, next_id: 1 })
+    }
+    (true, UdmabufAllocator { fd, next_id: 1 })
+}
+
+pub fn destroy_allocator(mut a: UdmabufAllocator) needs { std.os.Libc } {
+    if a.fd >= 0 {
+        std.os.close_quiet(std.os.from_raw(a.fd))
+        a.fd = -1
+    }
+}
+
+/// allocator_create_buffer: memfd (via util/shm allocate file
+/// as the backing store), sealed-size page-aligned, udmabuf
+/// create -> dmabuf fd; buffer carries both shm and dmabuf
+/// attrs (get_shm/get_dmabuf both answer, like C).
+pub fn create_buffer(mut a: UdmabufAllocator, width: i64, height: i64, fmt: wlood.render.drm_format_set.DrmFormat) -> (bool, wlood.types.buffer.buffer.Buffer) needs { wlood.util.drm.DrmShim, std.os.Libc, std.sys.FsSys } {
+    let empty = wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.Dmabuf, 0, 0, 0, 0, std.Vec.new())
+    let (found, info) = wlood.render.pixel_format.get_info(fmt.format)
+    if !found {
+        return (false, empty)
+    }
+    let stride = wlood.render.pixel_format.min_stride(info, width)
+    if stride <= 0 {
+        return (false, empty)
+    }
+    let page_size: i64 = 4096
+    let size = stride * height
+    if size % page_size != 0 {
+        size = size + (page_size - size % page_size)
+    }
+    let memfd = wlood.util.shm.allocate_shm_file(size.to_u64())
+    if memfd < 0 {
+        return (false, empty)
+    }
+    let dmabuf_fd = wlood.util.drm.DrmShim.udmabuf_create(a.fd, memfd, size.to_u64())
+    if dmabuf_fd < 0 {
+        std.os.close_quiet(std.os.from_raw(memfd))
+        return (false, empty)
+    }
+    let id = a.next_id
+    a.next_id = id + 1
+    let b = wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.Dmabuf, width, height, fmt.format, stride, wlood.util.mem.filled_vec(size.to_u64(), 0))
+    b.shm_fd = memfd
+    b.dmabuf = wlood.types.buffer.buffer.DmabufAttrs {
+        width, height, format: fmt.format, modifier: wlood.render.wlr_renderer.FORMAT_MOD_LINEAR,
+        planes: std.Vec.new(),
+    }
+    b.dmabuf.planes.push(wlood.types.buffer.buffer.DmabufPlane { fd: dmabuf_fd, offset: 0, stride: stride.to_u64() })
+    (true, b)
+}
+
+test "udmabuf allocator: create gated on /dev/udmabuf availability" {
+    provide { wlood.util.drm.DrmShim, std.os.Libc, std.sys.FsSys } {
+        let (ok, alloc) = create_allocator()
+        if ok {
+            let fmt = wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.XRGB8888)
+            let (bok, buf) = create_buffer(mut alloc, 16, 16, fmt)
+            assert bok && buf.width == 16 && buf.stride == 64
+            let (has_dmabuf, dmabuf) = wlood.types.buffer.buffer.get_dmabuf(buf)
+            assert has_dmabuf && dmabuf.planes[0].fd >= 0
+            std.os.close_quiet(std.os.from_raw(buf.shm_fd))
+            std.os.close_quiet(std.os.from_raw(dmabuf.planes[0].fd))
+        }
+        let _ = alloc
+    }
+}

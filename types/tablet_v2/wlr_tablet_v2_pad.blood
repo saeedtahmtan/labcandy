@@ -1,0 +1,514 @@
+/// Converted from wlroots `types/tablet_v2/wlr_tablet_v2_pad.c`:
+/// zwp_tablet_pad_v2 objects: pad/group/ring/strip fan-out,
+/// enter/leave, button, strip, ring, mode switching,
+/// set_feedback events, and default/custom grab dispatch.
+///
+/// Adaptations: wl_resources -> `PadClient` records with
+/// aux-object id lists (0 = destroyed aux object); seat
+/// serials are caller-supplied; wire events -> `PadEvent`
+/// records queued per client; grab vtables -> a `GrabKind`
+/// tag (custom-grab events are queued in `grab_events`).
+namespace wlood.types.tablet_v2.wlr_tablet_v2_pad
+
+pub const BUTTON_RELEASED: u32 = 0
+pub const BUTTON_PRESSED: u32 = 1
+
+pub const EV_ENTER: u32 = 1
+pub const EV_LEAVE: u32 = 2
+pub const EV_BUTTON: u32 = 3
+pub const EV_MODE_SWITCH: u32 = 4
+pub const EV_GROUP: u32 = 5
+pub const EV_RING: u32 = 6
+pub const EV_STRIP: u32 = 7
+pub const EV_REMOVED: u32 = 8
+
+pub const FB_BUTTON: u32 = 1
+pub const FB_RING: u32 = 2
+pub const FB_STRIP: u32 = 3
+
+@derive(Copy)
+pub struct PadEvent {
+    pub kind: u32,
+    pub serial: u32,
+    pub time_msec: u32,
+    pub button: u32,
+    pub state: u32,
+    pub group: u32,
+    pub mode: u32,
+    /// ring/strip index, or aux index for group events.
+    pub index: u32,
+    pub position: f64,
+    pub finger: bool,
+    pub stopped: bool,
+    pub surface_id: u64,
+    pub tablet_client_id: u64,
+}
+
+fn blank(kind: u32) -> PadEvent {
+    PadEvent { kind, serial: 0, time_msec: 0, button: 0, state: 0, group: 0, mode: 0, index: 0, position: 0.0, finger: false, stopped: false, surface_id: 0, tablet_client_id: 0 }
+}
+
+pub struct FeedbackEvent {
+    pub kind: u32,
+    pub description: str,
+    pub index: u32,
+    pub serial: u32,
+}
+
+@derive(Copy, std.Eq)
+pub enum GrabKind {
+    Default,
+    Custom,
+}
+
+pub struct PadClient {
+    pub id: u64,
+    pub client_id: u64,
+    pub seat_client_id: u64,
+    pub button_count_sent: u32,
+    pub paths: Vec<str>,
+    /// Aux object ids per group/ring/strip slot; 0 = destroyed.
+    pub group_ids: Vec<u64>,
+    pub ring_ids: Vec<u64>,
+    pub strip_ids: Vec<u64>,
+    pub destroyed: bool,
+    pub events: Vec<PadEvent>,
+}
+
+pub struct TabletPadV2 {
+    pub id: u64,
+    pub seat_id: u64,
+    pub pad_id: u64,
+    pub button_count: u32,
+    pub ring_count: u32,
+    pub strip_count: u32,
+    pub group_buttons: Vec<Vec<u32>>,
+    pub group_strips: Vec<Vec<u32>>,
+    pub group_rings: Vec<Vec<u32>>,
+    pub group_mode_counts: Vec<u32>,
+    /// Current mode per group (C `groups[]`).
+    pub group_modes: Vec<u32>,
+    pub paths: Vec<str>,
+    pub clients: Vec<PadClient>,
+    pub current_client_idx: i64,
+    pub grab_kind: GrabKind,
+    pub grab_id: u64,
+    pub destroyed: bool,
+    pub next_aux_id: u64,
+    pub next_client_id: u64,
+    pub feedback_events: Vec<FeedbackEvent>,
+    pub grab_events: Vec<PadEvent>,
+}
+
+fn u32s_copy(src: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i = i + 1
+    }
+    out
+}
+
+fn strs_copy(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = std.Vec.new()
+    let i = 0u64
+    while i < src.len() {
+        out.push(src[i].clone())
+        i = i + 1
+    }
+    out
+}
+
+/// wlr_tablet_pad_create: snapshot counts/groups/paths from
+/// the seat-side `wlr_tablet_pad.TabletPad` record.
+pub fn create_pad(id: u64, seat_id: u64, device: wlood.types.wlr_tablet_pad.TabletPad) -> TabletPadV2 {
+    let group_buttons: Vec<Vec<u32>> = std.Vec.new()
+    let group_strips: Vec<Vec<u32>> = std.Vec.new()
+    let group_rings: Vec<Vec<u32>> = std.Vec.new()
+    let group_mode_counts: Vec<u32> = std.Vec.new()
+    let group_modes: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < device.groups.len() {
+        group_buttons.push(u32s_copy(device.groups[i].buttons.clone()))
+        group_strips.push(u32s_copy(device.groups[i].strips.clone()))
+        group_rings.push(u32s_copy(device.groups[i].rings.clone()))
+        group_mode_counts.push(device.groups[i].mode_count)
+        group_modes.push(0)
+        i = i + 1
+    }
+    TabletPadV2 {
+        id, seat_id, pad_id: device.id,
+        button_count: device.button_count,
+        ring_count: device.ring_count,
+        strip_count: device.strip_count,
+        group_buttons, group_strips, group_rings,
+        group_mode_counts, group_modes,
+        paths: strs_copy(device.paths),
+        clients: std.Vec.new(), current_client_idx: -1,
+        grab_kind: GrabKind.Default, grab_id: 0,
+        destroyed: false, next_aux_id: 1, next_client_id: 1,
+        feedback_events: std.Vec.new(), grab_events: std.Vec.new(),
+    }
+}
+
+fn alloc_aux(mut pad: TabletPadV2) -> u64 {
+    let id = pad.next_aux_id
+    pad.next_aux_id = id + 1
+    id
+}
+
+/// add_tablet_pad_client (+ add_tablet_pad_group): allocates
+/// group/ring/strip aux ids, records the button count and
+/// paths the C sends. Returns the client index or -1.
+pub fn add_pad_client(mut pad: TabletPadV2, seat_client_id: u64, client_id: u64) -> i64 {
+    if pad.destroyed {
+        return -1i64
+    }
+    let group_ids: Vec<u64> = std.Vec.new()
+    let ring_ids: Vec<u64> = std.Vec.new()
+    let strip_ids: Vec<u64> = std.Vec.new()
+    let g = 0u64
+    while g < pad.group_modes.len() {
+        group_ids.push(alloc_aux(mut pad))
+        g = g + 1
+    }
+    let gi = 0u64
+    while gi < pad.group_strips.len() {
+        let j = 0u64
+        while j < pad.group_strips[gi].len() {
+            let _s = pad.group_strips[gi][j]
+            j = j + 1
+        }
+        gi = gi + 1
+    }
+    // One aux object per pad-wide ring/strip slot.
+    let r = 0u64
+    while r < pad.ring_count.to_u64() {
+        ring_ids.push(alloc_aux(mut pad))
+        r = r + 1
+    }
+    let s = 0u64
+    while s < pad.strip_count.to_u64() {
+        strip_ids.push(alloc_aux(mut pad))
+        s = s + 1
+    }
+    let id = pad.next_client_id
+    pad.next_client_id = id + 1
+    let at = pad.clients.len()
+    pad.clients.push(PadClient {
+        id, client_id, seat_client_id,
+        button_count_sent: pad.button_count,
+        paths: strs_copy(pad.paths),
+        group_ids, ring_ids, strip_ids,
+        destroyed: false, events: std.Vec.new(),
+    })
+    at.to_i64()
+}
+
+pub fn client_index_by_client_id(pad: TabletPadV2, client_id: u64) -> i64 {
+    let i = 0u64
+    while i < pad.clients.len() {
+        if pad.clients[i].client_id == client_id && !pad.clients[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+/// wlr_surface_accepts_tablet_v2 (pad side): the client holds
+/// a tablet binding if it has a tablet client for this
+/// tablet; here approximated by a live pad client, which is
+/// what `send_enter`'s two lookups require together.
+pub fn client_accepts(pad: TabletPadV2, client_id: u64) -> bool {
+    client_index_by_client_id(pad, client_id) >= 0
+}
+
+/// wlr_send_tablet_v2_tablet_pad_enter (default grab target).
+/// `tablet_client_found` replaces the tablet-client lookup:
+/// the caller passes false when the surface's client has no
+/// tablet object for this seat. Returns the enter serial (0
+/// when nothing was sent).
+pub fn send_enter(mut pad: TabletPadV2, tablet_client_found: bool, tablet_client_id: u64, surface_id: u64, surface_client_id: u64, serial: u32, time_msec: u32) -> u32 {
+    if !tablet_client_found {
+        return 0
+    }
+    let ci = client_index_by_client_id(pad, surface_client_id)
+    if ci < 0 {
+        return 0
+    }
+    pad.current_client_idx = ci
+    let idx = ci.to_u64()
+    pad.clients[idx].events.push(PadEvent { kind: EV_ENTER, serial: serial, time_msec: 0, button: 0, state: 0, group: 0, mode: 0, index: 0, position: 0.0, finger: false, stopped: false, surface_id: surface_id, tablet_client_id: tablet_client_id })
+    let g = 0u64
+    while g < pad.group_modes.len() {
+        if pad.clients[idx].group_ids[g] != 0 {
+            pad.clients[idx].events.push(PadEvent { kind: EV_MODE_SWITCH, serial: serial, time_msec: time_msec, button: 0, state: 0, group: g.to_u32(), mode: pad.group_modes[g], index: 0, position: 0.0, finger: false, stopped: false, surface_id: 0, tablet_client_id: 0 })
+        }
+        g = g + 1
+    }
+    serial
+}
+
+/// wlr_send_tablet_v2_tablet_pad_leave: only for the current
+/// client's own surface. Returns the leave serial or 0.
+pub fn send_leave(mut pad: TabletPadV2, surface_id: u64, surface_client_id: u64, serial: u32) -> u32 {
+    if pad.current_client_idx < 0 {
+        return 0
+    }
+    let idx = pad.current_client_idx.to_u64()
+    if pad.clients[idx].client_id != surface_client_id {
+        return 0
+    }
+    pad.clients[idx].events.push(PadEvent { kind: EV_LEAVE, serial: serial, time_msec: 0, button: 0, state: 0, group: 0, mode: 0, index: 0, position: 0.0, finger: false, stopped: false, surface_id: surface_id, tablet_client_id: 0 })
+    serial
+}
+
+/// wlr_send_tablet_v2_tablet_pad_button.
+pub fn send_button(mut pad: TabletPadV2, button: u32, time_msec: u32, pressed: bool) {
+    if pad.current_client_idx < 0 {
+        return
+    }
+    let idx = pad.current_client_idx.to_u64()
+    pad.clients[idx].events.push(PadEvent { kind: EV_BUTTON, serial: 0, time_msec: time_msec, button: button, state: if pressed { BUTTON_PRESSED } else { BUTTON_RELEASED }, group: 0, mode: 0, index: 0, position: 0.0, finger: false, stopped: false, surface_id: 0, tablet_client_id: 0 })
+}
+
+/// wlr_send_tablet_v2_tablet_pad_strip: source=finger on
+/// finger touch, stop when position < 0 else position*65535,
+/// then frame (folded into the strip event record).
+pub fn send_strip(mut pad: TabletPadV2, strip: u32, position: f64, finger: bool, time_msec: u32) {
+    if pad.current_client_idx < 0 {
+        return
+    }
+    let idx = pad.current_client_idx.to_u64()
+    if strip.to_u64() >= pad.clients[idx].strip_ids.len() {
+        return
+    }
+    if pad.clients[idx].strip_ids[strip.to_u64()] == 0 {
+        return
+    }
+    pad.clients[idx].events.push(PadEvent { kind: EV_STRIP, serial: 0, time_msec: time_msec, button: 0, state: 0, group: 0, mode: 0, index: strip, position: if position < 0.0 { 0.0 } else { position * 65535.0 }, finger: finger, stopped: position < 0.0, surface_id: 0, tablet_client_id: 0 })
+}
+
+/// wlr_send_tablet_v2_tablet_pad_ring: like strip, but the
+/// angle is the raw position in degrees.
+pub fn send_ring(mut pad: TabletPadV2, ring: u32, position: f64, finger: bool, time_msec: u32) {
+    if pad.current_client_idx < 0 {
+        return
+    }
+    let idx = pad.current_client_idx.to_u64()
+    if ring.to_u64() >= pad.clients[idx].ring_ids.len() {
+        return
+    }
+    if pad.clients[idx].ring_ids[ring.to_u64()] == 0 {
+        return
+    }
+    pad.clients[idx].events.push(PadEvent { kind: EV_RING, serial: 0, time_msec: time_msec, button: 0, state: 0, group: 0, mode: 0, index: ring, position: if position < 0.0 { 0.0 } else { position }, finger: finger, stopped: position < 0.0, surface_id: 0, tablet_client_id: 0 })
+}
+
+/// wlr_send_tablet_v2_tablet_pad_mode: no-op when already in
+/// the mode. Returns the switch serial or 0.
+pub fn send_mode(mut pad: TabletPadV2, group: u32, mode: u32, time_msec: u32, serial: u32) -> u32 {
+    if pad.current_client_idx < 0 {
+        return 0
+    }
+    let idx = pad.current_client_idx.to_u64()
+    if group.to_u64() >= pad.clients[idx].group_ids.len() {
+        return 0
+    }
+    if pad.clients[idx].group_ids[group.to_u64()] == 0 {
+        return 0
+    }
+    if pad.group_modes[group.to_u64()] == mode {
+        return 0
+    }
+    pad.group_modes[group.to_u64()] = mode
+    pad.clients[idx].events.push(PadEvent { kind: EV_MODE_SWITCH, serial: serial, time_msec: time_msec, button: 0, state: 0, group: group, mode: mode, index: 0, position: 0.0, finger: false, stopped: false, surface_id: 0, tablet_client_id: 0 })
+    serial
+}
+
+// -- set_feedback handlers --
+
+pub fn button_feedback(mut pad: TabletPadV2, button: u32, description: str, serial: u32) {
+    pad.feedback_events.push(FeedbackEvent { kind: FB_BUTTON, description: description.clone(), index: button, serial: serial })
+}
+
+pub fn ring_feedback(mut pad: TabletPadV2, ring: u32, description: str, serial: u32) {
+    pad.feedback_events.push(FeedbackEvent { kind: FB_RING, description: description.clone(), index: ring, serial: serial })
+}
+
+pub fn strip_feedback(mut pad: TabletPadV2, strip: u32, description: str, serial: u32) {
+    pad.feedback_events.push(FeedbackEvent { kind: FB_STRIP, description: description.clone(), index: strip, serial: serial })
+}
+
+/// Aux-object destroys (ring/strip/group): zero the slot.
+pub fn destroy_ring(mut pad: TabletPadV2, client_idx: u64, ring: u32) {
+    pad.clients[client_idx].ring_ids[ring.to_u64()] = 0
+}
+
+pub fn destroy_strip(mut pad: TabletPadV2, client_idx: u64, strip: u32) {
+    pad.clients[client_idx].strip_ids[strip.to_u64()] = 0
+}
+
+pub fn destroy_group(mut pad: TabletPadV2, client_idx: u64, group: u32) {
+    pad.clients[client_idx].group_ids[group.to_u64()] = 0
+}
+
+// -- grabs --
+
+/// wlr_tablet_v2_start_grab: a non-default grab cancels the
+/// previous grab; ending restores the default grab.
+pub fn start_grab(mut pad: TabletPadV2, kind: GrabKind, grab_id: u64) {
+    pad.grab_kind = kind
+    pad.grab_id = grab_id
+}
+
+pub fn end_grab(mut pad: TabletPadV2) {
+    pad.grab_kind = GrabKind.Default
+    pad.grab_id = 0
+}
+
+fn is_custom(pad: TabletPadV2) -> bool {
+    match pad.grab_kind {
+        GrabKind.Custom => true,
+        GrabKind.Default => false,
+    }
+}
+
+pub fn notify_enter(mut pad: TabletPadV2, tablet_client_found: bool, tablet_client_id: u64, surface_id: u64, surface_client_id: u64, serial: u32, time_msec: u32) -> u32 {
+    if is_custom(pad) {
+        pad.grab_events.push(PadEvent { kind: EV_ENTER, serial: serial, time_msec: 0, button: 0, state: 0, group: 0, mode: 0, index: 0, position: 0.0, finger: false, stopped: false, surface_id: surface_id, tablet_client_id: tablet_client_id })
+        return serial
+    }
+    send_enter(mut pad, tablet_client_found, tablet_client_id, surface_id, surface_client_id, serial, time_msec)
+}
+
+pub fn notify_leave(mut pad: TabletPadV2, surface_id: u64, surface_client_id: u64, serial: u32) -> u32 {
+    if is_custom(pad) {
+        pad.grab_events.push(PadEvent { kind: EV_LEAVE, serial: serial, time_msec: 0, button: 0, state: 0, group: 0, mode: 0, index: 0, position: 0.0, finger: false, stopped: false, surface_id: surface_id, tablet_client_id: 0 })
+        return serial
+    }
+    send_leave(mut pad, surface_id, surface_client_id, serial)
+}
+
+pub fn notify_button(mut pad: TabletPadV2, button: u32, time_msec: u32, pressed: bool) {
+    if is_custom(pad) {
+        pad.grab_events.push(PadEvent { kind: EV_BUTTON, serial: 0, time_msec: time_msec, button: button, state: if pressed { BUTTON_PRESSED } else { BUTTON_RELEASED }, group: 0, mode: 0, index: 0, position: 0.0, finger: false, stopped: false, surface_id: 0, tablet_client_id: 0 })
+        return
+    }
+    send_button(mut pad, button, time_msec, pressed)
+}
+
+pub fn notify_strip(mut pad: TabletPadV2, strip: u32, position: f64, finger: bool, time_msec: u32) {
+    if is_custom(pad) {
+        pad.grab_events.push(PadEvent { kind: EV_STRIP, serial: 0, time_msec: time_msec, button: 0, state: 0, group: 0, mode: 0, index: strip, position: position, finger: finger, stopped: position < 0.0, surface_id: 0, tablet_client_id: 0 })
+        return
+    }
+    send_strip(mut pad, strip, position, finger, time_msec)
+}
+
+pub fn notify_ring(mut pad: TabletPadV2, ring: u32, position: f64, finger: bool, time_msec: u32) {
+    if is_custom(pad) {
+        pad.grab_events.push(PadEvent { kind: EV_RING, serial: 0, time_msec: time_msec, button: 0, state: 0, group: 0, mode: 0, index: ring, position: position, finger: finger, stopped: position < 0.0, surface_id: 0, tablet_client_id: 0 })
+        return
+    }
+    send_ring(mut pad, ring, position, finger, time_msec)
+}
+
+pub fn notify_mode(mut pad: TabletPadV2, group: u32, mode: u32, time_msec: u32, serial: u32) -> u32 {
+    if is_custom(pad) {
+        pad.grab_events.push(PadEvent { kind: EV_MODE_SWITCH, serial: serial, time_msec: time_msec, button: 0, state: 0, group: group, mode: mode, index: 0, position: 0.0, finger: false, stopped: false, surface_id: 0, tablet_client_id: 0 })
+        return serial
+    }
+    send_mode(mut pad, group, mode, time_msec, serial)
+}
+
+/// destroy_tablet_pad_v2 (one client): aux objects destroyed,
+/// current client cleared when it was this one.
+pub fn destroy_pad_client(mut pad: TabletPadV2, client_idx: u64) {
+    if pad.clients[client_idx].destroyed {
+        return
+    }
+    let g = 0u64
+    while g < pad.clients[client_idx].group_ids.len() {
+        pad.clients[client_idx].group_ids[g] = 0
+        g = g + 1
+    }
+    let r = 0u64
+    while r < pad.clients[client_idx].ring_ids.len() {
+        pad.clients[client_idx].ring_ids[r] = 0
+        r = r + 1
+    }
+    let s = 0u64
+    while s < pad.clients[client_idx].strip_ids.len() {
+        pad.clients[client_idx].strip_ids[s] = 0
+        s = s + 1
+    }
+    pad.clients[client_idx].destroyed = true
+    if pad.current_client_idx == client_idx.to_i64() {
+        pad.current_client_idx = -1
+    }
+}
+
+/// handle_wlr_tablet_pad_destroy: removed + destroy per client.
+pub fn destroy_pad(mut pad: TabletPadV2) {
+    let i = 0u64
+    while i < pad.clients.len() {
+        if !pad.clients[i].destroyed {
+            pad.clients[i].events.push(blank(EV_REMOVED))
+            destroy_pad_client(mut pad, i)
+        }
+        i = i + 1
+    }
+    pad.destroyed = true
+    pad.current_client_idx = -1
+}
+
+test "tablet v2 pad: enter, strip/ring, mode and feedback" {
+    let device = wlood.types.wlr_tablet_pad.init_tablet_pad(3, "Pad".clone(), 4, 1, 1)
+    let buttons: Vec<u32> = std.Vec.new()
+    buttons.push(0)
+    buttons.push(1)
+    let strips: Vec<u32> = std.Vec.new()
+    strips.push(0)
+    let rings: Vec<u32> = std.Vec.new()
+    rings.push(0)
+    wlood.types.wlr_tablet_pad.add_group(mut device, wlood.types.wlr_tablet_pad.new_group(move buttons, move strips, move rings, 2))
+    wlood.types.wlr_tablet_pad.add_path(mut device, "/dev/input/pad".clone())
+    let pad = create_pad(1, 10, device)
+    let padv2 = pad
+    let ci = add_pad_client(mut padv2, 100, 7)
+    assert ci == 0
+    assert padv2.clients[0].group_ids.len() == 1
+    assert padv2.clients[0].ring_ids.len() == 1
+    assert padv2.clients[0].button_count_sent == 4
+    assert send_enter(mut padv2, false, 0, 500, 7, 10, 100) == 0
+    assert send_enter(mut padv2, true, 55, 500, 7, 10, 100) == 10
+    assert padv2.current_client_idx == 0
+    send_button(mut padv2, 0, 100, true)
+    send_strip(mut padv2, 0, 0.5, true, 100)
+    send_strip(mut padv2, 0, -1.0, false, 101)
+    send_ring(mut padv2, 0, 90.0, false, 102)
+    assert send_mode(mut padv2, 0, 0, 100, 11) == 0
+    assert send_mode(mut padv2, 0, 1, 100, 12) == 12
+    let evs = padv2.clients[0].events.len()
+    assert evs == 7
+    assert padv2.clients[0].events[2].kind == EV_BUTTON
+    assert padv2.clients[0].events[3].kind == EV_STRIP && padv2.clients[0].events[3].finger
+    assert padv2.clients[0].events[4].kind == EV_STRIP && padv2.clients[0].events[4].stopped
+    assert padv2.clients[0].events[5].kind == EV_RING && padv2.clients[0].events[5].position == 90.0
+    assert padv2.clients[0].events[6].kind == EV_MODE_SWITCH && padv2.clients[0].events[6].mode == 1
+    button_feedback(mut padv2, 0, "zoom".clone(), 20)
+    ring_feedback(mut padv2, 0, "rotate".clone(), 21)
+    assert padv2.feedback_events.len() == 2
+    assert send_leave(mut padv2, 500, 8, 30) == 0
+    assert send_leave(mut padv2, 500, 7, 31) == 31
+    destroy_ring(mut padv2, 0, 0)
+    assert padv2.clients[0].ring_ids[0] == 0
+    send_ring(mut padv2, 0, 10.0, false, 103)
+    assert padv2.clients[0].events.len() == evs + 1
+    destroy_pad_client(mut padv2, 0)
+    assert padv2.current_client_idx == -1
+    assert padv2.clients[0].group_ids[0] == 0
+}

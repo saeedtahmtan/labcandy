@@ -1,0 +1,74 @@
+/// Converted from wlroots `render/allocator/gbm.c`:
+/// GBM allocator over libgbm (native/drmshim.c dlopen):
+/// device from drm fd, bo_create_with_modifiers (fallback
+/// plain create), fd/stride/offset/format/modifier queries,
+/// dmabuf attrs from bo 0-plane view used by wlroots.
+namespace wlood.render.allocator.gbm
+
+pub const GBM_BO_USE_RENDERING: u32 = 1 << 0
+pub const GBM_BO_USE_SCANOUT: u32 = 1 << 1
+pub const GBM_BO_USE_LINEAR: u32 = 1 << 3
+
+pub struct GbmAllocator {
+    pub device: u64,
+    pub next_id: u64,
+}
+
+/// wlr_gbm_allocator_create(drm_fd).
+pub fn create_allocator(drm_fd: i32) -> (bool, GbmAllocator) needs { wlood.util.drm.DrmShim } {
+    let dev = wlood.util.drm.DrmShim.gbm_device_create(drm_fd)
+    if dev == 0 {
+        return (false, GbmAllocator { device: 0, next_id: 1 })
+    }
+    (true, GbmAllocator { device: dev, next_id: 1 })
+}
+
+pub fn destroy_allocator(mut a: GbmAllocator) needs { wlood.util.drm.DrmShim } {
+    if a.device != 0 {
+        wlood.util.drm.DrmShim.gbm_device_destroy(a.device)
+        a.device = 0
+    }
+}
+
+/// allocator_create_buffer: try modifiers first when the
+/// format carries exactly the requested modifier set in C
+/// (wlroots passes the format's modifiers); plain create as
+/// fallback. Our DrmFormat modifiers vec drives the choice.
+pub fn create_buffer(mut a: GbmAllocator, width: i64, height: i64, fmt: wlood.render.drm_format_set.DrmFormat) -> (bool, wlood.types.buffer.buffer.Buffer) needs { wlood.util.drm.DrmShim } {
+    let empty = wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.Dmabuf, 0, 0, 0, 0, std.Vec.new())
+    if a.device == 0 {
+        return (false, empty)
+    }
+    let use_flags = GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT
+    let with_mod = fmt.modifiers.len() > 0
+    let modifier = if with_mod { fmt.modifiers[0] } else { wlood.render.wlr_renderer.FORMAT_MOD_INVALID }
+    let bo = wlood.util.drm.DrmShim.gbm_bo_create(a.device, width.to_u32(), height.to_u32(), fmt.format, modifier, use_flags, if with_mod { 1 } else { 0 })
+    if bo == 0 {
+        return (false, empty)
+    }
+    let stride = wlood.util.drm.DrmShim.gbm_bo_get_stride(bo).to_i64()
+    let fd = wlood.util.drm.DrmShim.gbm_bo_get_fd(bo)
+    let id = a.next_id
+    a.next_id = id + 1
+    let b = wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.Dmabuf, width, height, fmt.format, stride, wlood.util.mem.filled_vec((stride * height).to_u64(), 0))
+    b.dmabuf = wlood.types.buffer.buffer.DmabufAttrs {
+        width, height, format: fmt.format,
+        modifier: wlood.util.drm.DrmShim.gbm_bo_get_modifier(bo),
+        planes: std.Vec.new(),
+    }
+    b.dmabuf.planes.push(wlood.types.buffer.buffer.DmabufPlane {
+        fd, offset: wlood.util.drm.DrmShim.gbm_bo_get_offset(bo, 0).to_u64(),
+        stride: stride.to_u64(),
+    })
+    (true, b)
+}
+
+test "gbm allocator: invalid drm fd fails cleanly" {
+    provide { wlood.util.drm.DrmShim } {
+        let (ok, a) = create_allocator(-1)
+        assert !ok && a.device == 0
+        let fmt = wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.XRGB8888)
+        let (ok2, _) = create_buffer(mut a, 16, 16, fmt)
+        assert !ok2
+    }
+}

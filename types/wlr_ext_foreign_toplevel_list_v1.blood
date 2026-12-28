@@ -1,0 +1,375 @@
+/// Converted from wlroots `types/wlr_ext_foreign_toplevel_list_v1.c`
+/// (ext-foreign-toplevel-list-v1 v1).
+///
+/// Adaptations: wl_resources -> client ids; signals -> returned Event
+/// records. The C has only title/app_id/identifier state (no
+/// parent/state/output in this version), batched per update as
+/// app_id/title (changed ones only, in C order) followed by Done;
+/// unchanged fields (update_string) emit nothing at all. Identifier
+/// generation mirrors C (util/token.c -> wlood.util.token) in
+/// `create_toplevel`, with a pure `create_toplevel_with_identifier`
+/// for tests/compositors that pre-mint tokens. Empty identifier is
+/// rejected (protocol requires one); null title/app_id is has_*=false
+/// and sent as "" on change-to-null, matching C.
+namespace wlood.types.wlr_ext_foreign_toplevel_list_v1
+
+pub const LIST_VERSION: u32 = 1
+
+@derive(Copy, std.Eq)
+pub enum EventKind {
+    Toplevel,
+    Title,
+    AppId,
+    Identifier,
+    Done,
+    Closed,
+    Finished,
+    Destroyed,
+    ManagerDestroyed,
+}
+
+pub struct Event {
+    pub kind: EventKind,
+    pub toplevel_id: u64,
+    pub client_id: u64,
+    pub title: str,
+    pub app_id: str,
+    pub identifier: str,
+}
+
+fn blank(kind: EventKind, toplevel_id: u64) -> Event {
+    Event { kind, toplevel_id, client_id: 0, title: "".clone(), app_id: "".clone(), identifier: "".clone() }
+}
+
+fn clone_event(e: Event) -> Event {
+    Event { kind: e.kind, toplevel_id: e.toplevel_id, client_id: e.client_id, title: e.title.clone(), app_id: e.app_id.clone(), identifier: e.identifier.clone() }
+}
+
+/// wlr_ext_foreign_toplevel_handle_v1_state.
+pub struct State {
+    pub title: str,
+    pub has_title: bool,
+    pub app_id: str,
+    pub has_app_id: bool,
+}
+
+pub struct Toplevel {
+    pub id: u64,
+    pub surface_id: u64,
+    pub title: str,
+    pub has_title: bool,
+    pub app_id: str,
+    pub has_app_id: bool,
+    pub identifier: str,
+}
+
+pub struct List {
+    pub valid: bool,
+    pub version: u32,
+    pub next_id: u64,
+    pub clients: Vec<u64>,
+    pub toplevels: Vec<Toplevel>,
+}
+
+pub fn create_list() -> List {
+    create_list_version(LIST_VERSION)
+}
+
+pub fn create_list_version(version: u32) -> List {
+    let v = if version > LIST_VERSION { LIST_VERSION } else { version }
+    List { valid: true, version: v, next_id: 1, clients: std.Vec.new(), toplevels: std.Vec.new() }
+}
+
+fn index_of(lst: List, id: u64) -> i64 {
+    let i = 0u64
+    while i < lst.toplevels.len() {
+        if lst.toplevels[i].id == id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+fn clone_toplevel(t: Toplevel) -> Toplevel {
+    Toplevel {
+        id: t.id, surface_id: t.surface_id, title: t.title.clone(),
+        has_title: t.has_title, app_id: t.app_id.clone(),
+        has_app_id: t.has_app_id, identifier: t.identifier.clone(),
+    }
+}
+
+fn per_client(lst: List, move ev: Event) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    if lst.clients.len() == 0 {
+        out.push(move ev)
+        return out
+    }
+    let i = 0u64
+    while i < lst.clients.len() {
+        let e = clone_event(ev)
+        e.client_id = lst.clients[i]
+        out.push(e)
+        i = i + 1
+    }
+    out
+}
+
+fn append_all(move dst: Vec<Event>, src: Vec<Event>) -> Vec<Event> {
+    let i = 0u64
+    while i < src.len() {
+        dst.push(clone_event(src[i]))
+        i = i + 1
+    }
+    dst
+}
+
+fn details(lst: List, t: Toplevel, client_id: u64) -> Vec<Event> {
+    let out: Vec<Event> = std.Vec.new()
+    if t.has_title {
+        let ev = blank(EventKind.Title, t.id)
+        ev.client_id = client_id
+        ev.title = t.title.clone()
+        out.push(ev)
+    }
+    if t.has_app_id {
+        let ev = blank(EventKind.AppId, t.id)
+        ev.client_id = client_id
+        ev.app_id = t.app_id.clone()
+        out.push(ev)
+    }
+    let ev = blank(EventKind.Identifier, t.id)
+    ev.client_id = client_id
+    ev.identifier = t.identifier.clone()
+    out.push(ev)
+    let done = blank(EventKind.Done, t.id)
+    done.client_id = client_id
+    out.push(done)
+    out
+}
+
+/// foreign_toplevel_list_bind: register client, replay every toplevel.
+pub fn bind_client(mut lst: List, client_id: u64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if !lst.valid {
+        return events
+    }
+    lst.clients.push(client_id)
+    let i = 0u64
+    while i < lst.toplevels.len() {
+        let t = clone_toplevel(lst.toplevels[i])
+        let ev = blank(EventKind.Toplevel, t.id)
+        ev.client_id = client_id
+        events.push(ev)
+        for e in details(lst, t, client_id).view_of() {
+            events.push(clone_event(e))
+        }
+        i = i + 1
+    }
+    events
+}
+
+/// foreign_toplevel_list_handle_stop: Finished, drop client binding.
+pub fn stop_client(mut lst: List, client_id: u64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    let kept: Vec<u64> = std.Vec.new()
+    for c in lst.clients.view_of() {
+        if c != client_id {
+            kept.push(c)
+        }
+    }
+    if kept.len() == lst.clients.len() {
+        return events
+    }
+    lst.clients = kept
+    let ev = blank(EventKind.Finished, 0)
+    ev.client_id = client_id
+    events.push(ev)
+    events
+}
+
+fn create_inner(mut lst: List, surface_id: u64, identifier: str, state: State) -> (u64, Vec<Event>) {
+    if !lst.valid || identifier.len() == 0 {
+        return (0, std.Vec.new())
+    }
+    let id = lst.next_id
+    lst.next_id = id + 1
+    lst.toplevels.push(Toplevel {
+        id, surface_id, title: state.title.clone(), has_title: state.has_title,
+        app_id: state.app_id.clone(), has_app_id: state.has_app_id,
+        identifier: identifier.clone(),
+    })
+    let events: Vec<Event> = std.Vec.new()
+    let t = clone_toplevel(lst.toplevels[lst.toplevels.len() - 1])
+    if lst.clients.len() == 0 {
+        let ev = blank(EventKind.Toplevel, id)
+        events.push(ev)
+        events = append_all(move events, details(lst, t, 0))
+        return (id, events)
+    }
+    let i = 0u64
+    while i < lst.clients.len() {
+        let cid = lst.clients[i]
+        let ev = blank(EventKind.Toplevel, id)
+        ev.client_id = cid
+        events.push(ev)
+        events = append_all(move events, details(lst, t, cid))
+        i = i + 1
+    }
+    (id, events)
+}
+
+/// Pure create with a caller-minted identifier (C: generate_token).
+pub fn create_toplevel_with_identifier(mut lst: List, surface_id: u64, identifier: str, state: State) -> (u64, Vec<Event>) {
+    create_inner(mut lst, surface_id, identifier, state)
+}
+
+/// wlr_ext_foreign_toplevel_handle_v1_create: token from
+/// wlood.util.token (needs Libc); (0, []) on failure.
+pub fn create_toplevel(mut lst: List, surface_id: u64, state: State) -> (u64, Vec<Event>) needs { std.os.Libc } {
+    let (ok, tok) = wlood.util.token.generate_token()
+    if !ok {
+        return (0, std.Vec.new())
+    }
+    create_inner(mut lst, surface_id, tok, state)
+}
+
+pub fn num_toplevels(lst: List) -> u64 {
+    lst.toplevels.len()
+}
+
+pub fn get_toplevel(lst: List, id: u64) -> Option<Toplevel> {
+    let idx = index_of(lst, id)
+    if idx < 0 {
+        return Option.None
+    }
+    Option.Some(clone_toplevel(lst.toplevels[idx.to_u64()]))
+}
+
+/// update_string: true when the field actually changes.
+fn string_changed(has: bool, old: str, new_has: bool, new_v: str) -> bool {
+    if !new_has {
+        return has
+    }
+    if has && old == new_v {
+        return false
+    }
+    true
+}
+
+/// wlr_ext_foreign_toplevel_handle_v1_update_state: emits AppId then
+/// Title (changed only; null -> "") then Done; nothing if unchanged.
+pub fn update_state(mut lst: List, id: u64, state: State) -> Vec<Event> {
+    let idx = index_of(lst, id)
+    if idx < 0 {
+        return std.Vec.new()
+    }
+    let u = idx.to_u64()
+    let changed_app_id = string_changed(lst.toplevels[u].has_app_id, lst.toplevels[u].app_id.clone(), state.has_app_id, state.app_id.clone())
+    let changed_title = string_changed(lst.toplevels[u].has_title, lst.toplevels[u].title.clone(), state.has_title, state.title.clone())
+    lst.toplevels[u].app_id = state.app_id.clone()
+    lst.toplevels[u].has_app_id = state.has_app_id
+    lst.toplevels[u].title = state.title.clone()
+    lst.toplevels[u].has_title = state.has_title
+    if !changed_app_id && !changed_title {
+        return std.Vec.new()
+    }
+    let events: Vec<Event> = std.Vec.new()
+    if changed_app_id {
+        let ev = blank(EventKind.AppId, id)
+        if state.has_app_id {
+            ev.app_id = state.app_id.clone()
+        }
+        events = append_all(move events, per_client(lst, ev))
+    }
+    if changed_title {
+        let ev = blank(EventKind.Title, id)
+        if state.has_title {
+            ev.title = state.title.clone()
+        }
+        events = append_all(move events, per_client(lst, ev))
+    }
+    events = append_all(move events, per_client(lst, blank(EventKind.Done, id)))
+    events
+}
+
+/// wlr_ext_foreign_toplevel_handle_v1_destroy: Closed + removal.
+pub fn destroy_toplevel(mut lst: List, id: u64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if index_of(lst, id) < 0 {
+        return events
+    }
+    events = append_all(move events, per_client(lst, blank(EventKind.Closed, id)))
+    let kept: Vec<Toplevel> = std.Vec.new()
+    for t in lst.toplevels.view_of() {
+        if t.id != id {
+            kept.push(clone_toplevel(t))
+        }
+    }
+    lst.toplevels = kept
+    events.push(blank(EventKind.Destroyed, id))
+    events
+}
+
+/// handle_display_destroy.
+pub fn destroy_list(mut lst: List) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if !lst.valid {
+        return events
+    }
+    lst.valid = false
+    lst.toplevels = std.Vec.new()
+    lst.clients = std.Vec.new()
+    events.push(blank(EventKind.ManagerDestroyed, 0))
+    events
+}
+
+fn mk_state(title: str, has_title: bool, app_id: str, has_app_id: bool) -> State {
+    State { title: title.clone(), has_title, app_id: app_id.clone(), has_app_id }
+}
+
+test "ext foreign toplevel list: create, batched update, no-op update, destroy" {
+    let lst = create_list()
+    let s0 = mk_state("".clone(), false, "".clone(), false)
+    let (bad, bev) = create_toplevel_with_identifier(mut lst, 1, "".clone(), s0)
+    assert bad == 0 && bev.len() == 0
+    let s1 = mk_state("One".clone(), true, "one".clone(), true)
+    let (t1, evs) = create_toplevel_with_identifier(mut lst, 10, "tok1".clone(), s1)
+    assert t1 == 1 && evs.len() > 0 && evs[0].kind == EventKind.Toplevel
+    assert num_toplevels(lst) == 1
+    // unchanged update emits nothing (update_string in C).
+    let same = mk_state("One".clone(), true, "one".clone(), true)
+    assert update_state(mut lst, t1, same).len() == 0
+    // title-only change: Title + Done, no AppId.
+    let s2 = mk_state("Two".clone(), true, "one".clone(), true)
+    let ev2 = update_state(mut lst, t1, s2)
+    assert ev2.len() == 2 && ev2[0].kind == EventKind.Title && ev2[0].title == "Two" && ev2[1].kind == EventKind.Done
+    // app_id cleared to null: AppId("") + Done.
+    let s3 = mk_state("Two".clone(), true, "".clone(), false)
+    let ev3 = update_state(mut lst, t1, s3)
+    assert ev3.len() == 2 && ev3[0].kind == EventKind.AppId && ev3[0].app_id == ""
+    // late bind replays toplevel + details (identifier always, Done).
+    let replay = bind_client(mut lst, 42)
+    assert replay.len() >= 3 && replay[0].kind == EventKind.Toplevel
+    let kindsough = replay[replay.len() - 1].kind
+    assert kindsough == EventKind.Done
+    // destroy sends Closed and removes.
+    let ev4 = destroy_toplevel(mut lst, t1)
+    assert ev4.len() >= 1 && ev4[0].kind == EventKind.Closed
+    assert num_toplevels(lst) == 0
+    assert destroy_toplevel(mut lst, t1).len() == 0
+    assert stop_client(mut lst, 42).len() == 1
+    assert destroy_list(mut lst).len() == 1
+    assert !lst.valid
+}
+
+test "ext foreign toplevel list: generated identifier via token" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        let lst = create_list()
+        let s1 = mk_state("T".clone(), true, "".clone(), false)
+        let (t1, evs) = create_toplevel(mut lst, 5, s1)
+        assert t1 == 1 && evs.len() > 0
+        let got = get_toplevel(lst, t1)
+        assert got.is_some()
+    }
+}

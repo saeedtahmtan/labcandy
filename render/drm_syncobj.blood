@@ -1,0 +1,201 @@
+/// Converted from wlroots `render/drm_syncobj.c`: syncobj
+/// timeline objects (refcounted, create/import/export,
+/// transfer, signal, check/wait, sync_file import/export via
+/// temp syncobjs, eventfd waiters). Ioctls go through
+/// util/drm DrmShim (native/drmshim.c).
+namespace wlood.render.drm_syncobj
+
+pub const WAIT_AVAILABLE: u32 = 1 << 2
+pub const WAIT_FOR_SUBMIT: u32 = 1 << 1
+pub const WAIT_ALL: u32 = 1 << 0
+
+pub const ETIME: i32 = 62
+
+pub struct Timeline {
+    pub drm_fd: i32,
+    pub handle: u32,
+    pub n_refs: i64,
+    pub destroyed: bool,
+}
+
+pub struct SyncobjManager {
+    pub timelines: Vec<Timeline>,
+}
+
+pub fn new_manager() -> SyncobjManager {
+    SyncobjManager { timelines: std.Vec.new() }
+}
+
+fn out_u32(v: u32) -> Vec<u32> {
+    let o: Vec<u32> = std.Vec.new()
+    o.push(v)
+    o
+}
+
+/// timeline_create + wlr_drm_syncobj_timeline_create.
+pub fn create_timeline(mut mgr: SyncobjManager, drm_fd: i32) -> (bool, u64) needs { wlood.util.drm.DrmShim } {
+    let handle_out = out_u32(0)
+    let rc = wlood.util.drm.DrmShim.syncobj_create(drm_fd, 0, mut handle_out.view_of_mut())
+    if rc != 0 {
+        return (false, 0)
+    }
+    let at = mgr.timelines.len()
+    mgr.timelines.push(Timeline { drm_fd, handle: handle_out[0], n_refs: 1, destroyed: false })
+    (true, at)
+}
+
+/// wlr_drm_syncobj_timeline_import (fd -> handle).
+pub fn import_timeline(mut mgr: SyncobjManager, drm_fd: i32, syncobj_fd: i32) -> (bool, u64) needs { wlood.util.drm.DrmShim } {
+    let handle_out = out_u32(0)
+    let rc = wlood.util.drm.DrmShim.syncobj_fd_to_handle(drm_fd, syncobj_fd, 0, mut handle_out.view_of_mut())
+    if rc != 0 {
+        return (false, 0)
+    }
+    let at = mgr.timelines.len()
+    mgr.timelines.push(Timeline { drm_fd, handle: handle_out[0], n_refs: 1, destroyed: false })
+    (true, at)
+}
+
+pub fn timeline_ref(mut mgr: SyncobjManager, idx: u64) {
+    mgr.timelines[idx].n_refs = mgr.timelines[idx].n_refs + 1
+}
+
+/// wlr_drm_syncobj_timeline_unref: destroy at zero refs.
+pub fn timeline_unref(mut mgr: SyncobjManager, idx: u64) needs { wlood.util.drm.DrmShim } {
+    if mgr.timelines[idx].destroyed {
+        return
+    }
+    mgr.timelines[idx].n_refs = mgr.timelines[idx].n_refs - 1
+    if mgr.timelines[idx].n_refs <= 0 {
+        let _rc = wlood.util.drm.DrmShim.syncobj_destroy(mgr.timelines[idx].drm_fd, mgr.timelines[idx].handle)
+        mgr.timelines[idx].destroyed = true
+    }
+}
+
+/// wlr_drm_syncobj_timeline_export (handle -> fd).
+pub fn export_fd(mgr: SyncobjManager, idx: u64) -> i32 needs { wlood.util.drm.DrmShim } {
+    let out: Vec<i32> = std.Vec.new()
+    out.push(-1)
+    let t = mgr.timelines[idx]
+    let rc = wlood.util.drm.DrmShim.syncobj_handle_to_fd(t.drm_fd, t.handle, 0, mut out.view_of_mut())
+    if rc != 0 {
+        return -1
+    }
+    out[0]
+}
+
+/// wlr_drm_syncobj_timeline_transfer.
+pub fn transfer(mgr: SyncobjManager, dst_idx: u64, dst_point: u64, src_idx: u64, src_point: u64) -> bool needs { wlood.util.drm.DrmShim } {
+    let dst = mgr.timelines[dst_idx]
+    let src = mgr.timelines[src_idx]
+    wlood.util.drm.DrmShim.syncobj_transfer(dst.drm_fd, dst.handle, dst_point, src.handle, src_point, 0) == 0
+}
+
+/// wlr_drm_syncobj_timeline_export_sync_file: temp syncobj
+/// transfer + HANDLE_TO_FD(flags=EXPORT_SYNC_FILE=1).
+pub fn export_sync_file(mgr: SyncobjManager, idx: u64, src_point: u64) -> i32 needs { wlood.util.drm.DrmShim } {
+    let t = mgr.timelines[idx]
+    let handle_out = out_u32(0)
+    if wlood.util.drm.DrmShim.syncobj_create(t.drm_fd, 0, mut handle_out.view_of_mut()) != 0 {
+        return -1
+    }
+    let tmp = handle_out[0]
+    let result = -1i32
+    if wlood.util.drm.DrmShim.syncobj_transfer(t.drm_fd, tmp, 0, t.handle, src_point, 0) == 0 {
+        let out: Vec<i32> = std.Vec.new()
+        out.push(-1)
+        if wlood.util.drm.DrmShim.syncobj_handle_to_fd(t.drm_fd, tmp, 1, mut out.view_of_mut()) == 0 {
+            result = out[0]
+        }
+    }
+    let _d = wlood.util.drm.DrmShim.syncobj_destroy(t.drm_fd, tmp)
+    result
+}
+
+/// wlr_drm_syncobj_timeline_import_sync_file: temp syncobj
+/// FD_TO_HANDLE(flags=IMPORT_SYNC_FILE=1) then transfer.
+pub fn import_sync_file(mgr: SyncobjManager, idx: u64, dst_point: u64, sync_file_fd: i32) -> bool needs { wlood.util.drm.DrmShim } {
+    let t = mgr.timelines[idx]
+    let handle_out = out_u32(0)
+    if wlood.util.drm.DrmShim.syncobj_fd_to_handle(t.drm_fd, sync_file_fd, 1, mut handle_out.view_of_mut()) != 0 {
+        return false
+    }
+    let tmp = handle_out[0]
+    let ok = wlood.util.drm.DrmShim.syncobj_transfer(t.drm_fd, t.handle, dst_point, tmp, 0, 0) == 0
+    let _d = wlood.util.drm.DrmShim.syncobj_destroy(t.drm_fd, tmp)
+    ok
+}
+
+/// wlr_drm_syncobj_timeline_check: (ok, result). Timeout
+/// (ETIME) maps to result=false like C.
+pub fn check_timeline(mgr: SyncobjManager, idx: u64, point: u64, flags: u32) -> (bool, bool) needs { wlood.util.drm.DrmShim } {
+    let t = mgr.timelines[idx]
+    let handles: Vec<u32> = std.Vec.new()
+    handles.push(t.handle)
+    let points: Vec<u64> = std.Vec.new()
+    points.push(point)
+    let first: Vec<u32> = std.Vec.new()
+    first.push(0)
+    let rc = wlood.util.drm.DrmShim.syncobj_timeline_wait(t.drm_fd, handles.view_of(), points.view_of(), 1, 0, flags, mut first.view_of_mut())
+    if rc == 0 {
+        return (true, true)
+    }
+    if rc == -ETIME {
+        return (true, false)
+    }
+    (false, false)
+}
+
+/// wlr_drm_syncobj_timeline_signal.
+pub fn signal_timeline(mgr: SyncobjManager, idx: u64, point: u64) -> bool needs { wlood.util.drm.DrmShim } {
+    let t = mgr.timelines[idx]
+    let handles: Vec<u32> = std.Vec.new()
+    handles.push(t.handle)
+    let points: Vec<u64> = std.Vec.new()
+    points.push(point)
+    wlood.util.drm.DrmShim.syncobj_timeline_signal(t.drm_fd, handles.view_of(), points.view_of(), 1) == 0
+}
+
+/// Waiter: eventfd registered for a timeline point; readiness
+/// is polled by the event loop (C: wl_event_loop fd source).
+pub struct Waiter {
+    pub timeline_idx: u64,
+    pub point: u64,
+    pub flags: u32,
+    pub ev_fd: i32,
+}
+
+pub fn waiter_init(mgr: SyncobjManager, idx: u64, point: u64, flags: u32) -> (bool, Waiter) needs { wlood.util.drm.DrmShim, std.os.Libc, std.os.EpollSys } {
+    let empty = Waiter { timeline_idx: idx, point, flags, ev_fd: -1 }
+    let t = mgr.timelines[idx]
+    let ev = try { std.os.EpollSys.eventfd(0, 524288)? } catch { _ => return (false, empty) }
+    if wlood.util.drm.DrmShim.syncobj_eventfd(t.drm_fd, t.handle, point, ev, flags) != 0 {
+        std.os.close_quiet(std.os.from_raw(ev))
+        return (false, empty)
+    }
+    (true, Waiter { timeline_idx: idx, point, flags, ev_fd: ev })
+}
+
+/// Poll waiter readiness (non-blocking term_poll on ev_fd).
+pub fn waiter_ready(w: Waiter) -> bool needs { std.os.Libc } {
+    if w.ev_fd < 0 {
+        return false
+    }
+    std.os.term_poll(w.ev_fd, 1, 0) > 0
+}
+
+pub fn waiter_finish(mut w: Waiter) needs { std.os.Libc } {
+    if w.ev_fd >= 0 {
+        std.os.close_quiet(std.os.from_raw(w.ev_fd))
+        w.ev_fd = -1
+    }
+}
+
+test "syncobj: create/ref/unref lifecycle gated on real drm fd" {
+    provide { wlood.util.drm.DrmShim, std.os.Libc } {
+        let mgr = new_manager()
+        let (ok, _) = create_timeline(mut mgr, -1)
+        assert !ok
+        assert mgr.timelines.len() == 0
+    }
+}
