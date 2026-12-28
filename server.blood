@@ -989,7 +989,12 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             put_back(mut c, h.object, Obj.Region)
         }
         Obj.Subcompositor => {
-            if h.opcode == 0 { // get_subsurface: new id, surface, parent
+            if h.opcode == 0 { // destroy
+                send_delete_id(mut c, h.object)
+                put_back(mut c, h.object, Obj.Gone)
+                return
+            }
+            if h.opcode == 1 { // get_subsurface: new id, surface, parent
                 let id = wlood.wire.read_u32(mut r)?
                 let surface = wlood.wire.read_u32(mut r)?
                 let parent = wlood.wire.read_u32(mut r)?
@@ -1327,7 +1332,12 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             put_back(mut c, h.object, Obj.Presentation)
         }
         Obj.FracManager => {
-            if h.opcode == 0 { // get_fractional_scale: new id, surface
+            if h.opcode == 0 { // destroy
+                send_delete_id(mut c, h.object)
+                put_back(mut c, h.object, Obj.Gone)
+                return
+            }
+            if h.opcode == 1 { // get_fractional_scale: new id, surface
                 let id = wlood.wire.read_u32(mut r)?
                 let _surface = wlood.wire.read_u32(mut r)?
                 push_object(mut c, id, Obj.FracSurface)
@@ -1346,7 +1356,12 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             put_back(mut c, h.object, Obj.FracSurface)
         }
         Obj.TearingManager => {
-            if h.opcode == 0 { // get_tearing_control: new id, surface
+            if h.opcode == 0 { // destroy
+                send_delete_id(mut c, h.object)
+                put_back(mut c, h.object, Obj.Gone)
+                return
+            }
+            if h.opcode == 1 { // get_tearing_control: new id, surface
                 let id = wlood.wire.read_u32(mut r)?
                 let _surface = wlood.wire.read_u32(mut r)?
                 push_object(mut c, id, Obj.Tearing)
@@ -1371,7 +1386,12 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             put_back(mut c, h.object, Obj.Tearing)
         }
         Obj.SinglePixelMgr => {
-            if h.opcode == 0 { // create_u32_rgba_rgba: new id, r, g, b, a
+            if h.opcode == 0 { // destroy
+                send_delete_id(mut c, h.object)
+                put_back(mut c, h.object, Obj.Gone)
+                return
+            }
+            if h.opcode == 1 { // create_u32_rgba_buffer: new id, r, g, b, a
                 let id = wlood.wire.read_u32(mut r)?
                 let cr = wlood.wire.read_u32(mut r) ?? 0
                 let cg = wlood.wire.read_u32(mut r) ?? 0
@@ -1401,7 +1421,12 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             put_back(mut c, h.object, Obj.GammaMgr)
         }
         Obj.XdgOutputMgr => {
-            if h.opcode == 0 { // get_xdg_output: new id, output
+            if h.opcode == 0 { // destroy
+                send_delete_id(mut c, h.object)
+                put_back(mut c, h.object, Obj.Gone)
+                return
+            }
+            if h.opcode == 1 { // get_xdg_output: new id, output
                 let id = wlood.wire.read_u32(mut r)?
                 let _output = wlood.wire.read_u32(mut r) ?? 0
                 push_object(mut c, id, Obj.XdgOutputObj)
