@@ -36,6 +36,13 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         }
         defer labcandy.nested.close(move nested)
         std.sys.Stdio.write_out("labcandy: nested output ${if nested.connected { "on" } else { "off (headless)" }}\n")?
+        // Commit one blank frame now: a wl_surface only gets mapped
+        // by the host after its first buffer, so without this the
+        // nested window stays invisible until a client commits.
+        if nested.connected {
+            let first = labcandy.scene.new(labcandy.server.OUTPUT_W, labcandy.server.OUTPUT_H)
+            labcandy.nested.present(mut nested, first)
+        }
         loop {
             let conn = std.sys.Unix.accept(listener)?
             serve_client(move conn, mut nested)?
