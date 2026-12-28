@@ -32,7 +32,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 for i in 1..10 {
                     let cand = "wayland-${i}"
                     let cpath = "${runtime}/${cand}"
-                    if cpath != host_path && !path_exists(cpath) {
+                    if cpath != host_path {
                         chosen = cand
                         break
                     }
