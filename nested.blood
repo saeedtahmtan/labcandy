@@ -155,7 +155,7 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         toplevel: 0,
         comp_version: 0,
         connected: false,
-        next_id: 10,
+        next_id: 4,
     }
     errdefer close(move n)
     let (compositor_name, shm_name, xdg_name, comp_ver, shm_ver, xdg_ver) = handshake(mut n)?
@@ -318,3 +318,4 @@ pub fn present(mut n: Nested, frame: wlood.scene.Frame) needs { wlood.fdpass.FdP
     }
     commit_buffer(mut n)
 }
+
