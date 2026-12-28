@@ -1,0 +1,49 @@
+/// Converted from wlroots `types/wlr_fixes.c`: wl_fixes
+/// global (v1) whose bindings own no state; destroy_registry
+/// destroys the client's wl_registry object (recorded here
+/// for the wire layer to act on).
+namespace wlood.types.wlr_fixes
+
+pub const FIXES_VERSION: u32 = 1
+
+pub struct Fixes {
+    pub version: u32,
+    pub destroyed_registries: Vec<u32>,
+    pub destroyed: bool,
+}
+
+/// wlr_fixes_create(display, version<=1).
+pub fn create(version: u32) -> (bool, Fixes) {
+    if version > FIXES_VERSION {
+        return (false, Fixes { version: 0, destroyed_registries: std.Vec.new(), destroyed: false })
+    }
+    (true, Fixes { version, destroyed_registries: std.Vec.new(), destroyed: false })
+}
+
+/// fixes_bind: binds are inert (no-op resource in C).
+pub fn bind(fx: Fixes) -> bool {
+    !fx.destroyed && fx.version > 0
+}
+
+/// fixes_destroy_registry(registry_id): wl_resource_destroy
+/// the client's registry object. Returns true when live.
+pub fn destroy_registry(mut fx: Fixes, registry_id: u32) -> bool {
+    if fx.destroyed {
+        return false
+    }
+    fx.destroyed_registries.push(registry_id)
+    true
+}
+
+pub fn destroy(mut fx: Fixes) {
+    fx.destroyed = true
+}
+
+test "fixes: version gate and registry destroy records" {
+    let (ok, fx) = create(1)
+    assert ok && bind(fx)
+    let (bad, _) = create(2)
+    assert !bad
+    assert destroy_registry(mut fx, 42)
+    assert fx.destroyed_registries[0] == 42
+}

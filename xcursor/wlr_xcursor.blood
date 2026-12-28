@@ -66,6 +66,14 @@ fn find_cursor(theme: XcursorTheme, name: str) -> (bool, Xcursor) {
     (false, Xcursor { name: "".clone(), images: std.Vec.new(), total_delay: 0 })
 }
 
+pub fn clone_theme(theme: XcursorTheme) -> XcursorTheme {
+    let cursors: Vec<Xcursor> = std.Vec.new()
+    for c in theme.cursors.view_of() {
+        cursors.push(clone_cursor(c))
+    }
+    XcursorTheme { name: theme.name.clone(), size: theme.size, cursors }
+}
+
 pub fn clone_cursor(c: Xcursor) -> Xcursor {
     let images: Vec<XcursorImage> = std.Vec.new()
     for im in c.images.view_of() {

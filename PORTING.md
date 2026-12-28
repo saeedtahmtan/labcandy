@@ -130,7 +130,7 @@ glue modules are marked `extra`.
 | `types/wlr_compositor.c` | `types/wlr_compositor.blood` | converted (core): surface state machine, finalize/damage-update/commit, opaque/input regions, frame callbacks (wire dispatch pending protocol layer) |
 | `types/wlr_content_type_v1.c` | `types/wlr_content_type_v1.blood` | converted: synced content-type state, duplicate rejection |
 | `types/wlr_cursor.c` | `types/wlr_cursor.blood` | pending |
-| `types/wlr_cursor_shape_v1.c` | `types/wlr_cursor_shape_v1.blood` | pending |
+| `types/wlr_cursor_shape_v1.c` | `types/wlr_cursor_shape_v1.blood` | converted: shape devices per pointer/tablet tool, set_shape validation v1 1..16, request event records |
 | `types/wlr_damage_ring.c` | `types/wlr_damage_ring.blood` | converted: DamageRing accumulate/commit on util/region algebra, tested |
 | `types/wlr_data_control_v1.c` | `types/wlr_data_control_v1.blood` | pending |
 | `types/wlr_drm.c` | `types/wlr_drm.blood` | pending |
@@ -141,7 +141,7 @@ glue modules are marked `extra`.
 | `types/wlr_ext_foreign_toplevel_list_v1.c` | `types/wlr_ext_foreign_toplevel_list_v1.blood` | converted (sub-agent): identifier batching, update_string change detection |
 | `types/wlr_ext_image_copy_capture_v1.c` | `types/wlr_ext_image_copy_capture_v1.blood` | pending |
 | `types/wlr_ext_workspace_v1.c` | `types/wlr_ext_workspace_v1.blood` | pending |
-| `types/wlr_fixes.c` | `types/wlr_fixes.blood` | pending |
+| `types/wlr_fixes.c` | `types/wlr_fixes.blood` | converted: wl_fixes create/bind/destroy_registry records (v1 gate) |
 | `types/wlr_foreign_toplevel_management_v1.c` | `types/wlr_foreign_toplevel_management_v1.blood` | converted (sub-agent): toplevel handles/states/outputs, request records, parent/destroy rules |
 | `types/wlr_fractional_scale_v1.c` | `types/wlr_fractional_scale_v1.blood` | converted: per-surface preferred scale (v120), notify dedupe, destroy on surface loss |
 | `types/wlr_gamma_control_v1.c` | `types/wlr_gamma_control_v1.blood` | converted: per-output gamma control, ramp validation, restore-on-destroy events |
@@ -186,11 +186,11 @@ glue modules are marked `extra`.
 | `types/wlr_viewporter.c` | `types/wlr_viewporter.blood` | converted: viewport source/destination validation + client-commit bounds checks on pending surface state |
 | `types/wlr_virtual_keyboard_v1.c` | `types/wlr_virtual_keyboard_v1.blood` | converted (core): keymap gating/validation, key+modifier forwarding (keysym translation pending seat/xkbcommon layer) |
 | `types/wlr_virtual_pointer_v1.c` | `types/wlr_virtual_pointer_v1.blood` | converted (sub-agent): virtual pointer motion/button/axis records, frame flush, errors |
-| `types/wlr_xcursor_manager.c` | `types/wlr_xcursor_manager.blood` | pending |
+| `types/wlr_xcursor_manager.c` | `types/wlr_xcursor_manager.blood` | converted: per-scale theme cache over wlr_xcursor themes |
 | `types/wlr_xdg_activation_v1.c` | `types/wlr_xdg_activation_v1.blood` | converted: token pool with deadlines, serial/focus validation, activate consumption |
 | `types/wlr_xdg_decoration_v1.c` | `types/wlr_xdg_decoration_v1.blood` | converted: requested/scheduled/pending modes with configure-list ack pruning |
 | `types/wlr_xdg_dialog_v1.c` | `types/wlr_xdg_dialog_v1.blood` | pending |
-| `types/wlr_xdg_foreign_registry.c` | `types/wlr_xdg_foreign_registry.blood` | pending |
+| `types/wlr_xdg_foreign_registry.c` | `types/wlr_xdg_foreign_registry.blood` | converted: exported handle registry with token generation + collision retry + size-gated lookup |
 | `types/wlr_xdg_foreign_v1.c` | `types/wlr_xdg_foreign_v1.blood` | pending |
 | `types/wlr_xdg_foreign_v2.c` | `types/wlr_xdg_foreign_v2.blood` | pending |
 | `types/wlr_xdg_output_v1.c` | `types/wlr_xdg_output_v1.blood` | pending |

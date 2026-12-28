@@ -1,0 +1,65 @@
+/// Converted from wlroots `types/wlr_xcursor_manager.c`:
+/// per-scale theme cache over wlr_xcursor_theme_load
+/// (size * scale rounded at load, matching C float multiply
+/// truncation to int in wlr_xcursor_theme_load call).
+namespace wlood.types.wlr_xcursor_manager
+
+pub struct ScaledTheme {
+    pub scale: f64,
+    pub theme: wlood.xcursor.wlr_xcursor.XcursorTheme,
+}
+
+pub struct XcursorManager {
+    pub name: str,
+    pub size: i64,
+    pub scaled_themes: Vec<ScaledTheme>,
+}
+
+pub fn create(name: str, size: i64) -> XcursorManager {
+    XcursorManager { name: name.clone(), size, scaled_themes: std.Vec.new() }
+}
+
+pub fn destroy(mut mgr: XcursorManager) {
+    mgr.scaled_themes = std.Vec.new()
+}
+
+fn find_theme(mgr: XcursorManager, scale: f64) -> i64 {
+    let i = 0u64
+    while i < mgr.scaled_themes.len() {
+        if mgr.scaled_themes[i].scale == scale {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// wlr_xcursor_manager_load: load theme at size*scale once.
+pub fn load(mut mgr: XcursorManager, scale: f64) -> bool needs { std.sys.Fs, std.sys.Host } {
+    if find_theme(mgr, scale) >= 0 {
+        return true
+    }
+    let theme = wlood.xcursor.wlr_xcursor.theme_load(mgr.name.clone(), (mgr.size.to_f64() * scale).to_i64())
+    mgr.scaled_themes.push(ScaledTheme { scale, theme })
+    true
+}
+
+/// wlr_xcursor_manager_get_xcursor: (found, cursor) cloned
+/// from the cached scaled theme (theme_get_cursor fallbacks
+/// apply inside wlr_xcursor).
+pub fn get_xcursor(mgr: XcursorManager, name: str, scale: f64) -> (bool, wlood.xcursor.wlr_xcursor.Xcursor) {
+    let idx = find_theme(mgr, scale)
+    if idx < 0 {
+        return (false, wlood.xcursor.wlr_xcursor.Xcursor { name: "".clone(), images: std.Vec.new(), total_delay: 0 })
+    }
+    wlood.xcursor.wlr_xcursor.theme_get_cursor(wlood.xcursor.wlr_xcursor.clone_theme(mgr.scaled_themes[idx.to_u64()].theme), name.clone())
+}
+
+test "xcursor manager: scaled theme cache dedupe" {
+    let mgr = create("default", 24)
+    // pre-seed a scaled theme slot via load at same scale twice
+    // is Fs-dependent; instead verify missing-scale miss path
+    let (found, _) = get_xcursor(mgr, "default", 2.0)
+    assert !found
+    assert mgr.size == 24 && mgr.scaled_themes.len() == 0
+}

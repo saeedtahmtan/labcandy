@@ -1,0 +1,81 @@
+/// Converted from wlroots `types/wlr_xdg_foreign_registry.c`:
+/// exported-surface handle registry (random token handles,
+/// collision-retry on init, lookup by handle with size gate).
+namespace wlood.types.wlr_xdg_foreign_registry
+
+pub const HANDLE_SIZE: u64 = 37
+
+pub struct Exported {
+    pub surface_id: u64,
+    pub handle: str,
+    pub registry_id: u64,
+    pub finished: bool,
+}
+
+pub struct ForeignRegistry {
+    pub exported: Vec<Exported>,
+    pub destroyed: bool,
+}
+
+pub fn new_registry() -> ForeignRegistry {
+    ForeignRegistry { exported: std.Vec.new(), destroyed: false }
+}
+
+/// wlr_xdg_foreign_registry_find_by_handle (size gate first).
+pub fn find_by_handle(reg: ForeignRegistry, handle: str) -> i64 {
+    if handle.len() == 0 || handle.len() >= HANDLE_SIZE {
+        return -1
+    }
+    let i = 0u64
+    while i < reg.exported.len() {
+        if !reg.exported[i].finished && reg.exported[i].handle == handle {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// wlr_xdg_foreign_exported_init: generate token until unique.
+pub fn exported_init(mut reg: ForeignRegistry, surface_id: u64) -> (bool, u64) needs { std.os.Libc } {
+    let attempt = 0u64
+    while attempt < 100 {
+        let (ok, token) = wlood.util.token.generate_token()
+        if !ok {
+            return (false, 0)
+        }
+        if find_by_handle(reg, token.clone()) < 0 {
+            let at = reg.exported.len()
+            reg.exported.push(Exported { surface_id, handle: token, registry_id: 0, finished: false })
+            reg.exported[at].registry_id = at
+            return (true, at)
+        }
+        attempt = attempt + 1
+    }
+    (false, 0)
+}
+
+/// wlr_xdg_foreign_exported_finish.
+pub fn exported_finish(mut reg: ForeignRegistry, idx: u64) {
+    reg.exported[idx].finished = true
+}
+
+pub fn exported_handle(reg: ForeignRegistry, idx: u64) -> str {
+    reg.exported[idx].handle.clone()
+}
+
+test "foreign registry: handle init/lookup/finish" {
+    provide { std.os.Libc } {
+        let reg = new_registry()
+        let (ok, idx) = exported_init(mut reg, 42)
+        assert ok
+        let h = exported_handle(reg, idx)
+        assert h.len() == 32
+        assert find_by_handle(reg, h.clone()) == idx.to_i64()
+        assert find_by_handle(reg, "".clone()) == -1
+        let long_handle = "1234567890123456789012345678901234567"
+        assert find_by_handle(reg, long_handle.clone()) == -1
+        exported_finish(mut reg, idx)
+        assert find_by_handle(reg, h) == -1
+    }
+}

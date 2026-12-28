@@ -1,0 +1,106 @@
+/// Converted from wlroots `types/wlr_cursor_shape_v1.c`:
+/// cursor-shape devices per seat pointer/tablet tool,
+/// set_shape validation (v1 shapes 1..16) and
+/// request_set_shape event records for the seat layer.
+namespace wlood.types.wlr_cursor_shape_v1
+
+pub const DEVICE_POINTER: i64 = 0
+pub const DEVICE_TABLET_TOOL: i64 = 1
+
+pub const ERR_INVALID_SHAPE: i64 = 0
+
+pub struct ShapeDevice {
+    pub seat_client_id: u64,
+    pub device_type: i64,
+    pub device_id: u64,
+    pub inert: bool,
+}
+
+pub struct SetShapeEvent {
+    pub device_idx: u64,
+    pub serial: u32,
+    pub shape: u32,
+}
+
+pub struct CursorShapeManager {
+    pub devices: Vec<ShapeDevice>,
+    pub request_events: Vec<SetShapeEvent>,
+}
+
+pub fn new_manager() -> CursorShapeManager {
+    CursorShapeManager { devices: std.Vec.new(), request_events: std.Vec.new() }
+}
+
+/// wp_cursor_shape_device_v1_shape_is_valid (version 1: 1..16).
+pub fn shape_is_valid(shape: u32) -> bool {
+    shape >= 1 && shape <= 16
+}
+
+/// Protocol shape name (seat maps these to cursor theme names).
+pub fn shape_name(shape: u32) -> str {
+    match shape {
+        1 => "default".clone(),
+        2 => "text".clone(),
+        3 => "pointer".clone(),
+        4 => "crosshair".clone(),
+        5 => "ew-resize".clone(),
+        6 => "ns-resize".clone(),
+        7 => "nesw-resize".clone(),
+        8 => "nwse-resize".clone(),
+        9 => "grab".clone(),
+        10 => "grabbing".clone(),
+        11 => "not-allowed".clone(),
+        12 => "cell".clone(),
+        13 => "alias".clone(),
+        14 => "progress".clone(),
+        15 => "zoom-in".clone(),
+        16 => "zoom-out".clone(),
+        _ => "".clone(),
+    }
+}
+
+/// manager_handle_get_pointer / get_tablet_tool_v2.
+pub fn get_device(mut mgr: CursorShapeManager, seat_client_id: u64, device_type: i64, device_id: u64) -> u64 {
+    let at = mgr.devices.len()
+    mgr.devices.push(ShapeDevice { seat_client_id, device_type, device_id, inert: false })
+    at
+}
+
+/// device_handle_set_shape: (ok, error_code). Invalid shape
+/// posts INVALID_SHAPE in C; inert device drops silently.
+pub fn set_shape(mut mgr: CursorShapeManager, idx: u64, serial: u32, shape: u32) -> (bool, i64) {
+    if mgr.devices[idx].inert {
+        return (false, -1)
+    }
+    if !shape_is_valid(shape) {
+        return (false, ERR_INVALID_SHAPE)
+    }
+    mgr.request_events.push(SetShapeEvent { device_idx: idx, serial, shape })
+    (true, -1)
+}
+
+pub fn device_destroyed(mut mgr: CursorShapeManager, idx: u64) {
+    mgr.devices[idx].inert = true
+}
+
+pub fn seat_client_destroyed(mut mgr: CursorShapeManager, seat_client_id: u64) {
+    let i = 0u64
+    while i < mgr.devices.len() {
+        if mgr.devices[i].seat_client_id == seat_client_id {
+            mgr.devices[i].inert = true
+        }
+        i = i + 1
+    }
+}
+
+test "cursor shape: devices, validation, request events" {
+    let mgr = new_manager()
+    let d = get_device(mut mgr, 42, DEVICE_POINTER, 7)
+    assert set_shape(mut mgr, d, 100, 2).0
+    assert mgr.request_events.len() == 1 && mgr.request_events[0].shape == 2
+    let (bad, err) = set_shape(mut mgr, d, 101, 99)
+    assert !bad && err == ERR_INVALID_SHAPE
+    assert shape_name(9) == "grab" && shape_name(1) == "default"
+    device_destroyed(mut mgr, d)
+    assert !set_shape(mut mgr, d, 102, 1).0
+}
