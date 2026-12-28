@@ -71,6 +71,21 @@ pub enum Obj {
     Drm { fd: i32 }
     DecoManager
     ToplevelDeco { toplevel: u32, mode: u32 }
+    Presentation
+    FracManager
+    FracSurface
+    TearingManager
+    Tearing
+    SinglePixelMgr
+    GammaMgr
+    XdgOutputMgr
+    XdgOutputObj
+    LayerShellMgr
+    LayerSurfaceObj { surface: u32 }
+    ScreencopyMgr
+    ScreencopyFrame
+    VPManager
+    VirtualPointer
     XdgWmBase
     Surface(SurfaceState)
     Pool(std.SharedReadMap)
@@ -174,6 +189,21 @@ fn consume_old(move old: Obj) needs { std.os.Libc } {
         Obj.Subcompositor => {},
         Obj.Subsurface { surface: _, parent: _ } => {},
         Obj.DataManager => {},
+        Obj.Presentation => {},
+        Obj.FracManager => {},
+        Obj.FracSurface => {},
+        Obj.TearingManager => {},
+        Obj.Tearing => {},
+        Obj.SinglePixelMgr => {},
+        Obj.GammaMgr => {},
+        Obj.XdgOutputMgr => {},
+        Obj.XdgOutputObj => {},
+        Obj.LayerShellMgr => {},
+        Obj.LayerSurfaceObj { surface: _ } => {},
+        Obj.ScreencopyMgr => {},
+        Obj.ScreencopyFrame => {},
+        Obj.VPManager => {},
+        Obj.VirtualPointer => {},
         Obj.DecoManager => {},
         Obj.ToplevelDeco { toplevel: _, mode: _ } => {},
         Obj.Dmabuf => {},
@@ -242,7 +272,7 @@ fn send_callback_done(mut c: Client, id: u32, serial: u32) {
 
 /// Globals announced to every new registry: name, interface, version.
 fn global_count() -> u64 {
-    10
+    56
 }
 
 fn global_at(index: u64) -> (u32, [u8], u32) {
@@ -256,7 +286,54 @@ fn global_at(index: u64) -> (u32, [u8], u32) {
         7 => (7, b"wl_data_device_manager", 4),
         8 => (8, b"zwp_linux_dmabuf_v1", 6),
         9 => (9, b"wl_drm", 2),
-        _ => (10, b"zxdg_decoration_manager_v1", 2),
+        10 => (10, b"zxdg_decoration_manager_v1", 2),
+        11 => (11, b"wp_presentation", 3),
+        12 => (12, b"wp_viewporter", 1),
+        13 => (13, b"wp_fractional_scale_manager_v1", 1),
+        14 => (14, b"wp_tearing_control_manager_v1", 1),
+        15 => (15, b"wp_security_context_manager_v1", 1),
+        16 => (16, b"wp_single_pixel_buffer_manager_v1", 1),
+        17 => (17, b"wp_cursor_shape_manager_v1", 2),
+        18 => (18, b"wp_content_type_manager_v1", 1),
+        19 => (19, b"wp_commit_timing_manager_v1", 1),
+        20 => (20, b"wp_alpha_modifier_v1", 1),
+        21 => (21, b"wp_color_representation_manager_v1", 1),
+        22 => (22, b"wp_drm_lease_device_v1", 1),
+        23 => (23, b"wp_linux_drm_syncobj_manager_v1", 1),
+        24 => (24, b"wp_pointer_warp_v1", 1),
+        25 => (25, b"wp_fifo_manager_v1", 1),
+        26 => (26, b"xdg_activation_v1", 1),
+        27 => (27, b"zxdg_output_manager_v1", 3),
+        28 => (28, b"ext_workspace_manager_v1", 1),
+        29 => (29, b"ext_session_lock_manager_v1", 1),
+        30 => (30, b"ext_data_control_manager_v1", 1),
+        31 => (31, b"ext_foreign_toplevel_list_v1", 1),
+        32 => (32, b"ext_idle_notifier_v1", 2),
+        33 => (33, b"ext_image_copy_capture_manager_v1", 1),
+        34 => (34, b"ext_background_effect_manager_v1", 1),
+        35 => (35, b"ext_transient_seat_manager_v1", 1),
+        36 => (36, b"zwp_relative_pointer_manager_v1", 1),
+        37 => (37, b"zwp_keyboard_shortcuts_inhibit_manager_v1", 1),
+        38 => (38, b"zwp_idle_inhibit_manager_v1", 1),
+        39 => (39, b"zwp_primary_selection_device_manager_v1", 1),
+        40 => (40, b"zwp_tablet_manager_v2", 1),
+        41 => (41, b"zwp_text_input_manager_v3", 2),
+        42 => (42, b"zwp_linux_explicit_synchronization_v1", 2),
+        43 => (43, b"xwayland_shell_v1", 1),
+        44 => (44, b"zwp_xwayland_keyboard_grab_manager_v1", 1),
+        45 => (45, b"xdg_wm_dialog_v1", 1),
+        46 => (46, b"xdg_toplevel_tag_manager_v1", 1),
+        47 => (47, b"xdg_toplevel_drag_manager_v1", 1),
+        48 => (48, b"xdg_toplevel_icon_manager_v1", 1),
+        49 => (49, b"xdg_session_manager_v1", 1),
+        50 => (50, b"xdg_system_bell_v1", 1),
+        51 => (51, b"zwlr_layer_shell_v1", 4),
+        52 => (52, b"zwlr_screencopy_manager_v1", 3),
+        53 => (53, b"zwlr_gamma_control_manager_v1", 1),
+        54 => (54, b"zwlr_virtual_pointer_manager_v1", 1),
+        55 => (55, b"wlr_data_control_manager_v1", 1),
+        56 => (56, b"zwlr_foreign_toplevel_manager_v1", 3),
+        _ => (56, b"zwlr_foreign_toplevel_manager_v1", 3),
     }
 }
 
@@ -291,6 +368,24 @@ fn object_for_global(name: [u8], version: u32) -> Obj {
         Obj.Dmabuf
     } else if bytes_equal(name, b"zxdg_decoration_manager_v1") {
         Obj.DecoManager
+    } else if bytes_equal(name, b"wp_presentation") {
+        Obj.Presentation
+    } else if bytes_equal(name, b"wp_fractional_scale_manager_v1") {
+        Obj.FracManager
+    } else if bytes_equal(name, b"wp_tearing_control_manager_v1") {
+        Obj.TearingManager
+    } else if bytes_equal(name, b"wp_single_pixel_buffer_manager_v1") {
+        Obj.SinglePixelMgr
+    } else if bytes_equal(name, b"zwlr_gamma_control_manager_v1") {
+        Obj.GammaMgr
+    } else if bytes_equal(name, b"zxdg_output_manager_v1") {
+        Obj.XdgOutputMgr
+    } else if bytes_equal(name, b"zwlr_layer_shell_v1") {
+        Obj.LayerShellMgr
+    } else if bytes_equal(name, b"zwlr_screencopy_manager_v1") {
+        Obj.ScreencopyMgr
+    } else if bytes_equal(name, b"zwlr_virtual_pointer_manager_v1") {
+        Obj.VPManager
     } else if bytes_equal(name, b"wl_drm") {
         Obj.Drm { fd: -1 }
     } else {
@@ -499,6 +594,10 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     send_output_events(mut c, id, version)
                 } else if new_obj is .Shm {
                     send_shm_formats(mut c, id)
+                } else if new_obj is .Presentation {
+                    let at = emit_begin(mut c, id, 0) // wp_presentation.clock_id
+                    wlood.wire.put_u32(mut c.out, 1) // CLOCK_MONOTONIC
+                    emit_end(mut c, at, id, 0)
                 }
                 let bound_obj = match move new_obj {
                     .Drm { fd: _ } => {
@@ -634,6 +733,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             }
             put_back(mut c, h.object, Obj.Surface(s))
             maybe_send_configure(mut c, h.object)
+            maybe_send_layer_configure(mut c, h.object)
         }
         Obj.XdgWmBase => {
             match h.opcode {
@@ -1000,12 +1100,254 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 }
             }
         }
+        Obj.Presentation => {
+            if h.opcode == 0 { // destroy
+                send_delete_id(mut c, h.object)
+                put_back(mut c, h.object, Obj.Gone)
+                return
+            }
+            put_back(mut c, h.object, Obj.Presentation)
+        }
+        Obj.FracManager => {
+            if h.opcode == 0 { // get_fractional_scale: new id, surface
+                let id = wlood.wire.read_u32(mut r)?
+                let _surface = wlood.wire.read_u32(mut r)?
+                push_object(mut c, id, Obj.FracSurface)
+                let at = emit_begin(mut c, id, 0) // preferred_scale
+                wlood.wire.put_u32(mut c.out, 120)
+                emit_end(mut c, at, id, 0)
+            }
+            put_back(mut c, h.object, Obj.FracManager)
+        }
+        Obj.FracSurface => {
+            if h.opcode == 0 { // destroy
+                send_delete_id(mut c, h.object)
+                put_back(mut c, h.object, Obj.Gone)
+                return
+            }
+            put_back(mut c, h.object, Obj.FracSurface)
+        }
+        Obj.TearingManager => {
+            if h.opcode == 0 { // get_tearing_control: new id, surface
+                let id = wlood.wire.read_u32(mut r)?
+                let _surface = wlood.wire.read_u32(mut r)?
+                push_object(mut c, id, Obj.Tearing)
+            }
+            put_back(mut c, h.object, Obj.TearingManager)
+        }
+        Obj.Tearing => {
+            match h.opcode {
+                0 => { // set_hint: always answer as-is (0)
+                    let _hint = wlood.wire.read_u32(mut r) ?? 0
+                    let at = emit_begin(mut c, h.object, 0) // configure
+                    wlood.wire.put_u32(mut c.out, 0)
+                    emit_end(mut c, at, h.object, 0)
+                }
+                1 => { // destroy
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.Tearing)
+        }
+        Obj.SinglePixelMgr => {
+            if h.opcode == 0 { // create_u32_rgba_rgba: new id, r, g, b, a
+                let id = wlood.wire.read_u32(mut r)?
+                let cr = wlood.wire.read_u32(mut r) ?? 0
+                let cg = wlood.wire.read_u32(mut r) ?? 0
+                let cb = wlood.wire.read_u32(mut r) ?? 0
+                let ca = wlood.wire.read_u32(mut r) ?? 0
+                let px = std.Vec.with_capacity_u8(4)
+                std.Vec.push_u32_le(mut px, (ca & 0xff) << 24 | (cr & 0xff) << 16 | (cg & 0xff) << 8 | (cb & 0xff))
+                let map = std.SharedReadMap.from_bytes(std.bytes.Bytes.from_vec(px))
+                let synth = c.next_synth
+                c.next_synth = c.next_synth + 1
+                push_object(mut c, synth, Obj.Pool(map))
+                push_object(mut c, id, Obj.Buffer(BufferState {
+                    pool: synth, offset: 0, width: 1, height: 1, stride: 4, format: 0,
+                }))
+            }
+            put_back(mut c, h.object, Obj.SinglePixelMgr)
+        }
+        Obj.GammaMgr => {
+            if h.opcode == 0 { // get_gamma_control: new id, output
+                let id = wlood.wire.read_u32(mut r)?
+                let _output = wlood.wire.read_u32(mut r) ?? 0
+                push_object(mut c, id, Obj.Generic)
+                let at = emit_begin(mut c, id, 0) // gamma_size: none (no real LUT)
+                wlood.wire.put_u32(mut c.out, 0)
+                emit_end(mut c, at, id, 0)
+            }
+            put_back(mut c, h.object, Obj.GammaMgr)
+        }
+        Obj.XdgOutputMgr => {
+            if h.opcode == 0 { // get_xdg_output: new id, output
+                let id = wlood.wire.read_u32(mut r)?
+                let _output = wlood.wire.read_u32(mut r) ?? 0
+                push_object(mut c, id, Obj.XdgOutputObj)
+                let at = emit_begin(mut c, id, 0) // logical_position
+                wlood.wire.put_i32(mut c.out, 0)
+                wlood.wire.put_i32(mut c.out, 0)
+                emit_end(mut c, at, id, 0)
+                at = emit_begin(mut c, id, 1) // logical_size
+                wlood.wire.put_i32(mut c.out, OUTPUT_W.to_i32())
+                wlood.wire.put_i32(mut c.out, OUTPUT_H.to_i32())
+                emit_end(mut c, at, id, 1)
+                at = emit_begin(mut c, id, 3) // name (v2+)
+                wlood.wire.put_len_string(mut c.out, b"wlood-0")
+                emit_end(mut c, at, id, 3)
+                at = emit_begin(mut c, id, 2) // done
+                emit_end(mut c, at, id, 2)
+            }
+            put_back(mut c, h.object, Obj.XdgOutputMgr)
+        }
+        Obj.XdgOutputObj => {
+            if h.opcode == 0 { // destroy
+                send_delete_id(mut c, h.object)
+                put_back(mut c, h.object, Obj.Gone)
+                return
+            }
+            put_back(mut c, h.object, Obj.XdgOutputObj)
+        }
+        Obj.LayerShellMgr => {
+            if h.opcode == 0 { // get_layer_surface: new id, surface, output, layer, namespace
+                let id = wlood.wire.read_u32(mut r)?
+                let surface = wlood.wire.read_u32(mut r)?
+                let _output = wlood.wire.read_u32(mut r) ?? 0
+                let _layer = wlood.wire.read_u32(mut r) ?? 0
+                let _ns = wlood.wire.read_string(mut r) ?? b""
+                push_object(mut c, id, Obj.LayerSurfaceObj { surface })
+            }
+            put_back(mut c, h.object, Obj.LayerShellMgr)
+        }
+        Obj.LayerSurfaceObj { surface } => {
+            match h.opcode {
+                8 => { // destroy
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                6 => { // ack_configure(serial): ignored
+                    let _serial = wlood.wire.read_u32(mut r) ?? 0
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.LayerSurfaceObj { surface })
+        }
+        Obj.ScreencopyMgr => {
+            match h.opcode {
+                0 => { // capture_output: mode, output, new frame id
+                    let _mode = wlood.wire.read_u32(mut r) ?? 0
+                    let _output = wlood.wire.read_u32(mut r) ?? 0
+                    let id = wlood.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.ScreencopyFrame)
+                    let at = emit_begin(mut c, id, 0) // buffer(format, w, h, stride)
+                    wlood.wire.put_u32(mut c.out, 0)
+                    wlood.wire.put_u32(mut c.out, OUTPUT_W)
+                    wlood.wire.put_u32(mut c.out, OUTPUT_H)
+                    wlood.wire.put_u32(mut c.out, OUTPUT_W * 4)
+                    emit_end(mut c, at, id, 0)
+                }
+                1 => { // capture_output_region: mode, output, x, y, w, h, new frame id
+                    let _mode = wlood.wire.read_u32(mut r) ?? 0
+                    let _output = wlood.wire.read_u32(mut r) ?? 0
+                    let _x = wlood.wire.read_i32(mut r) ?? 0
+                    let _y = wlood.wire.read_i32(mut r) ?? 0
+                    let id = wlood.wire.read_u32(mut r)?
+                    let _w = wlood.wire.read_i32(mut r) ?? 0
+                    let _h = wlood.wire.read_i32(mut r) ?? 0
+                    push_object(mut c, id, Obj.ScreencopyFrame)
+                    let at = emit_begin(mut c, id, 0)
+                    wlood.wire.put_u32(mut c.out, 0)
+                    wlood.wire.put_u32(mut c.out, OUTPUT_W)
+                    wlood.wire.put_u32(mut c.out, OUTPUT_H)
+                    wlood.wire.put_u32(mut c.out, OUTPUT_W * 4)
+                    emit_end(mut c, at, id, 0)
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.ScreencopyMgr)
+        }
+        Obj.ScreencopyFrame => {
+            match h.opcode {
+                0 => { // copy(buffer): stub — signal ready (pixels not copied)
+                    let _buffer = wlood.wire.read_u32(mut r) ?? 0
+                    let at = emit_begin(mut c, h.object, 1) // ready(tv_sec_hi, tv_sec_lo, tv_nsec)
+                    wlood.wire.put_u32(mut c.out, 0)
+                    wlood.wire.put_u32(mut c.out, 0)
+                    wlood.wire.put_u32(mut c.out, 0)
+                    emit_end(mut c, at, h.object, 1)
+                }
+                3 => { // destroy
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.ScreencopyFrame)
+        }
+        Obj.VPManager => {
+            if h.opcode == 0 { // create_virtual_pointer: new id, seat
+                let id = wlood.wire.read_u32(mut r)?
+                let _seat = wlood.wire.read_u32(mut r) ?? 0
+                push_object(mut c, id, Obj.VirtualPointer)
+            }
+            put_back(mut c, h.object, Obj.VPManager)
+        }
+        Obj.VirtualPointer => {
+            match h.opcode {
+                0 => { // motion(time, x, y fixed): forward as host pointer motion
+                    let time = wlood.wire.read_u32(mut r) ?? 0
+                    let x = wlood.wire.read_fixed(mut r) ?? 0
+                    let y = wlood.wire.read_fixed(mut r) ?? 0
+                    dispatch_input(mut c, wlood.nested.InputEvent { kind: 3, x, y, button: 0, state: 0, time, key: 0, surface: 0 })
+                }
+                1 => { // button(time, button, state)
+                    let time = wlood.wire.read_u32(mut r) ?? 0
+                    let button = wlood.wire.read_u32(mut r) ?? 0
+                    let state = wlood.wire.read_u32(mut r) ?? 0
+                    dispatch_input(mut c, wlood.nested.InputEvent { kind: 4, x: 0, y: 0, button, state, time, key: 0, surface: 0 })
+                }
+                2 => { // axis(time, axis, value fixed)
+                    let time = wlood.wire.read_u32(mut r) ?? 0
+                    let axis = wlood.wire.read_u32(mut r) ?? 0
+                    let value = wlood.wire.read_fixed(mut r) ?? 0
+                    dispatch_input(mut c, wlood.nested.InputEvent { kind: 5, x: value, y: 0, button: axis, state: 0, time, key: 0, surface: 0 })
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.VirtualPointer)
+        }
         Obj.Generic => { put_back(mut c, h.object, Obj.Generic) }
     }
 }
 
 /// After a surface commit, send the first xdg configure pair for its
 /// toplevel (once). No-op for plain surfaces.
+/// Send a zwlr_layer_surface configure for `surface_id` if it has a layer role.
+fn maybe_send_layer_configure(mut c: Client, surface_id: u32) {
+    let layer_id = 0u32
+    for entry in c.entries {
+        if entry.obj is .LayerSurfaceObj { surface } {
+            if surface == surface_id {
+                layer_id = entry.id
+            }
+        }
+    }
+    if layer_id != 0 {
+        let (w, h) = surface_size(c, surface_id)
+        let serial = next_serial(mut c)
+        let at = emit_begin(mut c, layer_id, 0) // layer_surface.configure
+        wlood.wire.put_u32(mut c.out, serial)
+        wlood.wire.put_u32(mut c.out, w.to_u32())
+        wlood.wire.put_u32(mut c.out, h.to_u32())
+        emit_end(mut c, at, layer_id, 0)
+    }
+}
+
 fn maybe_send_configure(mut c: Client, surface_id: u32) needs { std.os.Libc } {
     for i in 0..c.entries.len() {
         let entry_id = c.entries[i].id
