@@ -411,9 +411,13 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                     if has_ptr {
                         damages.push(wlood.server.WinRect { x0: px - 40, y0: py - 40, x1: px + 40, y1: py + 40 })
                     }
-                    conns[dmi].last_ptr_has = has_ptr
-                    conns[dmi].last_ptr_x = px
-                    conns[dmi].last_ptr_y = py
+                    // NOTE: last_ptr_* NOT advanced here. If this
+                    // frame's present is throttled, the damage is
+                    // dropped this iteration; advancing now would
+                    // lose the old-position rect forever and leave
+                    // a ghost arrow. It advances in the mark loop
+                    // after a successful present (mark_shown-style).
+                    let _ = has_ptr
                 }
             }
             dmi = dmi + 1
@@ -476,6 +480,9 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 if !conns[mi].dead {
                     wlood.server.mark_shown(mut conns[mi].client)
                     conns[mi].client.dirty = false
+                    conns[mi].last_ptr_has = wlood.server.has_ptr_surface(conns[mi].client)
+                    conns[mi].last_ptr_x = conns[mi].client.ptr_x
+                    conns[mi].last_ptr_y = conns[mi].client.ptr_y
                 }
                 mi = mi + 1
             }
