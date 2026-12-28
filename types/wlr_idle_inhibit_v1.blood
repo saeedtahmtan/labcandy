@@ -1,0 +1,71 @@
+/// Converted from wlroots `types/wlr_idle_inhibit_v1.c`:
+/// inhibitor objects per surface; idle is inhibited while
+/// any live inhibitor exists; surface destroy removes it.
+namespace wlood.types.wlr_idle_inhibit_v1
+
+pub struct Inhibitor {
+    pub surface_id: u64,
+    pub inert: bool,
+}
+
+pub struct IdleInhibitManager {
+    pub inhibitors: Vec<Inhibitor>,
+    pub next_id: u64,
+}
+
+pub fn new_manager() -> IdleInhibitManager {
+    IdleInhibitManager { inhibitors: std.Vec.new(), next_id: 1 }
+}
+
+/// manager_handle_create_inhibitor.
+pub fn create_inhibitor(mut mgr: IdleInhibitManager, surface_id: u64) -> u64 {
+    let idx = mgr.inhibitors.len()
+    mgr.inhibitors.push(Inhibitor { surface_id, inert: false })
+    idx
+}
+
+pub fn destroy_inhibitor(mut mgr: IdleInhibitManager, idx: u64) {
+    mgr.inhibitors[idx].inert = true
+}
+
+pub fn surface_destroyed(mut mgr: IdleInhibitManager, surface_id: u64) {
+    let i = 0u64
+    while i < mgr.inhibitors.len() {
+        if mgr.inhibitors[i].surface_id == surface_id {
+            mgr.inhibitors[i].inert = true
+        }
+        i = i + 1
+    }
+}
+
+/// Inhibited if any live inhibitor exists (any surface).
+pub fn is_inhibited(mgr: IdleInhibitManager) -> bool {
+    for inh in mgr.inhibitors.view_of() {
+        if !inh.inert {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_surface_inhibited(mgr: IdleInhibitManager, surface_id: u64) -> bool {
+    for inh in mgr.inhibitors.view_of() {
+        if !inh.inert && inh.surface_id == surface_id {
+            return true
+        }
+    }
+    false
+}
+
+test "idle inhibit: create/destroy/surface-destroy gating" {
+    let mgr = new_manager()
+    assert !is_inhibited(mgr)
+    let a = create_inhibitor(mut mgr, 1)
+    let b = create_inhibitor(mut mgr, 2)
+    assert is_inhibited(mgr) && is_surface_inhibited(mgr, 2)
+    destroy_inhibitor(mut mgr, a)
+    assert is_inhibited(mgr)
+    surface_destroyed(mut mgr, 2)
+    assert !is_inhibited(mgr)
+    let _ = b
+}

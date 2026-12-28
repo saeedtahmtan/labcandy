@@ -1,0 +1,85 @@
+/// Converted from wlroots `types/wlr_fractional_scale_v1.c`:
+/// per-surface fractional-scale info created on
+/// get_fractional_scale (immediate preferred_scale send),
+/// notify_scale on output-scale change (double_to_v120).
+namespace wlood.types.wlr_fractional_scale_v1
+
+pub struct ScaleInfo {
+    pub surface_id: u64,
+    pub scale120: u32,
+    pub inert: bool,
+}
+
+pub struct FractionalScaleManager {
+    pub items: Vec<ScaleInfo>,
+}
+
+pub fn new_manager() -> FractionalScaleManager {
+    FractionalScaleManager { items: std.Vec.new() }
+}
+
+/// double_to_v120 in C: round(scale * 120).
+pub fn double_to_v120(scale: f64) -> u32 {
+    if scale <= 0.0 {
+        return 0
+    }
+    (scale * 120.0 + 0.5).to_u32()
+}
+
+pub fn find(mgr: FractionalScaleManager, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].surface_id == surface_id && !mgr.items[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// handle_get_fractional_scale: create info, send current
+/// preferred scale immediately. Returns (index, scale120 sent).
+pub fn get_fractional_scale(mut mgr: FractionalScaleManager, surface_id: u64, current_scale: f64) -> (u64, u32) {
+    let idx = find(mgr, surface_id)
+    let v120 = double_to_v120(current_scale)
+    if idx >= 0 {
+        return (idx.to_u64(), mgr.items[idx.to_u64()].scale120)
+    }
+    let at = mgr.items.len()
+    mgr.items.push(ScaleInfo { surface_id, scale120: v120, inert: false })
+    (at, v120)
+}
+
+/// wlr_fractional_scale_v1_notify_scale: returns (changed, value120).
+pub fn notify_scale(mut mgr: FractionalScaleManager, surface_id: u64, scale: f64) -> (bool, u32) {
+    let idx = find(mgr, surface_id)
+    if idx < 0 {
+        return (false, 0)
+    }
+    let v120 = double_to_v120(scale)
+    let i = idx.to_u64()
+    if mgr.items[i].scale120 == v120 {
+        return (false, v120)
+    }
+    mgr.items[i].scale120 = v120
+    (true, v120)
+}
+
+pub fn surface_destroyed(mut mgr: FractionalScaleManager, surface_id: u64) {
+    let idx = find(mgr, surface_id)
+    if idx >= 0 {
+        mgr.items[idx.to_u64()].inert = true
+    }
+}
+
+test "fractional scale: create sends scale, notify dedupes" {
+    let mgr = new_manager()
+    let (idx, v) = get_fractional_scale(mut mgr, 1, 1.5)
+    assert v == 180 && idx == 0
+    let (changed, v2) = notify_scale(mut mgr, 1, 1.5)
+    assert !changed && v2 == 180
+    let (changed2, v3) = notify_scale(mut mgr, 1, 2.0)
+    assert changed2 && v3 == 240
+    surface_destroyed(mut mgr, 1)
+    assert find(mgr, 1) == -1
+}

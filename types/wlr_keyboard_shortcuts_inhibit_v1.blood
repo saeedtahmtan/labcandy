@@ -1,0 +1,82 @@
+/// Converted from wlroots
+/// `types/wlr_keyboard_shortcuts_inhibit_v1.c` (core):
+/// per-(surface,seat) inhibitors, created only for the
+/// keyboard-focused surface (else error), destroyed with
+/// the surface or on focus loss; active state reported to
+/// the seat so bindings can be bypassed.
+namespace wlood.types.wlr_keyboard_shortcuts_inhibit_v1
+
+pub struct Inhibitor {
+    pub surface_id: u64,
+    pub seat_id: u64,
+    pub active: bool,
+    pub inert: bool,
+}
+
+pub struct KeyboardShortcutsInhibitManager {
+    pub inhibitors: Vec<Inhibitor>,
+}
+
+pub fn new_manager() -> KeyboardShortcutsInhibitManager {
+    KeyboardShortcutsInhibitManager { inhibitors: std.Vec.new() }
+}
+
+/// manager_handle_inhibit_shortcuts: succeeds only when the
+/// surface currently has keyboard focus on that seat.
+pub fn inhibit(mut mgr: KeyboardShortcutsInhibitManager, surface_id: u64, seat_id: u64, surface_has_kb_focus: bool) -> (bool, u64) {
+    if !surface_has_kb_focus {
+        return (false, 0)
+    }
+    let idx = mgr.inhibitors.len()
+    mgr.inhibitors.push(Inhibitor { surface_id, seat_id, active: true, inert: false })
+    (true, idx)
+}
+
+pub fn destroy_inhibitor(mut mgr: KeyboardShortcutsInhibitManager, idx: u64) {
+    mgr.inhibitors[idx].active = false
+    mgr.inhibitors[idx].inert = true
+}
+
+pub fn surface_destroyed(mut mgr: KeyboardShortcutsInhibitManager, surface_id: u64) {
+    let i = 0u64
+    while i < mgr.inhibitors.len() {
+        if mgr.inhibitors[i].surface_id == surface_id {
+            mgr.inhibitors[i].active = false
+            mgr.inhibitors[i].inert = true
+        }
+        i = i + 1
+    }
+}
+
+/// Focus loss deactivates inhibitors for that surface/seat.
+pub fn on_focus_loss(mut mgr: KeyboardShortcutsInhibitManager, surface_id: u64, seat_id: u64) {
+    let i = 0u64
+    while i < mgr.inhibitors.len() {
+        let inh = mgr.inhibitors[i]
+        if inh.surface_id == surface_id && inh.seat_id == seat_id && !inh.inert {
+            mgr.inhibitors[i].active = false
+        }
+        i = i + 1
+    }
+}
+
+pub fn is_inhibited(mgr: KeyboardShortcutsInhibitManager, surface_id: u64, seat_id: u64) -> bool {
+    for inh in mgr.inhibitors.view_of() {
+        if !inh.inert && inh.active && inh.surface_id == surface_id && inh.seat_id == seat_id {
+            return true
+        }
+    }
+    false
+}
+
+test "shortcuts inhibit: focus gate, destroy, focus loss" {
+    let mgr = new_manager()
+    let (bad, _) = inhibit(mut mgr, 1, 10, false)
+    assert !bad
+    let (ok, idx) = inhibit(mut mgr, 1, 10, true)
+    assert ok && is_inhibited(mgr, 1, 10)
+    on_focus_loss(mut mgr, 1, 10)
+    assert !is_inhibited(mgr, 1, 10)
+    destroy_inhibitor(mut mgr, idx)
+    assert mgr.inhibitors[idx].inert
+}

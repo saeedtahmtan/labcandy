@@ -1,0 +1,156 @@
+/// Converted from wlroots `types/wlr_viewporter.c`:
+/// wp_viewport set_source/set_destination validation and
+/// client-commit checks (integer src size without dst,
+/// source-within-buffer bounds), operating on the pending
+/// wlr_surface_state viewport. Error returns are the
+/// wp_viewport.error codes (bad_value=0, bad_size=1,
+/// out_of_buffer=2; -1 = no error here).
+namespace wlood.types.wlr_viewporter
+
+pub const ERR_BAD_VALUE: i64 = 0
+pub const ERR_BAD_SIZE: i64 = 1
+pub const ERR_OUT_OF_BUFFER: i64 = 2
+pub const ERR_VIEWPORT_EXISTS: i64 = 0
+
+pub struct Viewport {
+    pub surface_id: u64,
+    pub inert: bool,
+}
+
+pub struct Viewporter {
+    pub viewports: Vec<Viewport>,
+}
+
+pub fn new_viewporter() -> Viewporter {
+    Viewporter { viewports: std.Vec.new() }
+}
+
+pub fn find(vp: Viewporter, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < vp.viewports.len() {
+        if vp.viewports[i].surface_id == surface_id && !vp.viewports[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// viewporter_handle_get_viewport: one viewport per surface.
+pub fn get_viewport(mut vp: Viewporter, surface_id: u64) -> (bool, u64) {
+    if find(vp, surface_id) >= 0 {
+        return (false, 0)
+    }
+    let idx = vp.viewports.len()
+    vp.viewports.push(Viewport { surface_id, inert: false })
+    (true, idx)
+}
+
+fn fixed_to_double(v: i32) -> f64 {
+    v.to_f64() / 256.0
+}
+
+/// viewport_handle_set_source. Returns error code or -1.
+pub fn set_source(surf: wlood.types.wlr_compositor.Surface, x_fixed: i32, y_fixed: i32, w_fixed: i32, h_fixed: i32) -> (wlood.types.wlr_compositor.Surface, i64) {
+    let x = fixed_to_double(x_fixed)
+    let y = fixed_to_double(y_fixed)
+    let w = fixed_to_double(w_fixed)
+    let h = fixed_to_double(h_fixed)
+    let s = wlood.types.wlr_compositor.clone_surface(surf)
+    if x == -1.0 && y == -1.0 && w == -1.0 && h == -1.0 {
+        s.pending.viewport.has_src = false
+    } else if x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0 {
+        return (s, ERR_BAD_VALUE)
+    } else {
+        s.pending.viewport.has_src = true
+    }
+    s.pending.viewport.src = wlood.util.box.FBox { x, y, width: w, height: h }
+    s.pending.committed = s.pending.committed | wlood.types.wlr_compositor.ST_VIEWPORT
+    (s, -1)
+}
+
+/// viewport_handle_set_destination.
+pub fn set_destination(surf: wlood.types.wlr_compositor.Surface, width: i64, height: i64) -> (wlood.types.wlr_compositor.Surface, i64) {
+    let s = wlood.types.wlr_compositor.clone_surface(surf)
+    if width == -1 && height == -1 {
+        s.pending.viewport.has_dst = false
+    } else if width <= 0 || height <= 0 {
+        return (s, ERR_BAD_VALUE)
+    } else {
+        s.pending.viewport.has_dst = true
+    }
+    s.pending.viewport.dst_width = width
+    s.pending.viewport.dst_height = height
+    s.pending.committed = s.pending.committed | wlood.types.wlr_compositor.ST_VIEWPORT
+    (s, -1)
+}
+
+fn check_src_bounds(st: wlood.types.wlr_compositor.State) -> bool {
+    let scale = if st.scale == 0 { 1 } else { st.scale }
+    let width = st.buffer_width / scale
+    let height = st.buffer_height / scale
+    let (sw, sh) = wlood.util.transform.coords(st.transform, width, height)
+    width = sw
+    height = sh
+    let src = st.viewport.src
+    src.x + src.width <= width.to_f64() && src.y + src.height <= height.to_f64()
+}
+
+/// viewport_handle_surface_client_commit validation.
+/// Returns error code or -1 when the commit may proceed.
+pub fn on_client_commit(surf: wlood.types.wlr_compositor.Surface) -> i64 {
+    let st = wlood.types.wlr_compositor.clone_state(surf.pending)
+    if !st.viewport.has_dst && st.viewport.has_src {
+        let w = st.viewport.src.width
+        let h = st.viewport.src.height
+        if std.f64.floor(w) != w || std.f64.floor(h) != h {
+            return ERR_BAD_SIZE
+        }
+    }
+    if st.viewport.has_src && st.has_buffer && !check_src_bounds(st) {
+        return ERR_OUT_OF_BUFFER
+    }
+    -1
+}
+
+/// viewport_destroy: clear pending viewport + mark committed.
+pub fn destroy_viewport(mut vp: Viewporter, idx: u64, surf: wlood.types.wlr_compositor.Surface) -> wlood.types.wlr_compositor.Surface {
+    let s = wlood.types.wlr_compositor.clone_surface(surf)
+    s.pending.viewport.has_src = false
+    s.pending.viewport.has_dst = false
+    s.pending.committed = s.pending.committed | wlood.types.wlr_compositor.ST_VIEWPORT
+    vp.viewports[idx].inert = true
+    s
+}
+
+pub fn surface_destroyed(mut vp: Viewporter, surface_id: u64) {
+    let i = 0u64
+    while i < vp.viewports.len() {
+        if vp.viewports[i].surface_id == surface_id {
+            vp.viewports[i].inert = true
+        }
+        i = i + 1
+    }
+}
+
+test "viewporter: source/dst validation and bounds" {
+    let surf = wlood.types.wlr_compositor.new_surface(1)
+    let (s1, err) = set_source(surf, 0, 0, 256, 256)
+    assert err == -1 && s1.pending.viewport.has_src && s1.pending.viewport.src.width == 1.0
+    let (_, err2) = set_source(surf, -256, -256, -256, -256)
+    assert err2 == -1
+    let (_, err3) = set_source(surf, -512, 0, 256, 256)
+    assert err3 == ERR_BAD_VALUE
+    let (s4, err4) = set_destination(surf, 800, 600)
+    assert err4 == -1 && s4.pending.viewport.has_dst && s4.pending.viewport.dst_width == 800
+    let (_, err5) = set_destination(surf, 0, 100)
+    assert err5 == ERR_BAD_VALUE
+    // fractional src without dst rejected at commit check
+    let (s6, _) = set_source(surf, 0, 0, 128, 256)
+    assert on_client_commit(s6) == ERR_BAD_SIZE
+    let vp = new_viewporter()
+    let (ok, _) = get_viewport(mut vp, 1)
+    assert ok
+    let (ok2, _) = get_viewport(mut vp, 1)
+    assert !ok2
+}

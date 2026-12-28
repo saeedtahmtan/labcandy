@@ -1,0 +1,80 @@
+/// Converted from wlroots `types/wlr_relative_pointer_v1.c`:
+/// relative-pointer objects bound to seat pointers, destroyed
+/// with the pointer/seat; send_relative_motion forwards
+/// unaccelerated deltas as wl_fixed pairs to every live
+/// relative pointer for that pointer (the C loops them).
+namespace wlood.types.wlr_relative_pointer_v1
+
+pub struct RelativePointer {
+    pub pointer_id: u64,
+    pub inert: bool,
+}
+
+pub struct RelativePointerManager {
+    pub pointers: Vec<RelativePointer>,
+}
+
+pub fn new_manager() -> RelativePointerManager {
+    RelativePointerManager { pointers: std.Vec.new() }
+}
+
+/// manager_handle_get_relative_pointer: one per wl_pointer.
+pub fn get_relative_pointer(mut mgr: RelativePointerManager, pointer_id: u64) -> (bool, u64) {
+    let i = 0u64
+    while i < mgr.pointers.len() {
+        if mgr.pointers[i].pointer_id == pointer_id && !mgr.pointers[i].inert {
+            return (false, i)
+        }
+        i = i + 1
+    }
+    let at = mgr.pointers.len()
+    mgr.pointers.push(RelativePointer { pointer_id, inert: false })
+    (true, at)
+}
+
+pub fn on_pointer_destroy(mut mgr: RelativePointerManager, pointer_id: u64) {
+    let i = 0u64
+    while i < mgr.pointers.len() {
+        if mgr.pointers[i].pointer_id == pointer_id {
+            mgr.pointers[i].inert = true
+        }
+        i = i + 1
+    }
+}
+
+/// wlr_relative_pointer_manager_v1_send_relative_motion:
+/// returns wl_fixed (24.8) deltas when a live relative
+/// pointer exists for this pointer, else (false,0,0).
+pub fn send_relative_motion(mgr: RelativePointerManager, pointer_id: u64, dx_unaccel: f64, dy_unaccel: f64) -> (bool, i32, i32) {
+    let i = 0u64
+    while i < mgr.pointers.len() {
+        if mgr.pointers[i].pointer_id == pointer_id && !mgr.pointers[i].inert {
+            return (true, to_fixed(dx_unaccel), to_fixed(dy_unaccel))
+        }
+        i = i + 1
+    }
+    (false, 0, 0)
+}
+
+fn to_fixed(v: f64) -> i32 {
+    if v >= 0.0 {
+        (v * 256.0 + 0.5).to_i32()
+    } else {
+        (v * 256.0 - 0.5).to_i32()
+    }
+}
+
+test "relative pointer: create, motion gating, destroy" {
+    let mgr = new_manager()
+    let (created, idx) = get_relative_pointer(mut mgr, 42)
+    assert created && idx == 0
+    let (created2, _) = get_relative_pointer(mut mgr, 42)
+    assert !created2
+    let (sent, dx, dy) = send_relative_motion(mgr, 42, 1.5, -2.25)
+    assert sent && dx == 384 && dy == -576
+    let (sent2, _, _) = send_relative_motion(mgr, 99, 1.0, 1.0)
+    assert !sent2
+    on_pointer_destroy(mut mgr, 42)
+    let (sent3, _, _) = send_relative_motion(mgr, 42, 1.0, 1.0)
+    assert !sent3
+}

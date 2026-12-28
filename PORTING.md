@@ -124,7 +124,7 @@ glue modules are marked `extra`.
 | `types/tablet_v2/wlr_tablet_v2_pad.c` | `types/tablet_v2/wlr_tablet_v2_pad.blood` | pending |
 | `types/tablet_v2/wlr_tablet_v2_tablet.c` | `types/tablet_v2/wlr_tablet_v2_tablet.blood` | pending |
 | `types/tablet_v2/wlr_tablet_v2_tool.c` | `types/tablet_v2/wlr_tablet_v2_tool.blood` | pending |
-| `types/wlr_alpha_modifier_v1.c` | `types/wlr_alpha_modifier_v1.blood` | pending |
+| `types/wlr_alpha_modifier_v1.c` | `types/wlr_alpha_modifier_v1.blood` | converted: multiplier pending->current synced state, opacity query |
 | `types/wlr_color_management_v1.c` | `types/wlr_color_management_v1.blood` | pending |
 | `types/wlr_color_representation_v1.c` | `types/wlr_color_representation_v1.blood` | pending |
 | `types/wlr_compositor.c` | `types/wlr_compositor.blood` | converted (core): surface state machine, finalize/damage-update/commit, opaque/input regions, frame callbacks (wire dispatch pending protocol layer) |
@@ -143,15 +143,15 @@ glue modules are marked `extra`.
 | `types/wlr_ext_workspace_v1.c` | `types/wlr_ext_workspace_v1.blood` | pending |
 | `types/wlr_fixes.c` | `types/wlr_fixes.blood` | pending |
 | `types/wlr_foreign_toplevel_management_v1.c` | `types/wlr_foreign_toplevel_management_v1.blood` | pending |
-| `types/wlr_fractional_scale_v1.c` | `types/wlr_fractional_scale_v1.blood` | pending |
+| `types/wlr_fractional_scale_v1.c` | `types/wlr_fractional_scale_v1.blood` | converted: per-surface preferred scale (v120), notify dedupe, destroy on surface loss |
 | `types/wlr_gamma_control_v1.c` | `types/wlr_gamma_control_v1.blood` | pending |
-| `types/wlr_idle_inhibit_v1.c` | `types/wlr_idle_inhibit_v1.blood` | pending |
+| `types/wlr_idle_inhibit_v1.c` | `types/wlr_idle_inhibit_v1.blood` | converted: inhibitor create/destroy/surface-destroy, global inhibited query |
 | `types/wlr_idle_notify_v1.c` | `types/wlr_idle_notify_v1.blood` | pending |
 | `types/wlr_input_device.c` | `types/wlr_input_device.blood` | pending |
 | `types/wlr_input_method_v2.c` | `types/wlr_input_method_v2.blood` | pending |
 | `types/wlr_keyboard.c` | `types/wlr_keyboard.blood` | pending |
 | `types/wlr_keyboard_group.c` | `types/wlr_keyboard_group.blood` | pending |
-| `types/wlr_keyboard_shortcuts_inhibit_v1.c` | `types/wlr_keyboard_shortcuts_inhibit_v1.blood` | pending |
+| `types/wlr_keyboard_shortcuts_inhibit_v1.c` | `types/wlr_keyboard_shortcuts_inhibit_v1.blood` | converted: focus-gated inhibitor create, focus-loss deactivation, destroy |
 | `types/wlr_layer_shell_v1.c` | `types/wlr_layer_shell_v1.blood` | pending |
 | `types/wlr_linux_dmabuf_v1.c` | `types/wlr_linux_dmabuf_v1.blood` | pending |
 | `types/wlr_linux_drm_syncobj_v1.c` | `types/wlr_linux_drm_syncobj_v1.blood` | pending |
@@ -168,7 +168,7 @@ glue modules are marked `extra`.
 | `types/wlr_primary_selection.c` | `types/wlr_primary_selection.blood` | pending |
 | `types/wlr_primary_selection_v1.c` | `types/wlr_primary_selection_v1.blood` | pending |
 | `types/wlr_region.c` | `types/wlr_region.blood` | pending |
-| `types/wlr_relative_pointer_v1.c` | `types/wlr_relative_pointer_v1.blood` | pending |
+| `types/wlr_relative_pointer_v1.c` | `types/wlr_relative_pointer_v1.blood` | converted: per-pointer relative objects, pointer destroy cleanup, wl_fixed motion forwarding |
 | `types/wlr_screencopy_v1.c` | `types/wlr_screencopy_v1.blood` | pending |
 | `types/wlr_security_context_v1.c` | `types/wlr_security_context_v1.blood` | pending |
 | `types/wlr_server_decoration.c` | `types/wlr_server_decoration.blood` | pending |
@@ -183,7 +183,7 @@ glue modules are marked `extra`.
 | `types/wlr_text_input_v3.c` | `types/wlr_text_input_v3.blood` | pending |
 | `types/wlr_touch.c` | `types/wlr_touch.blood` | pending |
 | `types/wlr_transient_seat_v1.c` | `types/wlr_transient_seat_v1.blood` | pending |
-| `types/wlr_viewporter.c` | `types/wlr_viewporter.blood` | pending |
+| `types/wlr_viewporter.c` | `types/wlr_viewporter.blood` | converted: viewport source/destination validation + client-commit bounds checks on pending surface state |
 | `types/wlr_virtual_keyboard_v1.c` | `types/wlr_virtual_keyboard_v1.blood` | pending |
 | `types/wlr_virtual_pointer_v1.c` | `types/wlr_virtual_pointer_v1.blood` | pending |
 | `types/wlr_xcursor_manager.c` | `types/wlr_xcursor_manager.blood` | pending |

@@ -1,0 +1,75 @@
+/// Converted from wlroots `types/wlr_alpha_modifier_v1.c`:
+/// per-surface alpha multiplier synced state (pending ->
+/// current on commit, init 1.0). Scene surface reads the
+/// current multiplier as node opacity.
+namespace wlood.types.wlr_alpha_modifier_v1
+
+pub struct AlphaState {
+    pub surface_id: u64,
+    pub pending_multiplier: f64,
+    pub current_multiplier: f64,
+    pub inert: bool,
+}
+
+pub struct AlphaModifierManager {
+    pub items: Vec<AlphaState>,
+}
+
+pub fn new_manager() -> AlphaModifierManager {
+    AlphaModifierManager { items: std.Vec.new() }
+}
+
+pub fn find(mgr: AlphaModifierManager, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].surface_id == surface_id && !mgr.items[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// manager_handle_get_surface.
+pub fn get_surface(mut mgr: AlphaModifierManager, surface_id: u64) -> u64 {
+    let idx = find(mgr, surface_id)
+    if idx >= 0 {
+        return idx.to_u64()
+    }
+    let at = mgr.items.len()
+    mgr.items.push(AlphaState { surface_id, pending_multiplier: 1.0, current_multiplier: 1.0, inert: false })
+    at
+}
+
+/// surface_handle_set_multiplier: u32 fixed in [0, UINT32_MAX].
+pub fn set_multiplier(mut mgr: AlphaModifierManager, idx: u64, multiplier: u32) {
+    if mgr.items[idx].inert {
+        return
+    }
+    mgr.items[idx].pending_multiplier = multiplier.to_f64() / 4294967295.0
+}
+
+/// Synced commit: pending becomes current.
+pub fn on_commit(mut mgr: AlphaModifierManager, idx: u64) {
+    mgr.items[idx].current_multiplier = mgr.items[idx].pending_multiplier
+}
+
+/// Current opacity for scene surfaces (1.0 when unmanaged).
+pub fn opacity(mgr: AlphaModifierManager, surface_id: u64) -> f64 {
+    let idx = find(mgr, surface_id)
+    if idx < 0 {
+        return 1.0
+    }
+    mgr.items[idx.to_u64()].current_multiplier
+}
+
+test "alpha modifier: set/sync commit opacity" {
+    let mgr = new_manager()
+    let idx = get_surface(mut mgr, 7)
+    assert opacity(mgr, 7) == 1.0
+    set_multiplier(mut mgr, idx, 2147483648)
+    assert opacity(mgr, 7) == 1.0
+    on_commit(mut mgr, idx)
+    let op = opacity(mgr, 7)
+    assert op > 0.49 && op < 0.51
+}
