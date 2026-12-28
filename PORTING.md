@@ -161,7 +161,7 @@ glue modules are marked `extra`.
 | `types/wlr_output_power_management_v1.c` | `types/wlr_output_power_management_v1.blood` | converted: per-output power objects, mode send on create/commit, set_mode validation + events, failed on destroy |
 | `types/wlr_output_swapchain_manager.c` | `types/wlr_output_swapchain_manager.blood` | pending |
 | `types/wlr_pointer.c` | `types/wlr_pointer.blood` | pending |
-| `types/wlr_pointer_constraints_v1.c` | `types/wlr_pointer_constraints_v1.blood` | pending |
+| `types/wlr_pointer_constraints_v1.c` | `types/wlr_pointer_constraints_v1.blood` | converted: locked/confined constraints, synced region+cursor-hint state, effective-region intersect, already-constrained rejection |
 | `types/wlr_pointer_gestures_v1.c` | `types/wlr_pointer_gestures_v1.blood` | pending |
 | `types/wlr_pointer_warp_v1.c` | `types/wlr_pointer_warp_v1.blood` | pending |
 | `types/wlr_presentation_time.c` | `types/wlr_presentation_time.blood` | converted: feedback pending->current sync on commit, sampled/queued-on-output, presented matching by commit_seq, discarded paths |

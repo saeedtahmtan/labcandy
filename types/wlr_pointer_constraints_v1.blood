@@ -1,0 +1,219 @@
+/// Converted from wlroots `types/wlr_pointer_constraints_v1.c`
+/// (constraint state): locked/confined pointers with synced
+/// pending/current region + cursor hint, effective region =
+/// surface input region intersected with constraint region,
+/// already-constrained rejection per (surface, seat).
+/// Activation/confine enforcement is the compositor's job
+/// (new_constraint signal consumers, as in labwc).
+namespace wlood.types.wlr_pointer_constraints_v1
+
+pub const KIND_LOCKED: i64 = 0
+pub const KIND_CONFINED: i64 = 1
+
+pub const LIFETIME_ONESHOT: i64 = 0
+pub const LIFETIME_PERSISTENT: i64 = 1
+
+pub const ST_REGION: u64 = 1 << 0
+pub const ST_CURSOR_HINT: u64 = 1 << 1
+
+pub struct CursorHint {
+    pub enabled: bool,
+    pub x: f64,
+    pub y: f64,
+}
+
+pub struct ConstraintState {
+    pub reg: wlood.util.region.Region,
+    pub cursor_hint: CursorHint,
+    pub committed: u64,
+}
+
+pub struct Constraint {
+    pub surface_id: u64,
+    pub seat_id: u64,
+    pub pointer_id: u64,
+    pub kind: i64,
+    pub lifetime: i64,
+    pub pending: ConstraintState,
+    pub current: ConstraintState,
+    /// Effective region (input ∩ current.reg).
+    pub reg: wlood.util.region.Region,
+    pub inert: bool,
+    pub destroying: bool,
+}
+
+pub struct PointerConstraintsManager {
+    pub constraints: Vec<Constraint>,
+    pub new_constraint_events: Vec<u64>,
+}
+
+pub fn new_manager() -> PointerConstraintsManager {
+    PointerConstraintsManager { constraints: std.Vec.new(), new_constraint_events: std.Vec.new() }
+}
+
+fn regions_equal(a: wlood.util.region.Region, b: wlood.util.region.Region) -> bool {
+    if a.rects.len() != b.rects.len() {
+        return false
+    }
+    for q in a.rects.view_of() {
+        let found = false
+        for r in b.rects.view_of() {
+            if q.x0 == r.x0 && q.y0 == r.y0 && q.x1 == r.x1 && q.y1 == r.y1 {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+pub fn constraint_for_surface(mgr: PointerConstraintsManager, surface_id: u64, seat_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.constraints.len() {
+        let c = mgr.constraints[i]
+        if !c.inert && c.surface_id == surface_id && c.seat_id == seat_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn new_cstate() -> ConstraintState {
+    ConstraintState {
+        reg: wlood.util.region.new_region(),
+        cursor_hint: CursorHint { enabled: false, x: 0.0, y: 0.0 },
+        committed: 0,
+    }
+}
+
+/// update_region: effective = input ∩ current.reg (or input
+/// copy when current empty). Returns true if changed.
+fn update_region(mut mgr: PointerConstraintsManager, idx: u64, surf_input: wlood.util.region.Region) -> bool {
+    let cur = mgr.constraints[idx].current.reg
+    let effective = if cur.rects.len() == 0 {
+        surf_input
+    } else {
+        wlood.util.region.intersect(surf_input, cur)
+    }
+    if regions_equal(effective, mgr.constraints[idx].reg) {
+        return false
+    }
+    mgr.constraints[idx].reg = effective
+    true
+}
+
+/// pointer_constraint_create (lock/confine share this path).
+/// Returns (ok, idx); ok=false mirrors ALREADY_CONSTRAINED.
+pub fn create_constraint(mut mgr: PointerConstraintsManager, surface_id: u64, seat_id: u64, pointer_id: u64, kind: i64, lifetime: i64, reg_param: wlood.util.region.Region, has_region: bool, surf_input: wlood.util.region.Region) -> (bool, u64) {
+    if constraint_for_surface(mgr, surface_id, seat_id) >= 0 {
+        return (false, 0)
+    }
+    let pending = new_cstate()
+    let current = new_cstate()
+    if has_region {
+        current.reg = reg_param
+        pending.reg = reg_param
+    }
+    let idx = mgr.constraints.len()
+    mgr.constraints.push(Constraint {
+        surface_id, seat_id, pointer_id, kind, lifetime,
+        pending, current,
+        reg: wlood.util.region.new_region(),
+        inert: false, destroying: false,
+    })
+    update_region(mut mgr, idx, surf_input)
+    mgr.new_constraint_events.push(idx)
+    (true, idx)
+}
+
+/// pointer_constraint_handle_set_region (NULL clears).
+pub fn set_region(mut mgr: PointerConstraintsManager, idx: u64, reg_param: wlood.util.region.Region, has_region: bool) {
+    if mgr.constraints[idx].inert {
+        return
+    }
+    mgr.constraints[idx].pending.reg = if has_region { reg_param } else { wlood.util.region.new_region() }
+    mgr.constraints[idx].pending.committed = mgr.constraints[idx].pending.committed | ST_REGION
+}
+
+/// locked-pointer set_cursor_position_hint (locked only).
+pub fn set_cursor_position_hint(mut mgr: PointerConstraintsManager, idx: u64, x: f64, y: f64) -> bool {
+    if mgr.constraints[idx].inert || mgr.constraints[idx].kind != KIND_LOCKED {
+        return false
+    }
+    mgr.constraints[idx].pending.cursor_hint = CursorHint { enabled: true, x, y }
+    mgr.constraints[idx].pending.committed = mgr.constraints[idx].pending.committed | ST_CURSOR_HINT
+    true
+}
+
+/// surface_synced_commit: move pending->current per flags,
+/// recompute effective region. Returns region-changed.
+pub fn on_commit(mut mgr: PointerConstraintsManager, idx: u64, surf_input: wlood.util.region.Region) -> bool {
+    if mgr.constraints[idx].inert {
+        return false
+    }
+    let pending = mgr.constraints[idx].pending
+    if (pending.committed & ST_REGION) != 0 {
+        mgr.constraints[idx].current.reg = pending.reg
+    }
+    if (pending.committed & ST_CURSOR_HINT) != 0 {
+        mgr.constraints[idx].current.cursor_hint = pending.cursor_hint
+    }
+    mgr.constraints[idx].current.committed = pending.committed
+    mgr.constraints[idx].pending.committed = 0
+    update_region(mut mgr, idx, surf_input)
+}
+
+pub fn destroy_constraint(mut mgr: PointerConstraintsManager, idx: u64) {
+    if mgr.constraints[idx].inert || mgr.constraints[idx].destroying {
+        return
+    }
+    mgr.constraints[idx].destroying = true
+    mgr.constraints[idx].inert = true
+    mgr.constraints[idx].reg = wlood.util.region.new_region()
+}
+
+pub fn surface_destroyed(mut mgr: PointerConstraintsManager, surface_id: u64) {
+    let i = 0u64
+    while i < mgr.constraints.len() {
+        if mgr.constraints[i].surface_id == surface_id {
+            destroy_constraint(mut mgr, i)
+        }
+        i = i + 1
+    }
+}
+
+pub fn seat_destroyed(mut mgr: PointerConstraintsManager, seat_id: u64) {
+    let i = 0u64
+    while i < mgr.constraints.len() {
+        if mgr.constraints[i].seat_id == seat_id {
+            destroy_constraint(mut mgr, i)
+        }
+        i = i + 1
+    }
+}
+
+test "pointer constraints: dedupe, region sync, hint locked-only" {
+    let mgr = new_manager()
+    let input = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 0, y0: 0, x1: 100, y1: 100 })
+    let reg0 = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 10, y0: 10, x1: 50, y1: 50 })
+    let (ok, idx) = create_constraint(mut mgr, 1, 5, 50, KIND_LOCKED, LIFETIME_PERSISTENT, reg0, true, input)
+    assert ok
+    let (ok2, _) = create_constraint(mut mgr, 1, 5, 51, KIND_CONFINED, LIFETIME_ONESHOT, wlood.util.region.new_region(), false, input)
+    assert !ok2
+    // effective region = input ∩ constraint region = the 10..50 box
+    let eff = mgr.constraints[idx].reg
+    assert eff.rects.len() == 1 && eff.rects[0].x0 == 10
+    assert set_cursor_position_hint(mut mgr, idx, 20.0, 25.0)
+    set_region(mut mgr, idx, wlood.util.region.from_rect(wlood.util.region.Rect { x0: 0, y0: 0, x1: 20, y1: 20 }), true)
+    assert on_commit(mut mgr, idx, input)
+    assert mgr.constraints[idx].reg.rects[0].x1 == 20
+    assert mgr.constraints[idx].current.cursor_hint.enabled
+    // confined rejects cursor hint
+    let (ok3, cidx) = create_constraint(mut mgr, 2, 5, 52, KIND_CONFINED, LIFETIME_ONESHOT, wlood.util.region.new_region(), false, input)
+    assert ok3 && !set_cursor_position_hint(mut mgr, cidx, 1.0, 1.0)
+    surface_destroyed(mut mgr, 1)
+    assert mgr.constraints[idx].inert
+}
