@@ -421,7 +421,10 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 if r.x1 > bx1 { bx1 = r.x1 }
                 if r.y1 > by1 { by1 = r.y1 }
             }
-            wlood.nested.present_rect(mut nested, frame, bx0, by0, bx1 - bx0, by1 - by0)
+            // Full upload for now: partial damage_buffer presents
+            // weren't reliably displayed by the WSLg host. Internal
+            // rendering above is still damage-clipped.
+            wlood.nested.present(mut nested, frame)
             let mi = 0u64
             while mi < conns.len() {
                 if !conns[mi].dead {
