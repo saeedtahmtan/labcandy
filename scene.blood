@@ -122,7 +122,7 @@ pub fn draw_decoration(mut f: Frame, x: i64, y: i64, width: i64, height: i64, d:
     let top = y.to_f64() - d.titlebar_height.to_f64() - bw // outer top edge
     let left = x.to_f64() - bw
     let right = x.to_f64() + width.to_f64() + bw
-    let bottom = y.to_f64() + height.to_f64()
+    let bottom = y.to_f64() + height.to_f64() + bw // border ring sits below the client
     let cx = (left + right) / 2.0
     let cy = (top + bottom) / 2.0
     let hx = (right - left) / 2.0
