@@ -130,6 +130,6 @@ test "texture: from_pixels validation and read_pixels copy" {
         std.Vec.push_byte(mut dst, 0)
     }
     assert read_pixels(tex, wlood.util.box.empty_box(), wlood.render.drm_fourcc.ARGB8888, 16, mut dst, 0, 0)
-    assert dst[0] == 1
+    assert dst[4] == 1
     assert preferred_read_format(tex) == wlood.render.drm_fourcc.ARGB8888
 }
