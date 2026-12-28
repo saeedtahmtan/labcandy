@@ -15,6 +15,9 @@ pub struct SurfaceState {
     pub x: i64
     pub y: i64
     pub placed: bool
+    pub parent: u32
+    pub off_x: i64
+    pub off_y: i64
 }
 
 @derive(Copy)
@@ -66,6 +69,8 @@ pub enum Obj {
     DmabufFeedback
     DmabufParams(DmabufParamsState)
     Drm { fd: i32 }
+    DecoManager
+    ToplevelDeco { toplevel: u32, mode: u32 }
     XdgWmBase
     Surface(SurfaceState)
     Pool(std.SharedReadMap)
@@ -169,6 +174,8 @@ fn consume_old(move old: Obj) needs { std.os.Libc } {
         Obj.Subcompositor => {},
         Obj.Subsurface { surface: _, parent: _ } => {},
         Obj.DataManager => {},
+        Obj.DecoManager => {},
+        Obj.ToplevelDeco { toplevel: _, mode: _ } => {},
         Obj.Dmabuf => {},
         Obj.DmabufFeedback => {},
         Obj.DmabufParams(p) => {
@@ -235,7 +242,7 @@ fn send_callback_done(mut c: Client, id: u32, serial: u32) {
 
 /// Globals announced to every new registry: name, interface, version.
 fn global_count() -> u64 {
-    9
+    10
 }
 
 fn global_at(index: u64) -> (u32, [u8], u32) {
@@ -248,7 +255,8 @@ fn global_at(index: u64) -> (u32, [u8], u32) {
         6 => (6, b"wl_subcompositor", 1),
         7 => (7, b"wl_data_device_manager", 4),
         8 => (8, b"zwp_linux_dmabuf_v1", 6),
-        _ => (9, b"wl_drm", 2),
+        9 => (9, b"wl_drm", 2),
+        _ => (10, b"zxdg_decoration_manager_v1", 1),
     }
 }
 
@@ -281,6 +289,8 @@ fn object_for_global(name: [u8], version: u32) -> Obj {
         Obj.DataManager
     } else if bytes_equal(name, b"zwp_linux_dmabuf_v1") {
         Obj.Dmabuf
+    } else if bytes_equal(name, b"zxdg_decoration_manager_v1") {
+        Obj.DecoManager
     } else if bytes_equal(name, b"wl_drm") {
         Obj.Drm { fd: -1 }
     } else {
@@ -513,6 +523,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     let id = wlood.wire.read_u32(mut r)?
                     push_object(mut c, id, Obj.Surface(SurfaceState {
                         buffer: 0, committed: 0, frame_cb: 0, x: 0, y: 0, placed: false,
+                        parent: 0, off_x: 0, off_y: 0,
                     }))
                 }
                 1 => { // create_region
@@ -585,6 +596,12 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 5 => { // set_input_region: region id, ignored
                     let _region = wlood.wire.read_u32(mut r) ?? 0
                 }
+                10 => { // offset (v5+): x, y in pixels, relative to parent
+                    let ox = wlood.wire.read_i32(mut r)?
+                    let oy = wlood.wire.read_i32(mut r)?
+                    s.off_x = ox.to_i64()
+                    s.off_y = oy.to_i64()
+                }
                 3 => { // frame: new callback id, answered on commit
                     s.frame_cb = wlood.wire.read_u32(mut r)?
                     push_object(mut c, s.frame_cb, Obj.Callback { serial: 0 })
@@ -600,7 +617,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                         consume_old(move gone)
                         s.frame_cb = 0
                     }
-                    if !s.placed {
+                    if !s.placed && s.parent == 0 {
                         let n = c.placed_count
                         s.x = 80 + (n % 5) * 48
                         s.y = 120 + (n % 5) * 36
@@ -760,6 +777,17 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 let surface = wlood.wire.read_u32(mut r)?
                 let parent = wlood.wire.read_u32(mut r)?
                 push_object(mut c, id, Obj.Subsurface { surface, parent })
+                let sobj = take_out(mut c, surface)
+                match move sobj {
+                    .Surface(ss0) => {
+                        let ss = ss0
+                        ss.parent = parent
+                        put_back(mut c, surface, Obj.Surface(ss))
+                    }
+                    other => {
+                        put_back(mut c, surface, move other)
+                    }
+                }
             }
             put_back(mut c, h.object, Obj.Subcompositor)
         }
@@ -923,6 +951,37 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             }
             put_back(mut c, h.object, Obj.Drm { fd })
         }
+        Obj.DecoManager => {
+            if h.opcode == 0 { // get_toplevel_decoration: new id, toplevel
+                let id = wlood.wire.read_u32(mut r)?
+                let toplevel = wlood.wire.read_u32(mut r)?
+                push_object(mut c, id, Obj.ToplevelDeco { toplevel, mode: 1 })
+                // Always answer server-side (1): we draw all decorations.
+                let at = emit_begin(mut c, id, 0) // configure(mode)
+                wlood.wire.put_u32(mut c.out, 1)
+                emit_end(mut c, at, id, 0)
+            }
+            put_back(mut c, h.object, Obj.DecoManager)
+        }
+        Obj.ToplevelDeco { toplevel, mode } => {
+            match h.opcode {
+                0 => { // destroy
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                1 => { // set_mode: reply server-side regardless of request
+                    let _want = wlood.wire.read_u32(mut r) ?? 0
+                    let at = emit_begin(mut c, h.object, 0) // configure(mode)
+                    wlood.wire.put_u32(mut c.out, 1)
+                    emit_end(mut c, at, h.object, 0)
+                    put_back(mut c, h.object, Obj.ToplevelDeco { toplevel, mode: 1 })
+                }
+                _ => {
+                    put_back(mut c, h.object, Obj.ToplevelDeco { toplevel, mode })
+                }
+            }
+        }
         Obj.Generic => { put_back(mut c, h.object, Obj.Generic) }
     }
 }
@@ -1001,6 +1060,30 @@ fn find_kb_obj(c: Client) -> u32 {
 
 /// Topmost committed surface containing pixel (px, py):
 /// (surface id, surface x, surface y), or id 0. Later entries win.
+/// Effective on-screen position: own placement + offset, plus every
+/// ancestor's placement/offset up the subsurface parent chain.
+fn effective_pos(c: Client, s0: SurfaceState) -> (i64, i64) {
+    let ex = s0.x + s0.off_x
+    let ey = s0.y + s0.off_y
+    let parent = s0.parent
+    let depth = 0u32
+    while parent != 0 && depth < 8 {
+        depth = depth + 1
+        let found = 0u32
+        for entry in c.entries {
+            if entry.id == parent {
+                if entry.obj is .Surface(ps) {
+                    ex = ex + ps.x + ps.off_x
+                    ey = ey + ps.y + ps.off_y
+                    found = ps.parent
+                }
+            }
+        }
+        parent = found
+    }
+    (ex, ey)
+}
+
 fn surface_at(c: Client, px: i64, py: i64) -> (u32, i64, i64) {
     let hit = (0u32, 0i64, 0i64)
     for entry in c.entries {
@@ -1012,8 +1095,9 @@ fn surface_at(c: Client, px: i64, py: i64) -> (u32, i64, i64) {
                 .Some(b) => b,
                 .None => continue,
             }
-            if px >= s.x && px < s.x + b.width && py >= s.y && py < s.y + b.height {
-                hit = (entry.id, s.x, s.y)
+            let (ex, ey) = effective_pos(c, s)
+            if px >= ex && px < ex + b.width && py >= ey && py < ey + b.height {
+                hit = (entry.id, ex, ey)
             }
         }
     }
@@ -1144,16 +1228,20 @@ pub fn render(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc }
             .Some(b) => b,
             .None => continue,
         }
-        wlood.scene.draw_decoration(mut frame, s.x, s.y, b.width, b.height, wlood.scene.Decoration {
-            border: 0xff9a9a9a, titlebar: 0xfff2f0ec, shadow: 0xff000000,
-            border_width: 1, titlebar_height: 28, radius: 12.0,
-        })
+        let (ex, ey) = effective_pos(c, s)
+        if s.parent == 0 {
+            wlood.scene.draw_decoration(mut frame, ex, ey, b.width, b.height, wlood.scene.Decoration {
+                border: 0xff9a9a9a, titlebar: 0xfff2f0ec, shadow: 0xff000000,
+                border_width: 1, titlebar_height: 28, radius: 12.0,
+            })
+        }
         // Take the pool out to borrow its mapping for the blit,
         // then put it straight back.
         let pool_obj = take_out(mut c, b.pool)
         match move pool_obj {
             .Pool(map) => {
-                wlood.scene.blit(mut frame, map, b.stride, b.width.to_u64(), b.height.to_u64(), s.x, s.y, 12.0)
+                let radius = if s.parent == 0 { 12.0 } else { 0.0 }
+                wlood.scene.blit(mut frame, map, b.stride, b.width.to_u64(), b.height.to_u64(), ex, ey, radius)
                 put_back(mut c, b.pool, Obj.Pool(map))
             }
             other => {

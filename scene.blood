@@ -85,7 +85,9 @@ pub fn blit(mut f: Frame, src: std.SharedReadMap, stride: u64, width: u64, heigh
                 continue
             }
             let p = src.load_u32_le(row * stride + col * 4)
-            set_pixel(mut f, px, py, p)
+            if p >> 24 != 0 {
+                set_pixel(mut f, px, py, p)
+            }
         }
     }
 }
