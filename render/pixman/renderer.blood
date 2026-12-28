@@ -1,0 +1,74 @@
+/// Converted from wlroots `render/pixman/renderer.c`:
+/// pixman renderer creation, texture-from-buffer (data-ptr
+/// access + format validation), buffer image access check.
+/// The C renderer's pixman images wrap buffer memory directly;
+/// here texels are gathered into the texture's owned Vec
+/// (buffer data may be replaced by the producer at any time,
+/// so a snapshot is the safe Blood equivalent).
+namespace wlood.render.pixman.renderer
+
+pub fn is_pixman(r: wlood.render.wlr_renderer.Renderer) -> bool {
+    wlood.render.wlr_renderer.is_pixman(r)
+}
+
+/// wlr_pixman_renderer_create.
+pub fn create() -> wlood.render.wlr_renderer.Renderer {
+    wlood.render.wlr_renderer.create_pixman()
+}
+
+/// pixman_texture_from_buffer.
+pub fn texture_from_buffer(r: wlood.render.wlr_renderer.Renderer, mut buf: wlood.types.buffer.buffer.Buffer) -> (bool, wlood.render.wlr_texture.Texture) {
+    if !is_pixman(r) {
+        return (false, wlood.render.wlr_texture.Texture { kind: wlood.render.wlr_texture.ImplKind.Pixman, width: 0, height: 0, drm_format: 0, pixels: std.Vec.new(), stride_bytes: 0 })
+    }
+    let (ok, fmt, stride) = wlood.types.buffer.buffer.begin_data_ptr_access(mut buf, wlood.types.buffer.buffer.DATA_PTR_ACCESS_READ)
+    if !ok {
+        return (false, wlood.render.wlr_texture.Texture { kind: wlood.render.wlr_texture.ImplKind.Pixman, width: 0, height: 0, drm_format: 0, pixels: std.Vec.new(), stride_bytes: 0 })
+    }
+    let eff_stride = if stride == 0 { buf.width * 4 } else { stride }
+    let texels: Vec<u32> = std.Vec.new()
+    let y = 0i64
+    while y < buf.height {
+        let x = 0i64
+        while x < buf.width {
+            let off = (y * eff_stride + x * 4).to_u64()
+            if off + 4 > buf.data.len() {
+                wlood.types.buffer.buffer.end_data_ptr_access(mut buf)
+                return (false, wlood.render.wlr_texture.Texture { kind: wlood.render.wlr_texture.ImplKind.Pixman, width: 0, height: 0, drm_format: 0, pixels: std.Vec.new(), stride_bytes: 0 })
+            }
+            let px = buf.data[off].to_u32() | buf.data[off + 1].to_u32() << 8 | buf.data[off + 2].to_u32() << 16 | buf.data[off + 3].to_u32() << 24
+            texels.push(px)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    wlood.types.buffer.buffer.end_data_ptr_access(mut buf)
+    wlood.render.wlr_texture.from_pixels(wlood.render.wlr_texture.ImplKind.Pixman, fmt, eff_stride, buf.width, buf.height, move texels)
+}
+
+/// wlr_pixman_renderer_get_buffer_image equivalent: buffer is
+/// accessible as a data-ptr image with a supported format.
+pub fn buffer_image_ok(r: wlood.render.wlr_renderer.Renderer, mut buf: wlood.types.buffer.buffer.Buffer) -> bool {
+    if !is_pixman(r) {
+        return false
+    }
+    let (ok, fmt, _) = wlood.types.buffer.buffer.begin_data_ptr_access(mut buf, wlood.types.buffer.buffer.DATA_PTR_ACCESS_READ | wlood.types.buffer.buffer.DATA_PTR_ACCESS_WRITE)
+    if !ok {
+        return false
+    }
+    wlood.types.buffer.buffer.end_data_ptr_access(mut buf)
+    wlood.render.pixman.pixel_format.from_drm(fmt) != 0
+}
+
+test "pixman renderer: create, texture_from_buffer, formats" {
+    let r = create()
+    assert is_pixman(r)
+    let data: Vec<u8> = wlood.util.mem.filled_vec(16, 0)
+    data[0] = 7
+    let buf = wlood.types.buffer.buffer.init_buffer(5, wlood.types.buffer.buffer.BufferKind.Shm, 2, 2, wlood.render.drm_fourcc.ARGB8888, 8, move data)
+    assert buffer_image_ok(r, mut buf)
+    let (ok, tex) = texture_from_buffer(r, mut buf)
+    assert ok && tex.width == 2 && tex.pixels[0] == 7
+    let (okf, _) = wlood.render.wlr_renderer.get_texture_formats(r, wlood.render.wlr_renderer.BUFFER_CAP_DATA_PTR)
+    assert okf
+}

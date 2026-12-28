@@ -72,10 +72,10 @@ glue modules are marked `extra`.
 | `render/pass.c` | `render/pass.blood` | pending |
 | `render/pixel_format.c` | `render/pixel_format.blood` | converted: info lookup, wl_shm<->drm, min/check stride, has_alpha |
 | `render/pixel_format_table.c` | `render/pixel_format_table.blood` | converted: generated info table + is_opaque/opaque_substitute/is_ycbcr (script-generated from C table) |
-| `render/pixman/pass.c` | `render/pixman/pass.blood` | pending |
+| `render/pixman/pass.c` | `render/pixman/pass.blood` | converted: pass begin/submit, add_texture (crop/transform sampling/clip/alpha/blend), add_rect |
 | `render/pixman/pixel_format.c` | `render/pixman/pixel_format.blood` | converted: drm<->pixman lookup |
 | `render/pixman/pixel_format_table.c` | `render/pixman/pixel_format_table.blood` | converted: generated LE table (script from C table + drm_fourcc.h + pixman.h) |
-| `render/pixman/renderer.c` | `render/pixman/renderer.blood` | pending |
+| `render/pixman/renderer.c` | `render/pixman/renderer.blood` | converted: pixman create, texture_from_buffer (data-ptr snapshot), buffer image access, format sets |
 | `render/swapchain.c` | `render/swapchain.blood` | converted: 4-slot acquire/release/reuse incl last-free-slot allocation semantics |
 | `render/vulkan/pass.c` | `render/vulkan/pass.blood` | pending |
 | `render/vulkan/pixel_format.c` | `render/vulkan/pixel_format.blood` | pending |

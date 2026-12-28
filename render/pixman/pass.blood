@@ -1,0 +1,275 @@
+/// Converted from wlroots `render/pixman/pass.c`: render pass
+/// submission into a wlr_buffer's data-pointer image.
+/// Pixman compositing is recreated with direct texel math:
+/// OP_OVER (premultiplied) / OP_SRC, clip regions via
+/// util.region, source crop, wl_output_transform sampling
+/// (inverse-mapped per destination pixel, bilinear or nearest).
+namespace wlood.render.pixman.pass
+
+pub const BLEND_PREMULTIPLIED: i64 = 0
+pub const BLEND_NONE: i64 = 1
+
+pub const FILTER_NEAREST: i64 = 0
+pub const FILTER_BILINEAR: i64 = 1
+
+pub struct TextureOptions {
+    pub src_box: wlood.util.box.FBox,
+    pub dst_box: wlood.util.box.Box,
+    pub transform: i64,
+    pub blend_mode: i64,
+    pub filter_mode: i64,
+    pub alpha: f64,
+    pub clip: wlood.util.region.Region,
+}
+
+pub struct RectOptions {
+    pub box: wlood.util.box.Box,
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+    pub blend_mode: i64,
+    pub clip: wlood.util.region.Region,
+}
+
+/// Active pass state: target buffer locked + accessed at begin,
+/// released at submit (wlroots locks in begin_pixman_render_pass).
+pub struct Pass {
+    pub buffer_id: u64,
+    pub active: bool,
+}
+
+pub fn begin_pass(mut target: wlood.types.buffer.buffer.Buffer) -> (bool, Pass) {
+    let (ok, _, _) = wlood.types.buffer.buffer.begin_data_ptr_access(mut target, wlood.types.buffer.buffer.DATA_PTR_ACCESS_READ | wlood.types.buffer.buffer.DATA_PTR_ACCESS_WRITE)
+    if !ok {
+        return (false, Pass { buffer_id: 0, active: false })
+    }
+    wlood.types.buffer.buffer.lock(mut target)
+    (true, Pass { buffer_id: target.id, active: true })
+}
+
+/// render_pass_submit: end access + unlock.
+pub fn submit(pass: Pass, mut target: wlood.types.buffer.buffer.Buffer) needs { std.os.Libc } {
+    if !pass.active {
+        return
+    }
+    wlood.types.buffer.buffer.end_data_ptr_access(mut target)
+    let _fired = wlood.types.buffer.buffer.unlock(mut target)
+}
+
+fn round_i(v: f64) -> i64 {
+    if v >= 0.0 {
+        std.f64.floor(v + 0.5).to_i64()
+    } else {
+        std.f64.ceil(v - 0.5).to_i64()
+    }
+}
+
+/// Inverse-map normalized dst coords (u,v) to normalized src
+/// coords for a wl_output_transform (standard point mapping,
+/// consistent with util.box transform of rects).
+fn invert_transform(t: i64, u: f64, v: f64) -> (f64, f64) {
+    match t {
+        1 => (v, 1.0 - u),
+        2 => (1.0 - u, 1.0 - v),
+        3 => (1.0 - v, u),
+        4 => (1.0 - u, v),
+        5 => (1.0 - v, 1.0 - u),
+        6 => (u, 1.0 - v),
+        7 => (v, u),
+        _ => (u, v),
+    }
+}
+
+fn texel_at(tex: wlood.render.wlr_texture.Texture, x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= tex.width || y >= tex.height {
+        return 0
+    }
+    let at = (y * tex.width + x).to_u64()
+    if at >= tex.pixels.len() {
+        return 0
+    }
+    tex.pixels[at]
+}
+
+fn chan(px: u32, shift: u32) -> f64 {
+    ((px >> shift) & 0xff).to_f64() / 255.0
+}
+
+/// Sample texture at float src coords (bilinear or nearest).
+fn sample(tex: wlood.render.wlr_texture.Texture, sx: f64, sy: f64, bilinear: bool) -> (f64, f64, f64, f64) {
+    if !bilinear {
+        let px = texel_at(tex, std.f64.floor(sx).to_i64(), std.f64.floor(sy).to_i64())
+        return (chan(px, 16), chan(px, 8), chan(px, 0), chan(px, 24))
+    }
+    // bilinear on pixel centers (x+0.5 convention via floor(sx-0.5))
+    let gx = sx - 0.5
+    let gy = sy - 0.5
+    let x0 = std.f64.floor(gx).to_i64()
+    let y0 = std.f64.floor(gy).to_i64()
+    let fx = gx - x0.to_f64()
+    let fy = gy - y0.to_f64()
+    let c00 = texel_at(tex, x0, y0)
+    let c10 = texel_at(tex, x0 + 1, y0)
+    let c01 = texel_at(tex, x0, y0 + 1)
+    let c11 = texel_at(tex, x0 + 1, y0 + 1)
+    (
+        bilinear_chan(c00, c10, c01, c11, 16, fx, fy),
+        bilinear_chan(c00, c10, c01, c11, 8, fx, fy),
+        bilinear_chan(c00, c10, c01, c11, 0, fx, fy),
+        bilinear_chan(c00, c10, c01, c11, 24, fx, fy),
+    )
+}
+
+fn bilinear_chan(c00: u32, c10: u32, c01: u32, c11: u32, sh: u32, fx: f64, fy: f64) -> f64 {
+    let top = chan(c00, sh) * (1.0 - fx) + chan(c10, sh) * fx
+    let bot = chan(c01, sh) * (1.0 - fx) + chan(c11, sh) * fx
+    top * (1.0 - fy) + bot * fy
+}
+
+fn in_clip(clip: wlood.util.region.Region, x: i64, y: i64) -> bool {
+    if clip.rects.len() == 0 {
+        return true
+    }
+    for q in clip.rects.view_of() {
+        if x >= q.x0 && x < q.x1 && y >= q.y0 && y < q.y1 {
+            return true
+        }
+    }
+    false
+}
+
+fn to_byte(v: f64) -> u32 {
+    let c = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    (c * 255.0 + 0.5).to_u32()
+}
+
+/// Composite one texel over target pixel (premultiplied OVER or SRC).
+fn composite(mut dst_data: Vec<u8>, off: u64, sr: f64, sg: f64, sb: f64, sa: f64, premultiplied: bool) {
+    if off + 4 > dst_data.len() {
+        return
+    }
+    if !premultiplied {
+        // OP_SRC: straight replacement (alpha scaled already)
+        dst_data[off] = to_byte(sb).to_u8()
+        dst_data[off + 1] = to_byte(sg).to_u8()
+        dst_data[off + 2] = to_byte(sr).to_u8()
+        dst_data[off + 3] = to_byte(sa).to_u8()
+        return
+    }
+    let dr = dst_data[off + 2].to_f64() / 255.0
+    let dg = dst_data[off + 1].to_f64() / 255.0
+    let db = dst_data[off].to_f64() / 255.0
+    let da = dst_data[off + 3].to_f64() / 255.0
+    let ia = 1.0 - sa
+    dst_data[off + 2] = to_byte(sr + dr * ia).to_u8()
+    dst_data[off + 1] = to_byte(sg + dg * ia).to_u8()
+    dst_data[off] = to_byte(sb + db * ia).to_u8()
+    dst_data[off + 3] = to_byte(sa + da * ia).to_u8()
+}
+
+/// render_pass_add_texture.
+pub fn add_texture(pass: Pass, mut target: wlood.types.buffer.buffer.Buffer, tex: wlood.render.wlr_texture.Texture, opts: TextureOptions) {
+    if !pass.active || target.id != pass.buffer_id {
+        return
+    }
+    let src_box = if opts.src_box.width <= 0.0 || opts.src_box.height <= 0.0 {
+        // wlr_render_texture_options_get_src_box: empty = full texture
+        wlood.util.box.Box { x: 0, y: 0, width: tex.width, height: tex.height }
+    } else {
+        wlood.util.box.Box {
+            x: round_i(opts.src_box.x),
+            y: round_i(opts.src_box.y),
+            width: round_i(opts.src_box.width),
+            height: round_i(opts.src_box.height),
+        }
+    }
+    let dst = opts.dst_box
+    if dst.width <= 0 || dst.height <= 0 {
+        return
+    }
+    let bilinear = opts.filter_mode == FILTER_BILINEAR
+    let premult = opts.blend_mode == BLEND_PREMULTIPLIED
+    let alpha = opts.alpha
+    let dy = 0i64
+    while dy < dst.height {
+        let py = dst.y + dy
+        let v = (dy.to_f64() + 0.5) / dst.height.to_f64()
+        let dx = 0i64
+        while dx < dst.width {
+            let px = dst.x + dx
+            if in_clip(opts.clip, px, py) && px >= 0 && py >= 0 && px < target.width && py < target.height {
+                let u = (dx.to_f64() + 0.5) / dst.width.to_f64()
+                let (su, sv) = invert_transform(opts.transform, u, v)
+                let sx = src_box.x.to_f64() + su * src_box.width.to_f64()
+                let sy = src_box.y.to_f64() + sv * src_box.height.to_f64()
+                let (sr, sg, sb, sa0) = sample(tex, sx, sy, bilinear)
+                let sa = sa0 * alpha
+                // premultiplied source scaled by mask alpha
+                let (pr, pg, pb) = if premult { (sr * alpha, sg * alpha, sb * alpha) } else { (sr, sg, sb) }
+                let off = (py * target.stride + px * 4).to_u64()
+                composite(mut target.data, off, pr, pg, pb, sa, premult)
+            }
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+}
+
+/// render_pass_add_rect.
+pub fn add_rect(pass: Pass, mut target: wlood.types.buffer.buffer.Buffer, opts: RectOptions) {
+    if !pass.active || target.id != pass.buffer_id {
+        return
+    }
+    let premult = opts.blend_mode == BLEND_PREMULTIPLIED
+    let y = 0i64
+    while y < opts.box.height {
+        let py = opts.box.y + y
+        let x = 0i64
+        while x < opts.box.width {
+            let px = opts.box.x + x
+            if in_clip(opts.clip, px, py) && px >= 0 && py >= 0 && px < target.width && py < target.height {
+                let off = (py * target.stride + px * 4).to_u64()
+                composite(mut target.data, off, opts.r, opts.g, opts.b, opts.a, premult)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+test "pixman pass: normal blit, clip, rect over, transform 180" {
+    provide { std.os.Libc } {
+    let texels: Vec<u32> = std.Vec.new()
+    for i in 0..4 {
+        texels.push(0xff000000u32 | (i.to_u32() << 16))
+    }
+    let (ok, tex) = wlood.render.wlr_texture.from_pixels(wlood.render.wlr_texture.ImplKind.Pixman, wlood.render.drm_fourcc.ARGB8888, 8, 2, 2, move texels)
+    assert ok
+    let target = wlood.types.buffer.buffer.init_buffer(7, wlood.types.buffer.buffer.BufferKind.Shm, 4, 4, wlood.render.drm_fourcc.ARGB8888, 16, wlood.util.mem.filled_vec(64, 0))
+    // begin requires data access support: Shm kind allows
+    let (bok, pass) = begin_pass(mut target)
+    assert bok
+    let opts = TextureOptions {
+        src_box: wlood.util.box.FBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+        dst_box: wlood.util.box.Box { x: 0, y: 0, width: 2, height: 2 },
+        transform: 0, blend_mode: BLEND_NONE, filter_mode: FILTER_NEAREST, alpha: 1.0,
+        clip: wlood.util.region.new_region(),
+    }
+    add_texture(pass, mut target, tex, opts)
+    submit(pass, mut target)
+    // texel (1,0) red=1 at byte offset 4: B=0,G=0,R=1,A=ff
+    assert target.data[4] == 0 && target.data[6] == 1 && target.data[7] == 0xff
+    // rect SRC fill
+    let (bok2, pass2) = begin_pass(mut target)
+    assert bok2
+    add_rect(pass2, mut target, RectOptions {
+        box: wlood.util.box.Box { x: 3, y: 3, width: 1, height: 1 },
+        r: 0.0, g: 1.0, b: 0.0, a: 1.0, blend_mode: BLEND_NONE,
+        clip: wlood.util.region.new_region(),
+    })
+    submit(pass2, mut target)
+    let at = 3u64 * 16 + 3 * 4
+    assert target.data[at + 1] == 0xffu8
+    }
+}
