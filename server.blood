@@ -2235,7 +2235,7 @@ fn titlebar_hit(c: Client, px: i64, py: i64) -> (u32, i64, i64) {
                     .None => continue,
                 }
                 let (ex, ey) = effective_pos(c, s)
-                if px >= ex && px < ex + b.width && py >= ey - 29 && py < ey {
+                if px >= ex - 1 && px < ex + b.width + 1 && py >= ey - 29 && py < ey {
                     hit = (entry.id, ex, ey)
                 }
             }
@@ -2255,11 +2255,14 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) needs { std.os
     if ev.kind == 1 {
         ptr_do_enter(mut c, ev, ptr_obj, kb_obj)
     } else if ev.kind == 2 {
-        // Pointer leave. Also cancel any titlebar drag: in nested
-        // mode the host move-grab can steal the pointer (and the
-        // release) mid-drag, which would otherwise leave the
-        // guest window stuck to the cursor afterwards.
-        c.drag_surface = 0
+        // Pointer leave. During an interactive move grab this is
+        // suppressed entirely (labwc cursor_update_common returns
+        // early when not in passthrough): the grab keeps pointer
+        // focus until button release, even if the host move-grab
+        // steals the pointer mid-drag in nested mode.
+        if c.drag_surface != 0 {
+            return
+        }
         // pointer leave
         if ptr_obj != 0 && c.ptr_surface != 0 {
             let at = emit_begin(mut c, ptr_obj, 1)
@@ -2335,6 +2338,9 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) needs { std.os
             }
         }
         if ev.button == 272 {
+            if ev.state == 1 && c.drag_surface != 0 {
+                c.drag_surface = 0
+            }
             if ev.state == 1 && c.drag_surface == 0 {
                 let (ts, tex, tey) = titlebar_hit(c, c.ptr_x, c.ptr_y)
                 if ts != 0 {
