@@ -244,6 +244,15 @@ fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { s
                     }
                     wlood.server.dispatch(mut client, h, view_all[at + 8 .. at + h.size.to_u64()], pending_fds.view_of(), mut fd_pos)?
                     at = at + h.size.to_u64()
+                    // Flush after every dispatch: an fd-bearing reply
+                    // (keymap, format_table) rides alone in its own
+                    // sendmsg, never batched behind other fd messages
+                    // from another client thread's queue.
+                    if client.out.len() > 0 || client.out_fds.len() > 0 {
+                        let _sent1 = wlood.fdpass.FdPass.send_fds(raw, client.out.view_of(), client.out_fds.view_of())
+                        client.out = std.Vec.new()
+                        client.out_fds = std.Vec.new()
+                    }
                 } else {
                     break
                 }
