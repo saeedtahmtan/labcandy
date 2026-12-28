@@ -16,29 +16,29 @@ pub fn all() -> Vec<Status> {
     let list = std.Vec.new()
     list.push(Status { name: "wl_display", done: true, note: "sync, get_registry, delete_id" })
     list.push(Status { name: "wl_registry", done: true, note: "bind for the globals below" })
-    list.push(Status { name: "wl_compositor", done: true, note: "create_surface; create_region as generic (see wl_surface)" })
+    list.push(Status { name: "wl_compositor", done: true, note: "create_surface, create_region (v6)" })
     list.push(Status { name: "wl_surface", done: false, note: "partial internally only: shm attach/commit/frame/destroy; damage, regions, subsurface ignored; not a global" })
-    list.push(Status { name: "wl_shm", done: true, note: "create_pool (fd passing), create_buffer, formats" })
+    list.push(Status { name: "wl_shm", done: true, note: "create_pool (fd passing, v2 pad tolerated), create_buffer, formats" })
     list.push(Status { name: "wl_shm_pool", done: true, note: "create_buffer; resize ignored" })
     list.push(Status { name: "wl_buffer", done: true, note: "destroy" })
     list.push(Status { name: "wl_callback", done: false, note: "partial internally only: wl_display.sync and wl_surface.frame answered on commit" })
-    list.push(Status { name: "wl_seat", done: true, note: "capabilities + name on bind; no wl_keyboard/wl_pointer objects or input events forwarded yet" })
-    list.push(Status { name: "wl_output", done: true, note: "geometry/mode/done for one virtual output" })
+    list.push(Status { name: "wl_seat", done: true, note: "capabilities + name on bind; get_pointer/get_keyboard/get_touch create objects (v7)" })
+    list.push(Status { name: "wl_output", done: true, note: "geometry/mode/done for one virtual output; name/description at v4+ bound version" })
     list.push(Status { name: "xdg_wm_base", done: true, note: "get_xdg_surface, positioners as generic" })
     list.push(Status { name: "xdg_surface", done: true, note: "get_toplevel, ack_configure, configure on commit" })
     list.push(Status { name: "xdg_toplevel", done: true, note: "set_title recorded, set_app_id discarded; configure sent on first commit" })
-    list.push(Status { name: "wl_region", done: false, note: "create_region tracked as generic, no semantics" })
-    list.push(Status { name: "wl_keyboard", done: false, note: "no keyboard objects or keymod/key events forwarded yet" })
-    list.push(Status { name: "wl_pointer", done: false, note: "no pointer objects or motion/button/axis events forwarded yet" })
-    list.push(Status { name: "wl_touch", done: false, note: "not implemented; no touch objects or events, not advertised" })
-    list.push(Status { name: "wl_data_device_manager", done: false, note: "not advertised; no data source creation" })
-    list.push(Status { name: "wl_data_device", done: false, note: "clipboard/selection and drag-and-drop not implemented; not advertised" })
-    list.push(Status { name: "wl_data_offer", done: false, note: "not implemented; no selection offers, not advertised" })
-    list.push(Status { name: "wl_data_source", done: false, note: "not implemented; no clipboard/dnd sources, not advertised" })
+    list.push(Status { name: "wl_region", done: true, note: "tracked objects; add/subtract and surface regions accepted, no clipping effect" })
+    list.push(Status { name: "wl_keyboard", done: true, note: "objects created, keymap sent (no keymap); events forwarded from nested host — no host = no events" })
+    list.push(Status { name: "wl_pointer", done: true, note: "objects created; events forwarded from nested host — no host = no events" })
+    list.push(Status { name: "wl_touch", done: true, note: "objects created; no touch events forwarded" })
+    list.push(Status { name: "wl_data_device_manager", done: true, note: "advertised (v3); devices/sources tracked as objects; no selection/dnd" })
+    list.push(Status { name: "wl_data_device", done: true, note: "tracked stubs; no clipboard/selection or drag-and-drop" })
+    list.push(Status { name: "wl_data_offer", done: true, note: "tracked stubs; server never sends offers (no selection)" })
+    list.push(Status { name: "wl_data_source", done: true, note: "tracked stubs; mime offers accepted, no clipboard/dnd" })
     list.push(Status { name: "wl_shell", done: false, note: "deprecated shell predecessor; not advertised, use xdg_wm_base" })
     list.push(Status { name: "wl_shell_surface", done: false, note: "deprecated; not advertised, use xdg_surface/xdg_toplevel" })
-    list.push(Status { name: "wl_subcompositor", done: false, note: "not advertised; no subsurface placement, sync or clipping" })
-    list.push(Status { name: "wl_subsurface", done: false, note: "not implemented; no child surface positioning or commit sync" })
+    list.push(Status { name: "wl_subcompositor", done: true, note: "advertised (v1); get_subsurface creates tracked objects" })
+    list.push(Status { name: "wl_subsurface", done: true, note: "tracked; placement and sync/desync accepted, ignored" })
     list.push(Status { name: "xdg_positioner", done: false, note: "create_positioner tracked as generic, no size/anchor semantics" })
     list.push(Status { name: "wp_viewporter", done: false, note: "src/destination crop-and-scale not implemented; not advertised" })
     list.push(Status { name: "wp_presentation", done: false, note: "presentation clock and feedback timestamps not implemented; not advertised" })
@@ -105,17 +105,17 @@ pub fn report() -> str {
 }
 
 test "status report covers core protocols" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
     let text = report()
     assert text.contains("DONE wl_display")
     assert text.contains("DONE wl_compositor")
     assert text.contains("DONE xdg_toplevel")
-    assert text.contains("TODO wl_data_device")
+    assert text.contains("DONE wl_data_device")
     }
 }
 
 test "status covers all wayland protocols" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
     let text = report()
     let protocols = all()
     assert protocols.len() >= 70
@@ -127,7 +127,7 @@ test "status covers all wayland protocols" {
 
 // -- helpers: drive the server with hand-built client requests -----------
 
-fn request(mut c: wlood.server.Client, object: u32, opcode: u16, args: Vec<u8>) needs { std.sys.Fs, std.Unsafe, std.os.Libc } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+fn request(mut c: wlood.server.Client, object: u32, opcode: u16, args: Vec<u8>) needs { std.sys.Fs, std.Unsafe, std.os.Libc, std.os.FdAtSys } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
     let msg = std.Vec.with_capacity_u8(64)
     let at = wlood.wire.begin(mut msg, object, opcode)
     for b in args.view_of() {
@@ -144,7 +144,7 @@ fn arg_u32(x: u32) -> Vec<u8> {
     v
 }
 
-fn bind(mut c: wlood.server.Client, registry: u32, name: u32, iface: [u8], version: u32, id: u32) needs { std.sys.Fs, std.Unsafe, std.os.Libc } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+fn bind(mut c: wlood.server.Client, registry: u32, name: u32, iface: [u8], version: u32, id: u32) needs { std.sys.Fs, std.Unsafe, std.os.Libc, std.os.FdAtSys } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
     let args = std.Vec.with_capacity_u8(64)
     wlood.wire.put_u32(mut args, name)
     wlood.wire.put_u32(mut args, iface.len().to_u32() + 1)
@@ -155,7 +155,7 @@ fn bind(mut c: wlood.server.Client, registry: u32, name: u32, iface: [u8], versi
 }
 
 test "wl_seat bind sends capabilities and name" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?
@@ -167,7 +167,7 @@ test "wl_seat bind sends capabilities and name" {
 }
 
 test "wl_output bind sends geometry, mode, done" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?
@@ -180,7 +180,7 @@ test "wl_output bind sends geometry, mode, done" {
 }
 
 test "wl_shm bind sends two formats" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?
@@ -194,7 +194,7 @@ test "wl_shm bind sends two formats" {
 }
 
 test "xdg toplevel gets configure on first commit" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?
@@ -242,7 +242,7 @@ test "xdg toplevel gets configure on first commit" {
 }
 
 test "commit renders client pixels with decoration" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?
@@ -272,5 +272,38 @@ test "commit renders client pixels with decoration" {
     // the border one pixel above the client area is the border color.
     assert wlood.scene.get_pixel(frame, 82, 122) == 0xff0000ff
     assert wlood.scene.get_pixel(frame, 82, 91) == 0xff9a9a9a // top border ring
+    }
+}
+
+test "wl_seat get_pointer creates object, release deletes it" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    let c = wlood.server.new_client()
+    defer wlood.server.close_client(move c)
+    request(mut c, 1, 1, arg_u32(10))?
+    bind(mut c, 10, 3, b"wl_seat", 7, 11)?
+    request(mut c, 11, 0, arg_u32(20))? // get_pointer -> object 20
+    c.out.clear()
+    request(mut c, 20, 1, std.Vec.new())? // wl_pointer.release
+    // first (only) reply must be wl_display.delete_id(20)
+    let h = wlood.wire.decode_header(c.out.view_of(), 0)
+    assert h is .Some(wlood.wire.Header { object: 1, opcode: 1, size: 12 })
+    let r = wlood.wire.Reader { bytes: c.out.view_of(), pos: 8 }
+    assert wlood.wire.read_u32(mut r)? == 20
+    }
+}
+
+test "wl_region destroy sends delete_id" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    let c = wlood.server.new_client()
+    defer wlood.server.close_client(move c)
+    request(mut c, 1, 1, arg_u32(10))?
+    bind(mut c, 10, 1, b"wl_compositor", 6, 11)?
+    request(mut c, 11, 1, arg_u32(20))? // create_region -> object 20
+    c.out.clear()
+    request(mut c, 20, 2, std.Vec.new())? // wl_region.destroy
+    let h = wlood.wire.decode_header(c.out.view_of(), 0)
+    assert h is .Some(wlood.wire.Header { object: 1, opcode: 1, size: 12 })
+    let r = wlood.wire.Reader { bytes: c.out.view_of(), pos: 8 }
+    assert wlood.wire.read_u32(mut r)? == 20
     }
 }

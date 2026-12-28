@@ -9,6 +9,25 @@
 /// without it wlood runs headless (render-only, for tests).
 namespace wlood.nested
 
+/// One host input event, normalized for main.blood to forward to
+/// guest clients. Unused fields are 0. `kind`:
+/// 1=pointer_enter, 2=pointer_leave, 3=pointer_motion,
+/// 4=pointer_button, 5=pointer_axis, 6=keyboard_enter,
+/// 7=keyboard_leave, 8=keyboard_key, 9=keyboard_modifiers.
+/// Field reuse: pointer_axis keeps the axis enum in `button` and the
+/// raw fixed value in `x`; keyboard_modifiers keeps depressed in
+/// `state`, latched in `x`, locked in `y` and group in `button`.
+pub struct InputEvent {
+    pub kind: u32
+    pub x: i32
+    pub y: i32
+    pub button: u32
+    pub state: u32
+    pub time: u32
+    pub key: u32
+    pub surface: u32
+}
+
 pub struct Nested {
     pub fd: std.os.Fd
     pub out: Vec<u8>
@@ -23,6 +42,10 @@ pub struct Nested {
     pub comp_version: u32
     pub connected: bool
     pub next_id: u32
+    pub seat: u32
+    pub kb: u32
+    pub ptr: u32
+    pub events: Vec<InputEvent>
 }
 
 fn alloc_id(mut n: Nested) -> u32 {
@@ -54,8 +77,9 @@ fn flush(mut n: Nested) needs { wlood.fdpass.FdPass } {
 }
 
 /// Read one chunk of host events and parse registry globals until
-/// the sync callback lands. Returns the (compositor, shm) globals.
-fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32) needs { wlood.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+/// the sync callback lands. Returns the (compositor, shm, xdg, seat)
+/// global names and versions.
+fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32, u32, u32) needs { wlood.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     // wl_display.get_registry(2), then wl_display.sync(3).
     let at = begin_req(mut n, 1, 1)
     wlood.wire.put_u32(mut n.out, 2)
@@ -67,9 +91,11 @@ fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32) needs { wlood.fdpa
     let compositor_name = 0u32
     let shm_name = 0u32
     let xdg_name = 0u32
+    let seat_name = 0u32
     let xdg_version = 0u32
     let compositor_version = 0u32
     let shm_version = 0u32
+    let seat_version = 0u32
     let buf = std.buf.filled(65536, 0u8)
     let fd_buf = std.buf.filled(28, 0i32)
     let nfds_out = std.buf.filled(1, 0u32)
@@ -105,6 +131,10 @@ fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32) needs { wlood.fdpa
                         xdg_name = name
                         xdg_version = version
                     }
+                    if iface == b"wl_seat" {
+                        seat_name = name
+                        seat_version = version
+                    }
                 }
                 if hh.object == 3 && hh.opcode == 0 {
                     done = true // wl_callback.done: roundtrip complete
@@ -117,7 +147,7 @@ fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32) needs { wlood.fdpa
     }
     // Bind what we will use, at the advertised versions (binding
     // above the advertised version is a fatal protocol error).
-    (compositor_name, shm_name, xdg_name, compositor_version, shm_version, xdg_version)
+    (compositor_name, shm_name, xdg_name, seat_name, compositor_version, shm_version, xdg_version, seat_version)
 }
 
 fn bind_global(mut n: Nested, registry: u32, name: u32, iface: [u8], version: u32, id: u32) {
@@ -156,9 +186,13 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         comp_version: 0,
         connected: false,
         next_id: 4,
+        seat: 0,
+        kb: 0,
+        ptr: 0,
+        events: std.Vec.new(),
     }
     errdefer close(move n)
-    let (compositor_name, shm_name, xdg_name, comp_ver, shm_ver, xdg_ver) = handshake(mut n)?
+    let (compositor_name, shm_name, xdg_name, seat_name, comp_ver, shm_ver, xdg_ver, seat_ver) = handshake(mut n)?
     if compositor_name == 0 || shm_name == 0 {
         fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: socket_path.clone() }
     }
@@ -169,6 +203,12 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
     bind_global(mut n, 2, shm_name, b"wl_shm", shm_ver, shm)
     if xdg_name != 0 {
         bind_global(mut n, 2, xdg_name, b"xdg_wm_base", xdg_ver, xdg_base)
+    }
+    let seat = alloc_id(mut n)
+    if seat_name != 0 {
+        // Bind wl_seat at the advertised version, capped at 7.
+        let seat_bound_ver = if seat_ver > 7 { 7 } else { seat_ver }
+        bind_global(mut n, 2, seat_name, b"wl_seat", seat_bound_ver, seat)
     }
     let surface = alloc_id(mut n)
     let at = begin_req(mut n, compositor, 0)
@@ -208,6 +248,19 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         finish_req(mut n, at4, xdg_surface, 4)
         flush(mut n)
     }
+    // Acquire pointer/keyboard from the host seat (wl_seat requests:
+    // get_pointer=0, get_keyboard=1) so host input lands on us.
+    let ptr = alloc_id(mut n)
+    let kb = alloc_id(mut n)
+    if seat_name != 0 {
+        let ap = begin_req(mut n, seat, 0) // get_pointer
+        wlood.wire.put_u32(mut n.out, ptr)
+        finish_req(mut n, ap, seat, 0)
+        let ak = begin_req(mut n, seat, 1) // get_keyboard
+        wlood.wire.put_u32(mut n.out, kb)
+        finish_req(mut n, ak, seat, 1)
+        flush(mut n)
+    }
     // Backing file for the pool: any mmap-able fd works for wl_shm.
     let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
     let path = "${runtime}/wlood-frame"
@@ -241,6 +294,9 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
     n.comp_version = comp_ver
     n.xdg_surface = if xdg_name != 0 { xdg_surface } else { 0 }
     n.toplevel = if xdg_name != 0 { toplevel } else { 0 }
+    n.seat = if seat_name != 0 { seat } else { 0 }
+    n.ptr = if seat_name != 0 { ptr } else { 0 }
+    n.kb = if seat_name != 0 { kb } else { 0 }
     n.connected = true
     n
 }
@@ -321,6 +377,118 @@ pub fn present(mut n: Nested, frame: wlood.scene.Frame) needs { wlood.fdpass.FdP
         .None => {},
     }
     commit_buffer(mut n)
+}
+
+/// Non-blocking: drain pending host input events (up to 16 chunks)
+/// into `n.events` for main.blood to forward. Only events on our
+/// pointer/keyboard objects are queued; xdg_surface.configure is
+/// acked; everything else (buffer.release, frame, toplevel, ...) is
+/// ignored.
+pub fn poll_events(mut n: Nested) needs { wlood.fdpass.FdPass, std.os.Libc } {
+    if !n.connected {
+        return
+    }
+    let raw = n.fd.borrow().raw_fd()
+    let buf = std.buf.filled(65536, 0u8)
+    let fd_buf = std.buf.filled(28, 0i32)
+    let nfds_out = std.buf.filled(1, 0u32)
+    let chunks = 0u32
+    while chunks < 16 {
+        // POLLIN = 1, timeout 0 = non-blocking.
+        let ready = std.os.term_poll(raw, 1, 0)
+        if ready <= 0 {
+            break
+        }
+        chunks = chunks + 1
+        let count = wlood.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
+        if count <= 0 {
+            break
+        }
+        let view = std.buf.view_of(buf)
+        let total = count.to_u64()
+        let at = 0u64
+        while at + 8 <= total {
+            let h = wlood.wire.decode_header(view, at)
+            if h is .Some(hh) {
+                if hh.size.to_u64() < 8 {
+                    break
+                }
+                let r = wlood.wire.Reader { bytes: view[at + 8 .. at + hh.size.to_u64()], pos: 0 }
+                if n.ptr != 0 && hh.object == n.ptr {
+                    // wl_pointer events.
+                    if hh.opcode == 0 {
+                        // enter(serial, surface, x, y)
+                        let _serial = wlood.wire.read_u32(mut r) ?? 0
+                        let surf = wlood.wire.read_u32(mut r) ?? 0
+                        let x = wlood.wire.read_fixed(mut r) ?? 0
+                        let y = wlood.wire.read_fixed(mut r) ?? 0
+                        std.Vec.push(mut n.events, InputEvent { kind: 1, x, y, button: 0, state: 0, time: 0, key: 0, surface: surf })
+                    } else if hh.opcode == 1 {
+                        // leave(serial, surface)
+                        let _serial = wlood.wire.read_u32(mut r) ?? 0
+                        let surf = wlood.wire.read_u32(mut r) ?? 0
+                        std.Vec.push(mut n.events, InputEvent { kind: 2, x: 0, y: 0, button: 0, state: 0, time: 0, key: 0, surface: surf })
+                    } else if hh.opcode == 2 {
+                        // motion(time, x, y)
+                        let time = wlood.wire.read_u32(mut r) ?? 0
+                        let x = wlood.wire.read_fixed(mut r) ?? 0
+                        let y = wlood.wire.read_fixed(mut r) ?? 0
+                        std.Vec.push(mut n.events, InputEvent { kind: 3, x, y, button: 0, state: 0, time, key: 0, surface: n.surface })
+                    } else if hh.opcode == 3 {
+                        // button(time, button, state)
+                        let time = wlood.wire.read_u32(mut r) ?? 0
+                        let button = wlood.wire.read_u32(mut r) ?? 0
+                        let state = wlood.wire.read_u32(mut r) ?? 0
+                        std.Vec.push(mut n.events, InputEvent { kind: 4, x: 0, y: 0, button, state, time, key: 0, surface: n.surface })
+                    } else if hh.opcode == 4 {
+                        // axis(time, axis, value); axis in `button`.
+                        let time = wlood.wire.read_u32(mut r) ?? 0
+                        let axis = wlood.wire.read_u32(mut r) ?? 0
+                        let value = wlood.wire.read_fixed(mut r) ?? 0
+                        std.Vec.push(mut n.events, InputEvent { kind: 5, x: value, y: 0, button: axis, state: 0, time, key: 0, surface: n.surface })
+                    }
+                    // opcode > 4 (frame, axis_source/stop/discrete/...): ignore.
+                } else if n.kb != 0 && hh.object == n.kb {
+                    // wl_keyboard events.
+                    if hh.opcode == 1 {
+                        // enter(serial, surface, keys array)
+                        let _serial = wlood.wire.read_u32(mut r) ?? 0
+                        let surf = wlood.wire.read_u32(mut r) ?? 0
+                        std.Vec.push(mut n.events, InputEvent { kind: 6, x: 0, y: 0, button: 0, state: 0, time: 0, key: 0, surface: surf })
+                    } else if hh.opcode == 2 {
+                        // leave(serial, surface)
+                        let _serial = wlood.wire.read_u32(mut r) ?? 0
+                        let surf = wlood.wire.read_u32(mut r) ?? 0
+                        std.Vec.push(mut n.events, InputEvent { kind: 7, x: 0, y: 0, button: 0, state: 0, time: 0, key: 0, surface: surf })
+                    } else if hh.opcode == 3 {
+                        // key(time, key, state)
+                        let time = wlood.wire.read_u32(mut r) ?? 0
+                        let key = wlood.wire.read_u32(mut r) ?? 0
+                        let state = wlood.wire.read_u32(mut r) ?? 0
+                        std.Vec.push(mut n.events, InputEvent { kind: 8, x: 0, y: 0, button: 0, state, time, key, surface: n.surface })
+                    } else if hh.opcode == 4 {
+                        // modifiers(depressed, latched, locked, group)
+                        let depressed = wlood.wire.read_u32(mut r) ?? 0
+                        let latched = wlood.wire.read_u32(mut r) ?? 0
+                        let locked = wlood.wire.read_u32(mut r) ?? 0
+                        let group = wlood.wire.read_u32(mut r) ?? 0
+                        std.Vec.push(mut n.events, InputEvent { kind: 9, x: latched.to_i32(), y: locked.to_i32(), button: group, state: depressed, time: 0, key: 0, surface: n.surface })
+                    }
+                    // opcode 0 (keymap) and >4 (repeat_info): ignore.
+                } else if n.xdg_surface != 0 && hh.object == n.xdg_surface && hh.opcode == 0 {
+                    // xdg_surface.configure(serial): ack to stay well-behaved.
+                    let serial = wlood.wire.read_u32(mut r) ?? 0
+                    let a = begin_req(mut n, n.xdg_surface, 4) // ack_configure
+                    wlood.wire.put_u32(mut n.out, serial)
+                    finish_req(mut n, a, n.xdg_surface, 4)
+                    flush(mut n)
+                }
+                at = at + hh.size.to_u64()
+            } else {
+                break
+            }
+        }
+    }
 }
 
 

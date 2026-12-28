@@ -45,7 +45,13 @@ pub enum Obj {
     Compositor
     Shm
     Seat
-    Output
+    Output { version: u32 }
+    Pointer { surface: u32 }
+    Keyboard
+    Region
+    Subcompositor
+    Subsurface { surface: u32, parent: u32 }
+    DataManager
     XdgWmBase
     Surface(SurfaceState)
     Pool(std.SharedReadMap)
@@ -67,6 +73,8 @@ pub struct Client {
     pub serial: u32
     pub dirty: bool
     pub placed_count: i64
+    pub ptr_surface: u32
+    pub kb_surface: u32
 }
 
 pub fn new_client() -> Client {
@@ -77,6 +85,8 @@ pub fn new_client() -> Client {
         serial: 0,
         dirty: false,
         placed_count: 0,
+        ptr_surface: 0,
+        kb_surface: 0,
     }
     push_object(mut c, 1, Obj.Display)
     c
@@ -125,7 +135,13 @@ fn consume_old(move old: Obj) {
         Obj.Compositor => {},
         Obj.Shm => {},
         Obj.Seat => {},
-        Obj.Output => {},
+        Obj.Output { version: _ } => {},
+        Obj.Pointer { surface: _ } => {},
+        Obj.Keyboard => {},
+        Obj.Region => {},
+        Obj.Subcompositor => {},
+        Obj.Subsurface { surface: _, parent: _ } => {},
+        Obj.DataManager => {},
         Obj.XdgWmBase => {},
         Obj.Surface(_) => {},
         Obj.Pool(m) => {
@@ -177,16 +193,18 @@ fn send_callback_done(mut c: Client, id: u32, serial: u32) {
 
 /// Globals announced to every new registry: name, interface, version.
 fn global_count() -> u64 {
-    5
+    7
 }
 
 fn global_at(index: u64) -> (u32, [u8], u32) {
     match index {
-        1 => (1, b"wl_compositor", 4),
-        2 => (2, b"wl_shm", 1),
-        3 => (3, b"wl_seat", 5),
-        4 => (4, b"wl_output", 3),
-        _ => (5, b"xdg_wm_base", 2),
+        1 => (1, b"wl_compositor", 6),
+        2 => (2, b"wl_shm", 2),
+        3 => (3, b"wl_seat", 7),
+        4 => (4, b"wl_output", 4),
+        5 => (5, b"xdg_wm_base", 6),
+        6 => (6, b"wl_subcompositor", 1),
+        _ => (7, b"wl_data_device_manager", 3),
     }
 }
 
@@ -202,7 +220,7 @@ fn bytes_equal(a: [u8], b: [u8]) -> bool {
     true
 }
 
-fn object_for_global(name: [u8]) -> Obj {
+fn object_for_global(name: [u8], version: u32) -> Obj {
     if bytes_equal(name, b"wl_compositor") {
         Obj.Compositor
     } else if bytes_equal(name, b"wl_shm") {
@@ -210,9 +228,13 @@ fn object_for_global(name: [u8]) -> Obj {
     } else if bytes_equal(name, b"wl_seat") {
         Obj.Seat
     } else if bytes_equal(name, b"wl_output") {
-        Obj.Output
+        Obj.Output { version }
     } else if bytes_equal(name, b"xdg_wm_base") {
         Obj.XdgWmBase
+    } else if bytes_equal(name, b"wl_subcompositor") {
+        Obj.Subcompositor
+    } else if bytes_equal(name, b"wl_data_device_manager") {
+        Obj.DataManager
     } else {
         Obj.Generic
     }
@@ -238,7 +260,7 @@ fn send_seat_events(mut c: Client, seat: u32) {
     emit_end(mut c, at, seat, 1)
 }
 
-fn send_output_events(mut c: Client, output: u32) {
+fn send_output_events(mut c: Client, output: u32, version: u32) {
     let at = emit_begin(mut c, output, 0) // geometry
     wlood.wire.put_i32(mut c.out, 0)
     wlood.wire.put_i32(mut c.out, 0)
@@ -255,6 +277,14 @@ fn send_output_events(mut c: Client, output: u32) {
     wlood.wire.put_i32(mut c.out, 720)
     wlood.wire.put_i32(mut c.out, 60000)
     emit_end(mut c, at, output, 1)
+    if version >= 4 {
+        at = emit_begin(mut c, output, 4) // name (v4)
+        wlood.wire.put_len_string(mut c.out, b"wlood-0")
+        emit_end(mut c, at, output, 4)
+        at = emit_begin(mut c, output, 5) // description (v4)
+        wlood.wire.put_len_string(mut c.out, b"Virtual output")
+        emit_end(mut c, at, output, 5)
+    }
     at = emit_begin(mut c, output, 2) // done
     emit_end(mut c, at, output, 2)
 }
@@ -293,7 +323,7 @@ pub fn create_pool(mut c: Client, id: u32, move map: std.SharedReadMap) {
 
 /// Handle one request. `fds` holds descriptors that arrived with this
 /// chunk; `fd_pos` (mutable) tracks consumption for shm pools.
-pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut fd_pos: u64) needs { std.sys.Fs, std.Unsafe, std.os.Libc } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut fd_pos: u64) needs { std.sys.Fs, std.Unsafe, std.os.Libc, std.os.FdAtSys } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
     let r = wlood.wire.Reader { bytes: args, pos: 0 }
     let obj = take_out(mut c, h.object)
     match move obj {
@@ -323,13 +353,13 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             if h.opcode == 0 { // bind: name, interface, version, new id
                 let _name = wlood.wire.read_u32(mut r)?
                 let iface = wlood.wire.read_string(mut r)?
-                let _version = wlood.wire.read_u32(mut r)?
+                let version = wlood.wire.read_u32(mut r)?
                 let id = wlood.wire.read_u32(mut r)?
-                let new_obj = object_for_global(iface)
+                let new_obj = object_for_global(iface, version)
                 if new_obj is .Seat {
                     send_seat_events(mut c, id)
-                } else if new_obj is .Output {
-                    send_output_events(mut c, id)
+                } else if new_obj is .Output { .. } {
+                    send_output_events(mut c, id, version)
                 } else if new_obj is .Shm {
                     send_shm_formats(mut c, id)
                 }
@@ -347,7 +377,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 }
                 1 => { // create_region
                     let id = wlood.wire.read_u32(mut r)?
-                    push_object(mut c, id, Obj.Generic)
+                    push_object(mut c, id, Obj.Region)
                 }
                 _ => {},
             }
@@ -362,6 +392,8 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 let raw_fd = fds[fd_pos]
                 fd_pos = fd_pos + 1
                 let _size = wlood.wire.read_i32(mut r)?
+                // wl_shm v2 adds a pad u32 after size; absent at v1.
+                let _pad = wlood.wire.read_u32(mut r) ?? 0
                 let fd = std.os.from_raw(raw_fd)
                 errdefer std.os.close_quiet(move fd)
                 let map = std.sys.Fs.mmap_shm_ro_fd(fd)?
@@ -406,6 +438,12 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     s.buffer = wlood.wire.read_u32(mut r)?
                     let _x = wlood.wire.read_fixed(mut r)?
                     let _y = wlood.wire.read_fixed(mut r)?
+                }
+                4 => { // set_opaque_region: region id, ignored
+                    let _region = wlood.wire.read_u32(mut r) ?? 0
+                }
+                5 => { // set_input_region: region id, ignored
+                    let _region = wlood.wire.read_u32(mut r) ?? 0
                 }
                 3 => { // frame: new callback id, answered on commit
                     s.frame_cb = wlood.wire.read_u32(mut r)?
@@ -492,8 +530,132 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
         Obj.Callback { serial } => {
             put_back(mut c, h.object, Obj.Callback { serial })
         }
-        Obj.Seat => { put_back(mut c, h.object, Obj.Seat) }
-        Obj.Output => { put_back(mut c, h.object, Obj.Output) }
+        Obj.Seat => {
+            match h.opcode {
+                0 => { // get_pointer: new id
+                    let id = wlood.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.Pointer { surface: 0 })
+                }
+                1 => { // get_keyboard: new id; send keymap (format none, empty fd)
+                    let id = wlood.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.Keyboard)
+                    try {
+                        // Raw fd (O_RDONLY): queued in out_fds and handed
+                        // to the client by the caller after dispatch; the
+                        // caller never closes out_fds, so this one fd per
+                        // keyboard object is effectively leaked by design.
+                        let raw = std.os.FdAtSys.open("/dev/null", 0, 0)?
+                        std.Vec.push(mut c.out_fds, raw)
+                        let at = emit_begin(mut c, id, 0) // wl_keyboard.keymap
+                        wlood.wire.put_u32(mut c.out, 0)
+                        wlood.wire.put_i32(mut c.out, raw)
+                        wlood.wire.put_u32(mut c.out, 0)
+                        emit_end(mut c, at, id, 0)
+                    } catch { std.os.Errno { .. } => {} }
+                }
+                2 => { // get_touch (new id arg) / release since v5 (no args)
+                    if r.pos + 4 <= r.bytes.len() {
+                        let id = wlood.wire.read_u32(mut r)?
+                        push_object(mut c, id, Obj.Generic)
+                    } else {
+                        send_delete_id(mut c, h.object)
+                        put_back(mut c, h.object, Obj.Gone)
+                        return
+                    }
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.Seat)
+        }
+        Obj.Pointer { surface } => {
+            if h.opcode == 1 { // release (v3+)
+                send_delete_id(mut c, h.object)
+                put_back(mut c, h.object, Obj.Gone)
+                return
+            }
+            put_back(mut c, h.object, Obj.Pointer { surface })
+        }
+        Obj.Keyboard => {
+            if h.opcode == 1 { // release (v3+)
+                send_delete_id(mut c, h.object)
+                put_back(mut c, h.object, Obj.Gone)
+                return
+            }
+            put_back(mut c, h.object, Obj.Keyboard)
+        }
+        Obj.Output { version } => {
+            if h.opcode == 3 { // release (v3+)
+                send_delete_id(mut c, h.object)
+                put_back(mut c, h.object, Obj.Gone)
+                return
+            }
+            put_back(mut c, h.object, Obj.Output { version })
+        }
+        Obj.Region => {
+            match h.opcode {
+                2 => { // destroy
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                0 => { // add: x, y, w, h — ignored
+                    let _x = wlood.wire.read_i32(mut r) ?? 0
+                    let _y = wlood.wire.read_i32(mut r) ?? 0
+                    let _w = wlood.wire.read_i32(mut r) ?? 0
+                    let _h = wlood.wire.read_i32(mut r) ?? 0
+                }
+                1 => { // subtract: x, y, w, h — ignored
+                    let _x = wlood.wire.read_i32(mut r) ?? 0
+                    let _y = wlood.wire.read_i32(mut r) ?? 0
+                    let _w = wlood.wire.read_i32(mut r) ?? 0
+                    let _h = wlood.wire.read_i32(mut r) ?? 0
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.Region)
+        }
+        Obj.Subcompositor => {
+            if h.opcode == 0 { // get_subsurface: new id, surface, parent
+                let id = wlood.wire.read_u32(mut r)?
+                let surface = wlood.wire.read_u32(mut r)?
+                let parent = wlood.wire.read_u32(mut r)?
+                push_object(mut c, id, Obj.Subsurface { surface, parent })
+            }
+            put_back(mut c, h.object, Obj.Subcompositor)
+        }
+        Obj.Subsurface { surface, parent } => {
+            match h.opcode {
+                4 => { // destroy
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                0 => { // place_above: sibling — ignored
+                    let _sibling = wlood.wire.read_u32(mut r) ?? 0
+                }
+                1 => { // place_below: sibling — ignored
+                    let _sibling = wlood.wire.read_u32(mut r) ?? 0
+                }
+                _ => {}, // set_sync / set_desync — ignored
+            }
+            put_back(mut c, h.object, Obj.Subsurface { surface, parent })
+        }
+        Obj.DataManager => {
+            match h.opcode {
+                0 => { // create_data_device: new id, seat — tracked, no selection
+                    let id = wlood.wire.read_u32(mut r)?
+                    let _seat = wlood.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.Generic)
+                }
+                1 => { // create_data_source: new id, mime type — tracked stub
+                    let id = wlood.wire.read_u32(mut r)?
+                    let _mime = wlood.wire.read_string(mut r) ?? b""
+                    push_object(mut c, id, Obj.Generic)
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.DataManager)
+        }
         Obj.Generic => { put_back(mut c, h.object, Obj.Generic) }
     }
 }
@@ -550,6 +712,154 @@ fn surface_size(c: Client, surface_id: u32) -> (i32, i32) {
 const OUTPUT_W: u32 = 1280
 const OUTPUT_H: u32 = 720
 
+// -- input forwarding (nested host events -> client seat) ---------------
+
+fn find_ptr_obj(c: Client) -> u32 {
+    for entry in c.entries {
+        if entry.obj is .Pointer { surface: _ } {
+            return entry.id
+        }
+    }
+    0
+}
+
+fn find_kb_obj(c: Client) -> u32 {
+    for entry in c.entries {
+        if entry.obj is .Keyboard {
+            return entry.id
+        }
+    }
+    0
+}
+
+/// Topmost committed surface containing pixel (px, py):
+/// (surface id, surface x, surface y), or id 0. Later entries win.
+fn surface_at(c: Client, px: i64, py: i64) -> (u32, i64, i64) {
+    let hit = (0u32, 0i64, 0i64)
+    for entry in c.entries {
+        if entry.obj is .Surface(s) {
+            if s.committed == 0 {
+                continue
+            }
+            let b = match buffer_of(c, s.committed) {
+                .Some(b) => b,
+                .None => continue,
+            }
+            if px >= s.x && px < s.x + b.width && py >= s.y && py < s.y + b.height {
+                hit = (entry.id, s.x, s.y)
+            }
+        }
+    }
+    hit
+}
+
+fn fx(px: i64) -> i32 {
+    (px << 8).to_i32()
+}
+
+/// Forward one normalized nested-host input event (see
+/// wlood.nested.InputEvent kinds) to this client's seat objects.
+pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
+    let ptr_obj = find_ptr_obj(c)
+    let kb_obj = find_kb_obj(c)
+    if ev.kind == 1 {
+        // pointer enter: focus follows the pointer.
+        let px = (ev.x / 256).to_i64()
+        let py = (ev.y / 256).to_i64()
+        let (surf, sx, sy) = surface_at(c, px, py)
+        if surf == 0 {
+            return
+        }
+        if c.kb_surface != 0 && c.kb_surface != surf && kb_obj != 0 {
+            let at = emit_begin(mut c, kb_obj, 1)
+            wlood.wire.put_u32(mut c.out, next_serial(mut c))
+            wlood.wire.put_u32(mut c.out, c.kb_surface)
+            emit_end(mut c, at, kb_obj, 1)
+        }
+        c.ptr_surface = surf
+        c.kb_surface = surf
+        if ptr_obj != 0 {
+            let at = emit_begin(mut c, ptr_obj, 0)
+            wlood.wire.put_u32(mut c.out, next_serial(mut c))
+            wlood.wire.put_u32(mut c.out, surf)
+            wlood.wire.put_fixed(mut c.out, ev.x - fx(sx))
+            wlood.wire.put_fixed(mut c.out, ev.y - fx(sy))
+            emit_end(mut c, at, ptr_obj, 0)
+        }
+        if kb_obj != 0 {
+            let at = emit_begin(mut c, kb_obj, 0)
+            wlood.wire.put_u32(mut c.out, next_serial(mut c))
+            wlood.wire.put_u32(mut c.out, surf)
+            wlood.wire.put_u32(mut c.out, 0) // keys: empty array
+            emit_end(mut c, at, kb_obj, 0)
+        }
+    } else if ev.kind == 2 {
+        // pointer leave
+        if ptr_obj != 0 && c.ptr_surface != 0 {
+            let at = emit_begin(mut c, ptr_obj, 3)
+            wlood.wire.put_u32(mut c.out, next_serial(mut c))
+            wlood.wire.put_u32(mut c.out, c.ptr_surface)
+            emit_end(mut c, at, ptr_obj, 3)
+        }
+        if kb_obj != 0 && c.kb_surface != 0 {
+            let at = emit_begin(mut c, kb_obj, 1)
+            wlood.wire.put_u32(mut c.out, next_serial(mut c))
+            wlood.wire.put_u32(mut c.out, c.kb_surface)
+            emit_end(mut c, at, kb_obj, 1)
+        }
+        c.ptr_surface = 0
+        c.kb_surface = 0
+    } else if ev.kind == 3 {
+        // pointer motion (surface-local fixed coords)
+        if ptr_obj != 0 && c.ptr_surface != 0 {
+            let (_, sx, sy) = surface_at(c, (ev.x / 256).to_i64(), (ev.y / 256).to_i64())
+            let at = emit_begin(mut c, ptr_obj, 1)
+            wlood.wire.put_u32(mut c.out, ev.time)
+            wlood.wire.put_fixed(mut c.out, ev.x - fx(sx))
+            wlood.wire.put_fixed(mut c.out, ev.y - fx(sy))
+            emit_end(mut c, at, ptr_obj, 1)
+        }
+    } else if ev.kind == 4 {
+        // pointer button
+        if ptr_obj != 0 {
+            let at = emit_begin(mut c, ptr_obj, 2)
+            wlood.wire.put_u32(mut c.out, ev.time)
+            wlood.wire.put_u32(mut c.out, ev.button)
+            wlood.wire.put_u32(mut c.out, ev.state)
+            emit_end(mut c, at, ptr_obj, 2)
+        }
+    } else if ev.kind == 5 {
+        // pointer axis (value is raw fixed in ev.x, axis in ev.button)
+        if ptr_obj != 0 {
+            let at = emit_begin(mut c, ptr_obj, 4)
+            wlood.wire.put_u32(mut c.out, ev.time)
+            wlood.wire.put_u32(mut c.out, ev.button)
+            wlood.wire.put_fixed(mut c.out, ev.x)
+            emit_end(mut c, at, ptr_obj, 4)
+        }
+    } else if ev.kind == 8 {
+        // keyboard key
+        if kb_obj != 0 && c.kb_surface != 0 {
+            let at = emit_begin(mut c, kb_obj, 2)
+            wlood.wire.put_u32(mut c.out, ev.time)
+            wlood.wire.put_u32(mut c.out, ev.key)
+            wlood.wire.put_u32(mut c.out, ev.state)
+            emit_end(mut c, at, kb_obj, 2)
+        }
+    } else if ev.kind == 9 {
+        // keyboard modifiers (depressed in state, latched in x, locked in y, group in button)
+        if kb_obj != 0 && c.kb_surface != 0 {
+            let at = emit_begin(mut c, kb_obj, 3)
+            wlood.wire.put_u32(mut c.out, ev.state)
+            wlood.wire.put_u32(mut c.out, ev.x.to_u32())
+            wlood.wire.put_u32(mut c.out, ev.y.to_u32())
+            wlood.wire.put_u32(mut c.out, ev.button)
+            emit_end(mut c, at, kb_obj, 3)
+        }
+    }
+    // kinds 6/7 (host keyboard enter/leave): focus follows pointer, ignore.
+}
+
 /// Draw every committed surface (decoration first, then pixels) into
 /// the frame. Entries are visited in creation order, so later
 /// surfaces stack on top of earlier ones.
@@ -597,7 +907,7 @@ fn buffer_of(c: Client, id: u32) -> Option<BufferState> {
 }
 
 test "handshake: sync and get_registry" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
     let c = new_client()
     defer close_client(move c)
     // wl_display.sync(callback=2)
