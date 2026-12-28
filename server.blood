@@ -347,18 +347,21 @@ fn send_shm_formats(mut c: Client, shm: u32) {
 
 fn send_configure(mut c: Client, toplevel_id: u32, xdg_id: u32, width: i32, height: i32) {
     let serial = next_serial(mut c)
-    let at = emit_begin(mut c, xdg_id, 0) // xdg_surface.configure
-    wlood.wire.put_u32(mut c.out, serial)
-    emit_end(mut c, at, xdg_id, 0)
+    // Order matters: toplevel configure (with bounds), then the
+    // xdg_surface configure carrying the serial the client acks.
+    let at = emit_begin(mut c, toplevel_id, 2) // xdg_toplevel.configure_bounds
+    wlood.wire.put_i32(mut c.out, width)
+    wlood.wire.put_i32(mut c.out, height)
+    emit_end(mut c, at, toplevel_id, 2)
     at = emit_begin(mut c, toplevel_id, 0) // xdg_toplevel.configure
     wlood.wire.put_i32(mut c.out, width)
     wlood.wire.put_i32(mut c.out, height)
-    wlood.wire.put_u32(mut c.out, 0) // states: empty array
+    wlood.wire.put_u32(mut c.out, 4) // states array: one u32
+    wlood.wire.put_u32(mut c.out, 1) // ACTIVATED
     emit_end(mut c, at, toplevel_id, 0)
-    at = emit_begin(mut c, toplevel_id, 2) // xdg_toplevel.configure_bounds
-    wlood.wire.put_i32(mut c.out, width)
-    wlood.wire.put_i32(mut c.out, height)
-    emit_end(mut c, at, toplevel_id, 4)
+    at = emit_begin(mut c, xdg_id, 0) // xdg_surface.configure
+    wlood.wire.put_u32(mut c.out, serial)
+    emit_end(mut c, at, xdg_id, 0)
 }
 
 // -- pool creation (shared by dispatch and tests) ------------------------
@@ -1105,6 +1108,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
 /// the frame. Entries are visited in creation order, so later
 /// surfaces stack on top of earlier ones.
 pub fn render(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc } fails { std.os.Errno } {
+    wlood.scene.clear(mut frame)
     for i in 0..c.entries.len() {
         let s = match c.entries[i].obj {
             .Surface(s) => s,

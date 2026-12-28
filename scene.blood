@@ -22,6 +22,14 @@ pub fn new(width: u32, height: u32) -> Frame {
     f
 }
 
+/// Fill the whole frame with bg (every render starts from a clean
+/// canvas, so departed clients leave no stale pixels behind).
+pub fn clear(mut f: Frame) {
+    for i in 0..f.pixels.len() / 4 {
+        std.Vec.put_u32_le(mut f.pixels, i * 4, 0xff202028)
+    }
+}
+
 pub fn set_pixel(mut f: Frame, x: i64, y: i64, color: u32) {
     if x < 0 || y < 0 || x >= f.width.to_i64() || y >= f.height.to_i64() {
         return
