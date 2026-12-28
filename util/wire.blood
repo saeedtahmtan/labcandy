@@ -81,7 +81,15 @@ pub fn read_string(mut r: Reader) -> Option<Vec<u8>> {
     Option.Some(out)
 }
 
+pub fn put_len_string_inplace(mut out: Vec<u8>, s: [u8]) {
+    out = put_len_string_inplace_inner(move out, s)
+}
+
 pub fn put_len_string(move out: Vec<u8>, s: [u8]) -> Vec<u8> {
+    put_len_string_inplace_inner(move out, s)
+}
+
+fn put_len_string_inplace_inner(move out: Vec<u8>, s: [u8]) -> Vec<u8> {
     let len = s.len() + 1
     push_u32(mut out, len.to_u32())
     for b in s {

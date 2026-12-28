@@ -31,10 +31,10 @@ glue modules are marked `extra`.
 | `backend/libinput/touch.c` | `backend/libinput/touch.blood` | pending |
 | `backend/multi/backend.c` | `backend/multi/backend.blood` | converted: sub-backend fan-out, caps intersection + timeline feature refresh, drm-fd passthrough, add/remove |
 | `backend/session/session.c` | `backend/session/session.blood` | pending |
-| `backend/wayland/backend.c` | `backend/wayland/backend.blood` | pending |
+| `backend/wayland/backend.c` | `backend/wayland/backend.blood` | converted (core): connect/registry binds with wlroots version clamps, toplevel create + SERVER_SIDE decoration, configure ack, event dispatch core (dmabuf/presentation/tablet globals pending their files) |
 | `backend/wayland/output.c` | `backend/wayland/output.blood` | pending |
-| `backend/wayland/pointer.c` | `backend/wayland/pointer.blood` | pending |
-| `backend/wayland/seat.c` | `backend/wayland/seat.blood` | pending |
+| `backend/wayland/pointer.c` | `backend/wayland/pointer.blood` | converted: wl_pointer events staged until frame, enter/leave/motion/button/axis forwarding |
+| `backend/wayland/seat.c` | `backend/wayland/seat.blood` | converted (keyboard half): keymap capture via ancillary fd + pread, enter/leave/key/modifiers events |
 | `backend/wayland/tablet_v2.c` | `backend/wayland/tablet_v2.blood` | pending |
 | `backend/x11/backend.c` | `backend/x11/backend.blood` | pending |
 | `backend/x11/input_device.c` | `backend/x11/input_device.blood` | pending |
@@ -234,6 +234,8 @@ glue modules are marked `extra`.
 
 | (extra) | `util/eventloop.blood` | foundation: unified PollBatch poll over backend+client fds |
 | (extra) | `xcursor/cursor_data.blood` | embedded fallback cursor bitmaps converted from include/xcursor/cursor_data.h |
+| (extra) | `util/wire.blood` | Wayland wire codec (libwayland marshaling equivalent) |
+| (extra) | `util/fdpass.blood` | SCM_RIGHTS extern service over native/fdpass.c |
 | (extra) | `render/drm_fourcc.blood` | DRM_FORMAT_* fourcc constants parsed from linux drm_fourcc.h (system header in C wlroots) |
 | (extra) | `main.blood` | entry stub; replaced by backend/compositor wiring as ports land |
 

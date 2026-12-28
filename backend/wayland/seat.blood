@@ -1,0 +1,68 @@
+/// Converted from wlroots `backend/wayland/seat.c` (keyboard
+/// half): wl_keyboard keymap capture (fd ancillary + size,
+/// read via pread), enter/leave/key/modifiers forwarded as
+/// normalized input events to the seat.
+namespace wlood.backend.wayland.seat
+
+pub fn handle_keyboard_event(mut b: wlood.backend.wayland.backend.WaylandBackend, h: wlood.util.wire.Header, mut r: wlood.util.wire.Reader, fds: [i32], mut fd_pos: u64) needs { std.os.Libc, wlood.util.fdpass.FdPass } {
+    match h.opcode {
+        0 => {
+            // keymap(format, fd, size): fd is ancillary-only.
+            let fmt = wlood.util.wire.read_u32(mut r) ?? 0
+            let ksize = wlood.util.wire.read_u32(mut r) ?? 0
+            if fd_pos < fds.len() && ksize > 0 && ksize < 1048576 {
+                let rawfd = fds[fd_pos]
+                fd_pos = fd_pos + 1
+                let rawbuf = std.buf.filled(ksize.to_u64(), 0u8)
+                let got = try { std.os.Libc.pread(rawfd, mut std.buf.view_of_mut(mut rawbuf), 0)? } catch { _ => 0 }
+                let data: Vec<u8> = std.Vec.new()
+                let rv = std.buf.view_of(rawbuf)
+                let i = 0u64
+                while i < got.to_u64() && i < rv.len() {
+                    std.Vec.push_byte(mut data, rv[i])
+                    i = i + 1
+                }
+                if got > 0 {
+                    b.kb_format = fmt
+                    b.kb_data = data
+                    b.kb_gen = b.kb_gen + 1
+                }
+                std.os.close_quiet(std.os.from_raw(rawfd))
+            }
+        }
+        1 => {
+            // enter(serial, surface, keys)
+            let serial = wlood.util.wire.read_u32(mut r) ?? 0
+            b.last_serial = serial
+            let surf = wlood.util.wire.read_u32(mut r) ?? 0
+            let _keys_len = wlood.util.wire.read_u32(mut r) ?? 0
+            b.events.push(wlood.backend.wayland.backend.InputEvent { kind: 6, x: 0, y: 0, time: 0, button: 0, state: 0, key: surf, axis: 0 })
+        }
+        2 => {
+            let serial = wlood.util.wire.read_u32(mut r) ?? 0
+            b.last_serial = serial
+            let surf = wlood.util.wire.read_u32(mut r) ?? 0
+            b.events.push(wlood.backend.wayland.backend.InputEvent { kind: 7, x: 0, y: 0, time: 0, button: 0, state: 0, key: surf, axis: 0 })
+        }
+        3 => {
+            // key(serial, time, key, state)
+            let serial = wlood.util.wire.read_u32(mut r) ?? 0
+            b.last_serial = serial
+            let time = wlood.util.wire.read_u32(mut r) ?? 0
+            let key = wlood.util.wire.read_u32(mut r) ?? 0
+            let state = wlood.util.wire.read_u32(mut r) ?? 0
+            b.events.push(wlood.backend.wayland.backend.InputEvent { kind: 8, x: 0, y: 0, time: time.to_u64(), button: 0, state, key, axis: 0 })
+        }
+        4 => {
+            // modifiers(serial, depressed, latched, locked, group)
+            let serial = wlood.util.wire.read_u32(mut r) ?? 0
+            b.last_serial = serial
+            let depressed = wlood.util.wire.read_u32(mut r) ?? 0
+            let latched = wlood.util.wire.read_i32(mut r) ?? 0
+            let locked = wlood.util.wire.read_i32(mut r) ?? 0
+            let group = wlood.util.wire.read_i32(mut r) ?? 0
+            b.events.push(wlood.backend.wayland.backend.InputEvent { kind: 9, x: latched.to_i64(), y: locked.to_i64(), time: 0, button: group.to_u32(), state: depressed, key: 0, axis: 0 })
+        }
+        _ => {}
+    }
+}

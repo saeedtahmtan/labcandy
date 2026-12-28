@@ -1,0 +1,60 @@
+/// Converted from wlroots `backend/wayland/pointer.c`:
+/// wl_pointer events staged until wl_pointer.frame (v5+),
+/// then flushed to the backend event queue in order —
+/// matching wlroots' frame-batched seat notification.
+namespace wlood.backend.wayland.pointer
+
+fn stage(mut b: wlood.backend.wayland.backend.WaylandBackend, move ev: wlood.backend.wayland.backend.InputEvent) {
+    b.ptr_staging.push(ev)
+}
+
+pub fn handle_pointer_event(mut b: wlood.backend.wayland.backend.WaylandBackend, h: wlood.util.wire.Header, mut r: wlood.util.wire.Reader) {
+    match h.opcode {
+        0 => {
+            // enter(serial, surface, x, y)
+            let serial = wlood.util.wire.read_u32(mut r) ?? 0
+            b.last_serial = serial
+            let _surf = wlood.util.wire.read_u32(mut r) ?? 0
+            let x = wlood.util.wire.read_fixed(mut r) ?? 0
+            let y = wlood.util.wire.read_fixed(mut r) ?? 0
+            stage(mut b, wlood.backend.wayland.backend.InputEvent { kind: 1, x: x.to_i64(), y: y.to_i64(), time: 0, button: 0, state: 0, key: 0, axis: 0 })
+        }
+        1 => {
+            let serial = wlood.util.wire.read_u32(mut r) ?? 0
+            b.last_serial = serial
+            let _surf = wlood.util.wire.read_u32(mut r) ?? 0
+            stage(mut b, wlood.backend.wayland.backend.InputEvent { kind: 2, x: 0, y: 0, time: 0, button: 0, state: 0, key: 0, axis: 0 })
+        }
+        2 => {
+            // motion(time, x, y)
+            let time = wlood.util.wire.read_u32(mut r) ?? 0
+            let x = wlood.util.wire.read_fixed(mut r) ?? 0
+            let y = wlood.util.wire.read_fixed(mut r) ?? 0
+            stage(mut b, wlood.backend.wayland.backend.InputEvent { kind: 3, x: x.to_i64(), y: y.to_i64(), time: time.to_u64(), button: 0, state: 0, key: 0, axis: 0 })
+        }
+        3 => {
+            // button(serial, time, button, state)
+            let serial = wlood.util.wire.read_u32(mut r) ?? 0
+            b.last_serial = serial
+            let time = wlood.util.wire.read_u32(mut r) ?? 0
+            let button = wlood.util.wire.read_u32(mut r) ?? 0
+            let state = wlood.util.wire.read_u32(mut r) ?? 0
+            stage(mut b, wlood.backend.wayland.backend.InputEvent { kind: 4, x: 0, y: 0, time: time.to_u64(), button, state, key: 0, axis: 0 })
+        }
+        4 => {
+            // axis(time, axis, value)
+            let time = wlood.util.wire.read_u32(mut r) ?? 0
+            let axis = wlood.util.wire.read_u32(mut r) ?? 0
+            let value = wlood.util.wire.read_fixed(mut r) ?? 0
+            stage(mut b, wlood.backend.wayland.backend.InputEvent { kind: 5, x: value.to_i64(), y: 0, time: time.to_u64(), button: axis, state: 0, key: 0, axis: value.to_i64() })
+        }
+        5 => {
+            // frame: flush staged pointer events in order
+            let staged = std.mem.replace(mut b.ptr_staging, std.Vec.new())
+            for ev in move staged {
+                b.events.push(ev)
+            }
+        }
+        _ => {}
+    }
+}
