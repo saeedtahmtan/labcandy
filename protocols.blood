@@ -49,7 +49,8 @@ pub fn all() -> Vec<Status> {
     list.push(Status { name: "wp_fractional_scale_v1", done: false, note: "fractional per-surface scale not implemented; not advertised" })
     list.push(Status { name: "wp_tearing_control_v1", done: false, note: "tearing hint negotiation not implemented; not advertised" })
     list.push(Status { name: "wl_fixes", done: false, note: "object-id fixup registry not implemented; not advertised" })
-    list.push(Status { name: "zwp_linux_dmabuf_v1", done: false, note: "dmabuf import/feedback not implemented; shm only, not advertised" })
+    list.push(Status { name: "zwp_linux_dmabuf_v1", done: true, note: "v6: params/improved import via mmap, default+surface feedback (linear only)" })
+    list.push(Status { name: "wl_drm", done: true, note: "v2: device fd from render node, authenticate ok, PRIME create_buffer import" })
     list.push(Status { name: "wp_cursor_shape_v1", done: false, note: "cursor-shape requests not implemented; no pointer objects, not advertised" })
     list.push(Status { name: "xdg_activation_v1", done: false, note: "activation tokens not implemented; global not advertised" })
     list.push(Status { name: "wlr_foreign_toplevel", done: false, note: "foreign toplevel management not implemented; not advertised" })
@@ -105,7 +106,7 @@ pub fn report() -> str {
 }
 
 test "status report covers core protocols" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let text = report()
     assert text.contains("DONE wl_display")
     assert text.contains("DONE wl_compositor")
@@ -115,7 +116,7 @@ test "status report covers core protocols" {
 }
 
 test "status covers all wayland protocols" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let text = report()
     let protocols = all()
     assert protocols.len() >= 70
@@ -127,7 +128,7 @@ test "status covers all wayland protocols" {
 
 // -- helpers: drive the server with hand-built client requests -----------
 
-fn request(mut c: wlood.server.Client, object: u32, opcode: u16, args: Vec<u8>) needs { std.sys.Fs, std.Unsafe, std.os.Libc, std.os.FdAtSys } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+fn request(mut c: wlood.server.Client, object: u32, opcode: u16, args: Vec<u8>) needs { std.sys.Fs, std.Unsafe, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
     let msg = std.Vec.with_capacity_u8(64)
     let at = wlood.wire.begin(mut msg, object, opcode)
     for b in args.view_of() {
@@ -144,7 +145,7 @@ fn arg_u32(x: u32) -> Vec<u8> {
     v
 }
 
-fn bind(mut c: wlood.server.Client, registry: u32, name: u32, iface: [u8], version: u32, id: u32) needs { std.sys.Fs, std.Unsafe, std.os.Libc, std.os.FdAtSys } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+fn bind(mut c: wlood.server.Client, registry: u32, name: u32, iface: [u8], version: u32, id: u32) needs { std.sys.Fs, std.Unsafe, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
     let args = std.Vec.with_capacity_u8(64)
     wlood.wire.put_u32(mut args, name)
     wlood.wire.put_u32(mut args, iface.len().to_u32() + 1)
@@ -155,7 +156,7 @@ fn bind(mut c: wlood.server.Client, registry: u32, name: u32, iface: [u8], versi
 }
 
 test "wl_seat bind sends capabilities and name" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?
@@ -167,7 +168,7 @@ test "wl_seat bind sends capabilities and name" {
 }
 
 test "wl_output bind sends geometry, mode, done" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?
@@ -180,7 +181,7 @@ test "wl_output bind sends geometry, mode, done" {
 }
 
 test "wl_shm bind sends two formats" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?
@@ -194,7 +195,7 @@ test "wl_shm bind sends two formats" {
 }
 
 test "xdg toplevel gets configure on first commit" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?
@@ -242,7 +243,7 @@ test "xdg toplevel gets configure on first commit" {
 }
 
 test "commit renders client pixels with decoration" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?
@@ -276,7 +277,7 @@ test "commit renders client pixels with decoration" {
 }
 
 test "wl_seat get_pointer creates object, release deletes it" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?
@@ -293,7 +294,7 @@ test "wl_seat get_pointer creates object, release deletes it" {
 }
 
 test "wl_region destroy sends delete_id" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = wlood.server.new_client()
     defer wlood.server.close_client(move c)
     request(mut c, 1, 1, arg_u32(10))?

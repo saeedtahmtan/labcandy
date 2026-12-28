@@ -11,7 +11,7 @@ fn path_exists(p: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
-    provide { std.sys.Host, wlood.fdpass.FdPass, std.Unsafe, std.os.Libc, std.os.FdAtSys } {
+    provide { std.sys.Host, wlood.fdpass.FdPass, wlood.fdpass.DrmPrim, std.Unsafe, std.os.Libc, std.os.FdAtSys } {
         let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
         // Auto-detect the host socket: explicit WLOOD_HOST_SOCKET
         // wins, else $WAYLAND_DISPLAY (relative names resolve
@@ -82,7 +82,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
 /// Serve one client until it disconnects: receive chunks (with any
 /// descriptors), dispatch every complete message, flush replies,
 /// and re-render the scene after commits.
-fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { std.sys.Host, wlood.fdpass.FdPass, std.Unsafe, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { std.sys.Host, wlood.fdpass.FdPass, wlood.fdpass.DrmPrim, std.Unsafe, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let raw = conn.borrow().raw_fd()
     defer std.os.close_quiet(move conn)
     let client = wlood.server.new_client()

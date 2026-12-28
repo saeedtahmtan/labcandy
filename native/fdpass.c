@@ -9,6 +9,18 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
+#include <drm/drm.h>
+
+/* Convert a DRM PRIME handle on drm_fd to a dma-buf fd (-1 on error).
+ * Used to import wl_drm.create_buffer buffers for software rendering. */
+int64_t wlood_drm_prime_fd(int32_t drm_fd, uint32_t handle)
+{
+    struct drm_prime_handle arg = { .handle = handle, .flags = 0, .fd = -1 };
+    if (ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &arg) < 0)
+        return -1;
+    return arg.fd;
+}
 
 /* Receive up to len bytes and up to maxfds descriptors.
  * On success returns bytes read (>=0) and stores the descriptor count

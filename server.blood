@@ -37,6 +37,16 @@ pub struct ToplevelState {
     pub sent_configure: bool
 }
 
+pub struct DmabufParamsState {
+    pub width: i64
+    pub height: i64
+    pub format: u32
+    pub fd: i32
+    pub offset: u64
+    pub stride: u64
+    pub planes: u32
+}
+
 pub enum Obj {
     Gone
     Display
@@ -52,6 +62,10 @@ pub enum Obj {
     Subcompositor
     Subsurface { surface: u32, parent: u32 }
     DataManager
+    Dmabuf
+    DmabufFeedback
+    DmabufParams(DmabufParamsState)
+    Drm { fd: i32 }
     XdgWmBase
     Surface(SurfaceState)
     Pool(std.SharedReadMap)
@@ -75,6 +89,7 @@ pub struct Client {
     pub placed_count: i64
     pub ptr_surface: u32
     pub kb_surface: u32
+    pub next_synth: u32
 }
 
 pub fn new_client() -> Client {
@@ -87,6 +102,7 @@ pub fn new_client() -> Client {
         placed_count: 0,
         ptr_surface: 0,
         kb_surface: 0,
+        next_synth: 0x40000000,
     }
     push_object(mut c, 1, Obj.Display)
     c
@@ -115,7 +131,7 @@ fn take_out(mut c: Client, id: u32) -> Obj {
     std.mem.replace(mut c.entries[i.to_u64()].obj, Obj.Gone)
 }
 
-fn put_back(mut c: Client, id: u32, move obj: Obj) {
+fn put_back(mut c: Client, id: u32, move obj: Obj) needs { std.os.Libc } {
     let i = index_of(c, id)
     if i >= 0 {
         let old = std.mem.replace(mut c.entries[i.to_u64()].obj, move obj)
@@ -126,7 +142,7 @@ fn put_back(mut c: Client, id: u32, move obj: Obj) {
 }
 
 /// Consume a replaced object, closing any mapping it owned.
-fn consume_old(move old: Obj) {
+fn consume_old(move old: Obj) needs { std.os.Libc } {
     match move old {
         Obj.Gone => {},
         Obj.Display => {},
@@ -142,6 +158,18 @@ fn consume_old(move old: Obj) {
         Obj.Subcompositor => {},
         Obj.Subsurface { surface: _, parent: _ } => {},
         Obj.DataManager => {},
+        Obj.Dmabuf => {},
+        Obj.DmabufFeedback => {},
+        Obj.DmabufParams(p) => {
+            if p.fd >= 0 {
+                std.os.close_quiet(std.os.from_raw(p.fd))
+            }
+        }
+        Obj.Drm { fd } => {
+            if fd >= 0 {
+                std.os.close_quiet(std.os.from_raw(fd))
+            }
+        }
         Obj.XdgWmBase => {},
         Obj.Surface(_) => {},
         Obj.Pool(m) => {
@@ -163,7 +191,7 @@ fn next_serial(mut c: Client) -> u32 {
 }
 
 /// Consume a whole client, closing every pool mapping it owns.
-pub fn close_client(move c: Client) {
+pub fn close_client(move c: Client) needs { std.os.Libc } {
     for entry in move c.entries {
         consume_old(move entry.obj)
     }
@@ -193,18 +221,20 @@ fn send_callback_done(mut c: Client, id: u32, serial: u32) {
 
 /// Globals announced to every new registry: name, interface, version.
 fn global_count() -> u64 {
-    7
+    9
 }
 
 fn global_at(index: u64) -> (u32, [u8], u32) {
     match index {
-        1 => (1, b"wl_compositor", 6),
-        2 => (2, b"wl_shm", 2),
-        3 => (3, b"wl_seat", 7),
+        1 => (1, b"wl_compositor", 7),
+        2 => (2, b"wl_shm", 3),
+        3 => (3, b"wl_seat", 11),
         4 => (4, b"wl_output", 4),
-        5 => (5, b"xdg_wm_base", 6),
+        5 => (5, b"xdg_wm_base", 7),
         6 => (6, b"wl_subcompositor", 1),
-        _ => (7, b"wl_data_device_manager", 3),
+        7 => (7, b"wl_data_device_manager", 4),
+        8 => (8, b"zwp_linux_dmabuf_v1", 6),
+        _ => (9, b"wl_drm", 2),
     }
 }
 
@@ -235,6 +265,10 @@ fn object_for_global(name: [u8], version: u32) -> Obj {
         Obj.Subcompositor
     } else if bytes_equal(name, b"wl_data_device_manager") {
         Obj.DataManager
+    } else if bytes_equal(name, b"zwp_linux_dmabuf_v1") {
+        Obj.Dmabuf
+    } else if bytes_equal(name, b"wl_drm") {
+        Obj.Drm { fd: -1 }
     } else {
         Obj.Generic
     }
@@ -321,9 +355,71 @@ pub fn create_pool(mut c: Client, id: u32, move map: std.SharedReadMap) {
 
 // -- dispatch -------------------------------------------------------------
 
+
+/// Pop the next attached fd from this chunk, or -1 when none remain.
+fn take_fd(fds: [i32], mut fd_pos: u64) -> i32 {
+    if fd_pos >= fds.len() {
+        return -1
+    }
+    let fd = fds[fd_pos]
+    fd_pos = fd_pos + 1
+    fd
+}
+
+/// Raw fd of the render node, or -1 when there is none.
+fn render_node_raw() -> i32 needs { std.os.FdAtSys } {
+    try { std.os.FdAtSys.open("/dev/dri/renderD128", 2, 0)? } catch { std.os.Errno { .. } => -1 }
+}
+
+/// Map an imported buffer fd read-only (empty map on failure: renders
+/// black instead of dropping the client) and register it as a Pool
+/// under `pool_id`, ready for a BufferState referencing it.
+fn import_buffer_pool(mut c: Client, pool_id: u32, raw_fd: i32) needs { std.sys.Fs, std.os.Libc } {
+    let map = if raw_fd >= 0 {
+        let fd = std.os.from_raw(raw_fd)
+        let m = try { std.sys.Fs.mmap_shm_ro_fd(fd)? } catch { std.sys.IoError { .. } => std.SharedReadMap.empty() }
+        std.os.close_quiet(fd)
+        m
+    } else {
+        std.SharedReadMap.empty()
+    }
+    push_object(mut c, pool_id, Obj.Pool(map))
+}
+
+/// Send zwp_linux_dmabuf_feedback_v1 events: main_device + format_table
+/// (linear modifier only) + done. `full=false` sends only done.
+fn send_dmabuf_feedback(mut c: Client, fb: u32, full: bool) needs { std.os.FdAtSys } {
+    if full {
+        let dev = render_node_raw()
+        if dev >= 0 {
+            std.Vec.push(mut c.out_fds, dev)
+            let at = emit_begin(mut c, fb, 1) // main_device
+            wlood.wire.put_i32(mut c.out, dev)
+            emit_end(mut c, at, fb, 1)
+        }
+        let table = std.Vec.with_capacity_u8(64)
+        for fmt in [0u32, 1u32] {
+            wlood.wire.put_u32(mut table, fmt)
+            wlood.wire.put_u32(mut table, 0) // modifier lo: LINEAR (0)
+            wlood.wire.put_u32(mut table, 0) // modifier hi
+        }
+        let raw = try { std.os.FdAtSys.open("/tmp/wlood-dmabuf-fmt", 577, 420)? } catch { std.os.Errno { .. } => -1 }
+        if raw >= 0 {
+            let _w = std.os.FdAtSys.write(raw, table.view_of()) ?? 0
+            std.Vec.push(mut c.out_fds, raw)
+            let at2 = emit_begin(mut c, fb, 0) // format_table
+            wlood.wire.put_i32(mut c.out, raw)
+            wlood.wire.put_u32(mut c.out, table.len().to_u32())
+            emit_end(mut c, at2, fb, 0)
+        }
+    }
+    let at3 = emit_begin(mut c, fb, 2) // done
+    emit_end(mut c, at3, fb, 2)
+}
+
 /// Handle one request. `fds` holds descriptors that arrived with this
 /// chunk; `fd_pos` (mutable) tracks consumption for shm pools.
-pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut fd_pos: u64) needs { std.sys.Fs, std.Unsafe, std.os.Libc, std.os.FdAtSys } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut fd_pos: u64) needs { std.sys.Fs, std.Unsafe, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
     let r = wlood.wire.Reader { bytes: args, pos: 0 }
     let obj = take_out(mut c, h.object)
     match move obj {
@@ -363,7 +459,20 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 } else if new_obj is .Shm {
                     send_shm_formats(mut c, id)
                 }
-                push_object(mut c, id, move new_obj)
+                let bound_obj = match move new_obj {
+                    .Drm { fd: _ } => {
+                        let raw = render_node_raw()
+                        if raw >= 0 {
+                            std.Vec.push(mut c.out_fds, raw)
+                            let at = emit_begin(mut c, id, 0) // wl_drm.device
+                            wlood.wire.put_i32(mut c.out, raw)
+                            emit_end(mut c, at, id, 0)
+                        }
+                        Obj.Drm { fd: raw }
+                    }
+                    other => other,
+                }
+                push_object(mut c, id, move bound_obj)
             }
             put_back(mut c, h.object, Obj.Registry)
         }
@@ -656,13 +765,124 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             }
             put_back(mut c, h.object, Obj.DataManager)
         }
+        Obj.Dmabuf => {
+            match h.opcode {
+                0 => { // create_params: new id, fd (attached), width, height, format, flags
+                    let id = wlood.wire.read_u32(mut r)?
+                    let width = wlood.wire.read_i32(mut r) ?? 0
+                    let height = wlood.wire.read_i32(mut r) ?? 0
+                    let format = wlood.wire.read_u32(mut r) ?? 0
+                    let _flags = wlood.wire.read_u32(mut r) ?? 0
+                    let fd = take_fd(fds, mut fd_pos)
+                    push_object(mut c, id, Obj.DmabufParams(DmabufParamsState {
+                        width: width.to_i64(), height: height.to_i64(), format, fd, offset: 0, stride: 0, planes: 0,
+                    }))
+                }
+                1 => { // get_default_feedback: new id
+                    let id = wlood.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.DmabufFeedback)
+                    send_dmabuf_feedback(mut c, id, true)
+                }
+                2 => { // get_surface_feedback: new id, surface
+                    let id = wlood.wire.read_u32(mut r)?
+                    let _surface = wlood.wire.read_u32(mut r) ?? 0
+                    push_object(mut c, id, Obj.DmabufFeedback)
+                    send_dmabuf_feedback(mut c, id, false)
+                }
+                3 => { // release (v5)
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.Dmabuf)
+        }
+        Obj.DmabufFeedback => {
+            put_back(mut c, h.object, Obj.DmabufFeedback)
+        }
+        Obj.DmabufParams(p0) => {
+            match h.opcode {
+                0 => { // add_plane: fd (attached), offset, stride, modifier hi/lo
+                    let fd = take_fd(fds, mut fd_pos)
+                    let offset = wlood.wire.read_u32(mut r) ?? 0
+                    let stride = wlood.wire.read_u32(mut r) ?? 0
+                    let _mhi = wlood.wire.read_u32(mut r) ?? 0
+                    let _mlo = wlood.wire.read_u32(mut r) ?? 0
+                    let p = p0
+                    if p.planes == 0 {
+                        p.fd = fd
+                        p.offset = offset.to_u64()
+                        p.stride = stride.to_u64()
+                    } else if fd >= 0 {
+                        std.os.close_quiet(std.os.from_raw(fd))
+                    }
+                    p.planes = p.planes + 1
+                    put_back(mut c, h.object, Obj.DmabufParams(p))
+                }
+                1 => { // create: new buffer id, flags
+                    let id = wlood.wire.read_u32(mut r) ?? 0
+                    let _flags = wlood.wire.read_u32(mut r) ?? 0
+                    import_buffer_pool(mut c, h.object, p0.fd)
+                    push_object(mut c, id, Obj.Buffer(BufferState {
+                        pool: h.object, offset: p0.offset, width: p0.width,
+                        height: p0.height, stride: p0.stride, format: p0.format,
+                    }))
+                    // Params entry converted to the pool above (same id):
+                    // nothing to put back.
+                }
+                2 => { // create_improved: new buffer id, format, width, height, flags
+                    let id = wlood.wire.read_u32(mut r) ?? 0
+                    let format = wlood.wire.read_u32(mut r) ?? p0.format
+                    let width = wlood.wire.read_i32(mut r) ?? 0
+                    let height = wlood.wire.read_i32(mut r) ?? 0
+                    let _flags = wlood.wire.read_u32(mut r) ?? 0
+                    import_buffer_pool(mut c, h.object, p0.fd)
+                    push_object(mut c, id, Obj.Buffer(BufferState {
+                        pool: h.object, offset: p0.offset, width: width.to_i64(),
+                        height: height.to_i64(), stride: p0.stride, format,
+                    }))
+                }
+                _ => {
+                    put_back(mut c, h.object, Obj.DmabufParams(p0))
+                }
+            }
+        }
+        Obj.Drm { fd } => {
+            match h.opcode {
+                0 => { // authenticate(magic): always succeed
+                    let _magic = wlood.wire.read_u32(mut r) ?? 0
+                    let at = emit_begin(mut c, h.object, 0) // authenticated
+                    wlood.wire.put_u32(mut c.out, 0)
+                    emit_end(mut c, at, h.object, 0)
+                }
+                1 => { // create_buffer: new id, PRIME handle, width, height, stride, format
+                    let id = wlood.wire.read_u32(mut r) ?? 0
+                    let handle = wlood.wire.read_u32(mut r) ?? 0
+                    let width = wlood.wire.read_i32(mut r) ?? 0
+                    let height = wlood.wire.read_i32(mut r) ?? 0
+                    let stride = wlood.wire.read_u32(mut r) ?? 0
+                    let format = wlood.wire.read_u32(mut r) ?? 0
+                    let raw = if fd >= 0 { wlood.fdpass.DrmPrim.prime_fd(fd, handle) } else { -1 }
+                    let synth = c.next_synth
+                    c.next_synth = c.next_synth + 1
+                    import_buffer_pool(mut c, synth, raw.to_i32())
+                    push_object(mut c, id, Obj.Buffer(BufferState {
+                        pool: synth, offset: 0, width: width.to_i64(),
+                        height: height.to_i64(), stride: stride.to_u64(), format,
+                    }))
+                }
+                _ => {}, // set_client_capability etc: ignore
+            }
+            put_back(mut c, h.object, Obj.Drm { fd })
+        }
         Obj.Generic => { put_back(mut c, h.object, Obj.Generic) }
     }
 }
 
 /// After a surface commit, send the first xdg configure pair for its
 /// toplevel (once). No-op for plain surfaces.
-fn maybe_send_configure(mut c: Client, surface_id: u32) {
+fn maybe_send_configure(mut c: Client, surface_id: u32) needs { std.os.Libc } {
     for i in 0..c.entries.len() {
         let entry_id = c.entries[i].id
         let (xdg_surface, toplevel): (u32, u32) = match c.entries[i].obj {
@@ -863,7 +1083,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
 /// Draw every committed surface (decoration first, then pixels) into
 /// the frame. Entries are visited in creation order, so later
 /// surfaces stack on top of earlier ones.
-pub fn render(mut c: Client, mut frame: wlood.scene.Frame) fails { std.os.Errno } {
+pub fn render(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc } fails { std.os.Errno } {
     for i in 0..c.entries.len() {
         let s = match c.entries[i].obj {
             .Surface(s) => s,
@@ -907,7 +1127,7 @@ fn buffer_of(c: Client, id: u32) -> Option<BufferState> {
 }
 
 test "handshake: sync and get_registry" {
-    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
     let c = new_client()
     defer close_client(move c)
     // wl_display.sync(callback=2)

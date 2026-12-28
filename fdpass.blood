@@ -14,3 +14,8 @@ pub extern service FdPass {
     fn recv_fds(fd: i32, mut buf: [u8], mut fds: [i32], mut nfds: [u32]) -> i64 = "wlood_recv_fds"
     fn send_fds(fd: i32, buf: [u8], fds: [i32]) -> i64 = "wlood_send_fds"
 }
+
+/// DRM PRIME handle -> dma-buf fd, for wl_drm buffer import.
+pub extern service DrmPrim {
+    fn prime_fd(fd: i32, handle: u32) -> i64 = "wlood_drm_prime_fd"
+}
