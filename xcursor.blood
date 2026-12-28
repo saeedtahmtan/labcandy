@@ -1,0 +1,176 @@
+/// XCursor theme loading, mirroring labwc/wlroots:
+/// `wlr_xcursor_manager_create(theme, size)` where theme comes
+/// from $XCURSOR_THEME (wlroots falls back to the default icon
+/// theme) and size from $XCURSOR_SIZE (default 24). Shapes are
+/// looked up by xdg name with x11 fallbacks (labwc:
+/// "default"->"left_ptr", "grab"->"grabbing").
+namespace wlood.xcursor
+
+pub struct CursorImage {
+    pub valid: bool
+    pub w: u32
+    pub h: u32
+    pub hot_x: i32
+    pub hot_y: i32
+    pub pixels: Vec<u32>
+}
+
+pub fn invalid() -> CursorImage {
+    CursorImage { valid: false, w: 0, h: 0, hot_x: 0, hot_y: 0, pixels: std.Vec.new() }
+}
+
+fn rd32(d: [u8], off: u64) -> u64 {
+    if off + 4 > d.len() {
+        return 0
+    }
+    d[off].to_u64() | d[off + 1].to_u64() << 8 | d[off + 2].to_u64() << 16 | d[off + 3].to_u64() << 24
+}
+
+/// Parse XCursor bytes; pick the image nearest `size` px wide.
+pub fn parse(data: Vec<u8>, size: u32) -> CursorImage {
+    let d = data.view_of()
+    if d.len() < 16 || d[0] != 88 || d[1] != 99 || d[2] != 117 || d[3] != 114 {
+        return invalid()
+    }
+    let ntoc = rd32(d, 12)
+    let best_pos = 0u64
+    let best_dist = 999999i64
+    let i = 0u64
+    while i < ntoc {
+        let toc = 16 + i * 12
+        let typ = rd32(d, toc)
+        if typ == 4294902018u64 { // 0xfffd0002 image chunk
+            let pos = rd32(d, toc + 8)
+            let w = rd32(d, pos + 16)
+            if w > 0 && w <= 256 {
+                let dist = (w.to_i64() - size.to_i64()).abs()
+                if dist < best_dist {
+                    best_dist = dist
+                    best_pos = pos
+                }
+            }
+        }
+        i = i + 1
+    }
+    if best_pos == 0 {
+        return invalid()
+    }
+    let w = rd32(d, best_pos + 16)
+    let h = rd32(d, best_pos + 20)
+    if w == 0 || h == 0 || w > 256 || h > 256 {
+        return invalid()
+    }
+    let base = best_pos + 36
+    if base + w * h * 4 > d.len() {
+        return invalid()
+    }
+    let pixels: Vec<u32> = std.Vec.new()
+    let k = 0u64
+    while k < w * h {
+        pixels.push(rd32(d, base + k * 4).to_u32())
+        k = k + 1
+    }
+    CursorImage {
+        valid: true,
+        w: w.to_u32(), h: h.to_u32(),
+        hot_x: rd32(d, best_pos + 24).to_i32(),
+        hot_y: rd32(d, best_pos + 28).to_i32(),
+        pixels,
+    }
+}
+
+/// $XCURSOR_SIZE or labwc's default of 24 (clamped 8..=64).
+pub fn env_size() -> u32 needs { std.sys.Host } {
+    let v = std.sys.Env.var("XCURSOR_SIZE")
+    if v is .Some(s) {
+        let n = 0u64
+        for b in std.bytes.of_str(s) {
+            if b >= 48 && b <= 57 {
+                n = n * 10 + (b.to_u64() - 48)
+            }
+        }
+        if n >= 8 && n <= 64 {
+            return n.to_u32()
+        }
+    }
+    24u32
+}
+
+pub fn load_file(path: str, size: u32) -> CursorImage needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(path)? } catch { _ => return invalid() }
+    parse(data, size)
+}
+
+fn try_theme_at(root: str, theme: str, names: [str], size: u32) -> CursorImage needs { std.sys.Fs } {
+    for name in names {
+        let img = load_file("${root}/${theme}/cursors/${name}", size)
+        if img.valid {
+            return img
+        }
+    }
+    invalid()
+}
+
+/// Load the first available cursor named in `names` (in order)
+/// from the configured theme (labwc/wlroots lookup order:
+/// $XCURSOR_THEME, else any installed default theme).
+pub fn load_theme(names: [str], size: u32) -> CursorImage needs { std.sys.Host, std.sys.Fs } {
+    let roots: Vec<str> = std.Vec.new()
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(hh) {
+        roots.push("${hh}/.icons")
+    }
+    roots.push("/usr/local/share/icons".clone())
+    roots.push("/usr/share/icons".clone())
+    roots.push("/usr/share/pixmaps".clone())
+    let explicit = std.sys.Env.var("XCURSOR_THEME")
+    if explicit is .Some(theme) {
+        if theme.len() > 0 {
+            if theme.contains("/") {
+                for name in names {
+                    let img = load_file("${theme}/cursors/${name}", size)
+                    if img.valid {
+                        return img
+                    }
+                }
+            }
+            for root in roots.view_of() {
+                let img = try_theme_at(root.clone(), theme.clone(), names, size)
+                if img.valid {
+                    return img
+                }
+            }
+        }
+    }
+    // Default theme: scan icon roots for any theme providing the
+    // cursor (covers /usr/share/icons/default Inherits chains).
+    for root in roots.view_of() {
+        let entries = try { std.sys.Fs.list(root.clone())? } catch { _ => continue }
+        for e in entries {
+            let img = try_theme_at(root.clone(), e.name.clone(), names, size)
+            if img.valid {
+                return img
+            }
+        }
+    }
+    invalid()
+}
+
+test "xcursor: parse picks nearest image and reads pixels" {
+    // minimal Xcur: header(16) + 1 TOC(12) + image chunk at 28.
+    let data: Vec<u8> = std.Vec.new()
+    for b in [88u8, 99, 117, 114] {
+        std.Vec.push_byte(mut data, b)
+    }
+    wlood.wire.put_u32(mut data, 16); wlood.wire.put_u32(mut data, 65536); wlood.wire.put_u32(mut data, 1) // header size, version, toc entries
+    wlood.wire.put_u32(mut data, 4294902018); wlood.wire.put_u32(mut data, 24); wlood.wire.put_u32(mut data, 28) // toc: image, nominal, pos
+    wlood.wire.put_u32(mut data, 36); wlood.wire.put_u32(mut data, 4294902018); wlood.wire.put_u32(mut data, 24); wlood.wire.put_u32(mut data, 1) // chunk size/type/subtype/version
+    wlood.wire.put_u32(mut data, 2); wlood.wire.put_u32(mut data, 2); wlood.wire.put_u32(mut data, 1); wlood.wire.put_u32(mut data, 0); wlood.wire.put_u32(mut data, 0) // w,h,xhot,yhot,delay
+    wlood.wire.put_u32(mut data, 4294967295); wlood.wire.put_u32(mut data, 2147483648); wlood.wire.put_u32(mut data, 4278190080); wlood.wire.put_u32(mut data, 0) // pixels
+    let img = parse(data, 24)
+    assert img.valid
+    assert img.w == 2 && img.h == 2
+    assert img.hot_x == 1 && img.hot_y == 0
+    assert img.pixels[0] == 4294967295u32
+    assert img.pixels[3] == 0u32
+}

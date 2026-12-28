@@ -172,6 +172,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 keymap_format: 0, keymap_data: std.Vec.new(), keymap_gen: 0,
                 shm: 0, output_obj: 0, refresh_mhz: 60000, cursor_w: 0, cursor_h: 0,
                 cursor_surface: 0, cursor_buffer: 0, cursor_map: std.SharedReadWriteMap.empty(), last_serial: 0,
+                cursor_size: 24, theme_default: wlood.xcursor.invalid(), theme_grab: wlood.xcursor.invalid(),
             }
         }
         defer wlood.nested.close(move nested)
@@ -218,6 +219,7 @@ pub struct Conn {
     pub last_ptr_y: i64
     pub last_ptr_has: bool
     pub pending_damage: Vec<wlood.server.WinRect>
+    pub last_dragging: bool
 }
 
 /// Multi-client serve loop: accept new guests while existing ones
@@ -264,7 +266,7 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 pending: std.Vec.new(), pending_fds: std.Vec.new(),
                 last_cursor_has: false, last_cursor_buf: 0, last_cursor_hx: 0, last_cursor_hy: 0, dead: false,
                 cursor_sent: false, last_ptr_x: -100, last_ptr_y: -100, last_ptr_has: false, rank: new_rank,
-                pending_damage: std.Vec.new(),
+                pending_damage: std.Vec.new(), last_dragging: false,
             })
         }
         // Receive + dispatch per client; disconnects become zombies.
@@ -380,6 +382,23 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 // client cursor (e.g. a text I-beam) everywhere.
                 conns[fi].cursor_sent = false
                 wlood.nested.set_host_cursor(mut nested, std.Vec.new(), 0, 0, 0, 0, false)
+            }
+            // labwc: grab cursor shape during interactive move.
+            let dragging_now = conns[fi].client.drag_surface != 0
+            if dragging_now != conns[fi].last_dragging {
+                conns[fi].last_dragging = dragging_now
+                if dragging_now && nested.theme_grab.valid {
+                    let gp = nested.theme_grab.pixels.clone()
+                    let gw = nested.theme_grab.w
+                    let gh = nested.theme_grab.h
+                    let gx = nested.theme_grab.hot_x
+                    let gy = nested.theme_grab.hot_y
+                    wlood.nested.set_host_cursor(mut nested, move gp, gw, gh, gx, gy, true)
+                    conns[fi].cursor_sent = true
+                } else if !dragging_now {
+                    // Force resend of client/default cursor next pass.
+                    conns[fi].cursor_sent = false
+                }
             }
             if conns[fi].client.out.len() > 0 || conns[fi].client.out_fds.len() > 0 {
                 let _sent = wlood.fdpass.FdPass.send_fds(craw, conns[fi].client.out.view_of(), conns[fi].client.out_fds.view_of())
@@ -614,6 +633,18 @@ fn route_input(mut conns: Vec<Conn>, ev: wlood.nested.InputEvent) needs { std.os
             }
             j = j - 1
         }
+        // labwc seat grab: during an interactive move, ALL motion
+        // goes to the grabbed window regardless of position, and
+        // focus updates for other windows are suppressed.
+        if ev.kind == 3 {
+            let dk = 0u64
+            while dk < conns.len() {
+                if conns[dk].client.drag_surface != 0 {
+                    target = dk.to_i64()
+                }
+                dk = dk + 1
+            }
+        }
         // Everyone else holding pointer focus gets a leave.
         let leave_ev = wlood.nested.InputEvent { kind: 2, x: 0, y: 0, button: 0, state: 0, time: 0, key: 0, surface: 0 }
         let k = 0u64
@@ -638,6 +669,13 @@ fn route_input(mut conns: Vec<Conn>, ev: wlood.nested.InputEvent) needs { std.os
                 target = jj.to_i64()
             }
             j = j - 1
+        }
+        let dk2 = 0u64
+        while dk2 < conns.len() {
+            if conns[dk2].client.drag_surface != 0 {
+                target = dk2.to_i64()
+            }
+            dk2 = dk2 + 1
         }
         if target < 0 && ev.kind == 4 {
             let j2 = order.len()

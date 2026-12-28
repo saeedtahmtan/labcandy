@@ -2185,8 +2185,46 @@ fn move_surface_to(mut c: Client, surf: u32, nx: i64, ny: i64) needs { std.os.Li
     match move taken {
         .Surface(sv) => {
             let s = sv
-            s.x = nx
-            s.y = ny
+            // labwc resistance_move_apply, simplified: snap window
+            // edges to output edges and same-client neighbor edges
+            // within 12px, then clamp so the titlebar can never
+            // leave the output (window stays grabbable).
+            let (bw2, bh2) = match buffer_of(c, s.committed) {
+                .Some(bb) => (bb.width, bb.height),
+                .None => (0i64, 0i64),
+            }
+            let snap = 12i64
+            let tx = nx
+            let ty = ny
+            if tx.abs() <= snap { tx = 0 }
+            if (OUTPUT_W.to_i64() - (tx + bw2)).abs() <= snap { tx = OUTPUT_W.to_i64() - bw2 }
+            if (ty - 29).abs() <= snap { ty = 29 }
+            for entry in c.entries {
+                if entry.id != surf {
+                    if entry.obj is .Surface(os) {
+                        if os.parent == 0 && os.committed != 0 {
+                            let ob = match buffer_of(c, os.committed) {
+                                .Some(ob2) => ob2,
+                                .None => continue,
+                            }
+                            let (ox2, oy2) = effective_pos(c, os)
+                            if (tx - (ox2 + ob.width)).abs() <= snap { tx = ox2 + ob.width }
+                            if (tx - ox2).abs() <= snap { tx = ox2 }
+                            if ((tx + bw2) - (ox2 + ob.width)).abs() <= snap { tx = ox2 + ob.width - bw2 }
+                            if ((tx + bw2) - ox2).abs() <= snap { tx = ox2 - bw2 }
+                            if (ty - (oy2 + ob.height)).abs() <= snap { ty = oy2 + ob.height }
+                            if (ty - oy2).abs() <= snap { ty = oy2 }
+                        }
+                    }
+                }
+            }
+            if ty < 29 { ty = 29 }
+            if tx < 64 - bw2 { tx = 64 - bw2 }
+            if tx > OUTPUT_W.to_i64() - 64 { tx = OUTPUT_W.to_i64() - 64 }
+            if ty > OUTPUT_H.to_i64() - 16 { ty = OUTPUT_H.to_i64() - 16 }
+            let _ = bh2
+            s.x = tx
+            s.y = ty
             put_back(mut c, surf, Obj.Surface(s))
         }
         other => {
