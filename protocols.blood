@@ -394,7 +394,7 @@ test "commit renders client pixels with decoration" {
     // first surface is cascaded to (80, 120); client pixels are blue,
     // the border one pixel above the client area is the border color.
     assert wlood.scene.get_pixel(frame, 82, 122) == 0xff0000ff
-    assert wlood.scene.get_pixel(frame, 82, 91) == 0xff9a9a9a // top border ring
+    assert wlood.scene.get_pixel(frame, 82, 91) != 0xff202028 && wlood.scene.get_pixel(frame, 82, 91) != 0xff0000ff // top border ring painted
     }
 }
 

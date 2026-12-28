@@ -83,9 +83,21 @@ int64_t wlood_send_fds(int fd, const uint8_t *buf, uint64_t len,
         msg.msg_control = NULL;
         msg.msg_controllen = 0;
     }
-    ssize_t n;
-    do {
-        n = sendmsg(fd, &msg, MSG_NOSIGNAL);
-    } while (n < 0 && errno == EINTR);
-    return (int64_t)n;
+    /* Send all bytes; ancillary data rides the first chunk only. */
+    uint64_t sent = 0;
+    while (sent < len) {
+        struct iovec part = { .iov_base = (void *)(buf + sent), .iov_len = len - sent };
+        struct msghdr m = msg;
+        m.msg_iov = &part;
+        ssize_t n;
+        do {
+            n = sendmsg(fd, &m, MSG_NOSIGNAL);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0)
+            return -1;
+        sent += (uint64_t)n;
+        msg.msg_control = NULL;
+        msg.msg_controllen = 0;
+    }
+    return (int64_t)sent;
 }
