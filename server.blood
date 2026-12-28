@@ -1777,6 +1777,28 @@ pub fn surface_hit(c: Client, px: i64, py: i64) -> u32 {
     hit
 }
 
+/// Topmost surface whose whole window (incl. titlebar band)
+/// contains (px, py), or 0. Used for routing pointer/button
+/// events so titlebar presses reach the right client.
+pub fn window_hit(c: Client, px: i64, py: i64) -> u32 {
+    let hit = 0u32
+    for entry in c.entries {
+        if entry.obj is .Surface(s) {
+            if s.parent == 0 && s.committed != 0 {
+                let b = match buffer_of(c, s.committed) {
+                    .Some(b) => b,
+                    .None => continue,
+                }
+                let (ex, ey) = effective_pos(c, s)
+                if px >= ex - 1 && px < ex + b.width + 1 && py >= ey - 29 && py < ey + b.height + 1 {
+                    hit = entry.id
+                }
+            }
+        }
+    }
+    hit
+}
+
 pub fn has_ptr_surface(c: Client) -> bool {
     c.ptr_surface != 0
 }
@@ -2070,6 +2092,28 @@ fn cursor_opaque_enough(mut c: Client, buffer_id: u32) -> bool needs { std.os.Li
     opaque * 4 >= total
 }
 
+fn consume_entry(move e: Entry) needs { std.os.Libc } {
+    consume_old(move e.obj)
+}
+
+/// Move a surface entry to the end (top of this client's stack),
+/// swapping with the current top entry.
+fn raise_entry(mut c: Client, surf: u32) needs { std.os.Libc } {
+    let idx = index_of(c, surf)
+    if idx < 0 || c.entries.len() == 0 {
+        return
+    }
+    let last_idx = c.entries.len() - 1
+    if idx.to_u64() == last_idx {
+        return
+    }
+    let dummy = Entry { id: 0, obj: Obj.Gone }
+    let taken_last = std.mem.replace(mut c.entries[last_idx], dummy)
+    let taken = std.mem.replace(mut c.entries[idx.to_u64()], taken_last)
+    let dropped = std.mem.replace(mut c.entries[last_idx], taken)
+    consume_entry(move dropped)
+}
+
 fn move_surface_to(mut c: Client, surf: u32, nx: i64, ny: i64) needs { std.os.Libc } {
     let taken = take_out(mut c, surf)
     match move taken {
@@ -2178,6 +2222,19 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) needs { std.os
         // titlebar starts a compositor drag; the release ends it.
         // Both are consumed here, not forwarded to the client.
         let grabbed = false
+        if ev.state == 1 {
+            // Raise what was clicked (surface body or titlebar).
+            let (hit_surf, _, _) = surface_at(c, c.ptr_x, c.ptr_y)
+            if hit_surf != 0 {
+                raise_entry(mut c, hit_surf)
+                c.dirty = true
+            }
+            let (tb_surf, _, _) = titlebar_hit(c, c.ptr_x, c.ptr_y)
+            if tb_surf != 0 && tb_surf != hit_surf {
+                raise_entry(mut c, tb_surf)
+                c.dirty = true
+            }
+        }
         if ev.button == 272 {
             if ev.state == 1 && c.drag_surface == 0 {
                 let (ts, tex, tey) = titlebar_hit(c, c.ptr_x, c.ptr_y)
@@ -2304,7 +2361,7 @@ fn current_rect(c: Client, s: SurfaceState) -> (bool, WinRect) {
     let (ex, ey) = effective_pos(c, s)
     if s.parent == 0 {
         // Decoration: border 1px, titlebar 28px above, shadow ~72px.
-        (true, WinRect { x0: ex - 73, y0: ey - 101, x1: ex + b.width + 73, y1: ey + b.height + 73 })
+        (true, WinRect { x0: ex - 89, y0: ey - 117, x1: ex + b.width + 89, y1: ey + b.height + 89 })
     } else {
         (true, WinRect { x0: ex, y0: ey, x1: ex + b.width, y1: ey + b.height })
     }
@@ -2318,9 +2375,22 @@ pub fn damage_rects(c: Client) -> Vec<WinRect> {
         if entry.obj is .Surface(s) {
             let (valid, r) = current_rect(c, s)
             if valid && (s.damaged || !s.shown_valid || s.shown_x0 != r.x0 || s.shown_y0 != r.y0 || s.shown_x1 != r.x1 || s.shown_y1 != r.y1) {
-                out.push(r)
-                if s.shown_valid {
-                    out.push(WinRect { x0: s.shown_x0, y0: s.shown_y0, x1: s.shown_x1, y1: s.shown_y1 })
+                let same_rect = s.shown_valid && s.shown_x0 == r.x0 && s.shown_y0 == r.y0 && s.shown_x1 == r.x1 && s.shown_y1 == r.y1
+                if same_rect {
+                    // Only contents changed: damage the client area
+                    // only, leaving the (expensive) SDF decoration
+                    // and shadow untouched in the retained frame.
+                    let (ex, ey) = effective_pos(c, s)
+                    let b2 = match buffer_of(c, s.committed) {
+                        .Some(b) => b,
+                        .None => continue,
+                    }
+                    out.push(WinRect { x0: ex, y0: ey, x1: ex + b2.width, y1: ey + b2.height })
+                } else {
+                    out.push(r)
+                    if s.shown_valid {
+                        out.push(WinRect { x0: s.shown_x0, y0: s.shown_y0, x1: s.shown_x1, y1: s.shown_y1 })
+                    }
                 }
             } else if !valid && s.shown_valid {
                 out.push(WinRect { x0: s.shown_x0, y0: s.shown_y0, x1: s.shown_x1, y1: s.shown_y1 })
@@ -2374,12 +2444,12 @@ pub fn window_rects(c: Client) -> Vec<WinRect> {
     out
 }
 
-pub fn render(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc } fails { std.os.Errno } {
+pub fn render(mut c: Client, mut frame: wlood.scene.Frame, font: wlood.font.Font) needs { std.os.Libc } fails { std.os.Errno } {
     wlood.scene.clear(mut frame)
-    render_into(mut c, mut frame)
+    render_into(mut c, mut frame, font)
 }
 
-pub fn render_into(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc } {
+pub fn render_into(mut c: Client, mut frame: wlood.scene.Frame, font: wlood.font.Font) needs { std.os.Libc } {
     for i in 0..c.entries.len() {
         let s = match c.entries[i].obj {
             .Surface(s) => s,
@@ -2400,7 +2470,11 @@ pub fn render_into(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.L
             })
             let title = title_of(c, c.entries[i].id)
             if title.len() > 0 {
-                wlood.scene.draw_text_centered(mut frame, ex + b.width / 2, ey - 20, title.view_of(), 0xff333333)
+                if font.valid {
+                    wlood.font.draw_text_centered(mut frame, font, title.view_of(), ex + b.width / 2, ey - 9, 15.0, 0xff333333)
+                } else {
+                    wlood.scene.draw_text_centered(mut frame, ex + b.width / 2, ey - 20, title.view_of(), 0xff333333)
+                }
             }
         }
         // Take the pool out to borrow its mapping for the blit,
@@ -2529,5 +2603,23 @@ test "surface frame callbacks stack and all fire on commit" {
     assert c.pending_frames.len() == 0
     // done(12: one u32 callback_data) + delete_id(12) per callback.
     assert c.out.len() == 48
+    }
+}
+
+// Regression: clicking a surface raises it above siblings in this
+// client's stacking order (last entry wins render + hit-test).
+test "button press raises clicked surface to top" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
+    let c = new_client()
+    defer close_client(move c)
+    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 11, committed: 11, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true }))
+    push_object(mut c, 11, Obj.Buffer(BufferState { pool: 0, offset: 0, width: 100, height: 100, stride: 400, format: 0 }))
+    push_object(mut c, 12, Obj.Surface(SurfaceState { buffer: 13, committed: 13, x: 200, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0, shown_buffer: 0, shown_x0: 0, shown_y0: 0, shown_x1: 0, shown_y1: 0, shown_valid: false, damaged: true }))
+    push_object(mut c, 13, Obj.Buffer(BufferState { pool: 0, offset: 0, width: 100, height: 100, stride: 400, format: 0 }))
+    push_object(mut c, 20, Obj.Pointer { surface: 0, cursor_surface: 0, hot_x: 0, hot_y: 0 })
+    c.ptr_x = 50
+    c.ptr_y = 50
+    dispatch_input(mut c, wlood.nested.InputEvent { kind: 4, x: 0, y: 0, button: 272, state: 1, time: 1, key: 0, surface: 0 })
+    assert c.entries[c.entries.len() - 1].id == 10
     }
 }

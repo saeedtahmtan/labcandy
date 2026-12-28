@@ -83,6 +83,12 @@ pub fn shade_pixel(mut f: Frame, x: i64, y: i64, shadow: u32, alpha: f64) {
     if alpha <= 0.0 {
         return
     }
+    // Ordered dither breaks 8-bit gradient banding.
+    let dith = (((x * 31 + y * 17) & 15).to_f64() - 7.5) / 255.0
+    let alpha = clamp01(alpha + dith)
+    if alpha <= 0.0 {
+        return
+    }
     let c = get_pixel(f, x, y)
     let t = (alpha * 255.0).to_u32()
     let r = ((c >> 16 & 0xff) * (255 - t) + (shadow >> 16 & 0xff) * t) / 255
@@ -186,6 +192,16 @@ fn mix_color(a: u32, b: u32, t: f64) -> u32 {
 /// Blend `color` over the current pixel by coverage cov (0..1):
 /// SDF anti-aliasing for decoration edges.
 pub fn blend_pixel(mut f: Frame, x: i64, y: i64, color: u32, cov: f64) {
+    if cov <= 0.0 {
+        return
+    }
+    if cov >= 1.0 {
+        set_pixel(mut f, x, y, color)
+        return
+    }
+    // Ordered dither so SDF/AA edges don't band on dark fields.
+    let dith = (((x * 31 + y * 17) & 15).to_f64() - 7.5) / 255.0
+    let cov = clamp01(cov + dith)
     if cov <= 0.0 {
         return
     }
@@ -374,11 +390,11 @@ pub fn draw_decoration(mut f: Frame, x: i64, y: i64, width: i64, height: i64, d:
         d.radius
     }
     let ri = if r > bw { r - bw } else { 0.0 }
-    // Band: everything within 72px outside the border box.
-    let x0 = left.to_i64() - 72
-    let x1 = right.to_i64() + 72
-    let y0 = top.to_i64() - 72
-    let y1 = bottom.to_i64() + 72
+    // Band: everything within 88px outside the border box.
+    let x0 = left.to_i64() - 88
+    let x1 = right.to_i64() + 88
+    let y0 = top.to_i64() - 88
+    let y1 = bottom.to_i64() + 88
     for py in y0..y1 {
         if py < f.clip_y0 || py >= f.clip_y1 {
             continue
@@ -388,12 +404,14 @@ pub fn draw_decoration(mut f: Frame, x: i64, y: i64, width: i64, height: i64, d:
                 continue
             }
             let dist = rounded_box_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, cx, cy, hx, hy, r)
-            if dist > 72.0 {
+            if dist > 88.0 {
                 continue
             }
             if dist > 0.0 {
-                // Soft shadow: smoothstep falloff of the distance.
-                let t = 0.5 - dist / 96.0
+                // Soft shadow: wide smoothstep falloff. The long
+                // gradient (zero at 64px) plus dithered mixing in
+                // shade_pixel keeps it smooth instead of banded.
+                let t = 0.5 - dist / 128.0
                 if t > 1.0 { t = 1.0 }
                 if t < 0.0 { t = 0.0 }
                 let cov = t * t * (3.0 - 2.0 * t)

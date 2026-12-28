@@ -390,7 +390,7 @@ test "commit renders client pixels with decoration" {
     request(mut c, 20, 1, at)?
     request(mut c, 20, 6, std.Vec.new())?
     let frame = wlood.scene.new(1280, 720)
-    wlood.server.render(mut c, mut frame)?
+    wlood.server.render(mut c, mut frame, wlood.font.invalid_font())?
     // first surface is cascaded to (80, 120); client pixels are blue,
     // the border one pixel above the client area is the border color.
     assert wlood.scene.get_pixel(frame, 82, 122) == 0xff0000ff

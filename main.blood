@@ -212,6 +212,7 @@ pub struct Conn {
     pub last_cursor_hx: i32
     pub last_cursor_hy: i32
     pub dead: bool
+    pub rank: u64
     pub cursor_sent: bool
     pub last_ptr_x: i64
     pub last_ptr_y: i64
@@ -225,11 +226,15 @@ pub struct Conn {
 /// clients render into the one shared frame.
 fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> needs { std.sys.Host, wlood.fdpass.FdPass, wlood.fdpass.DrmPrim, std.Unsafe, std.os.Libc, std.os.FdAtSys } {
     let lraw = listener.borrow().raw_fd()
+    let font_setting = wlood.config.load_font_setting()
+    let font = wlood.font.load_with_setting(font_setting)
     let frame = wlood.scene.new(wlood.server.OUTPUT_W, wlood.server.OUTPUT_H)
     loop (conns: Vec<Conn> = std.Vec.new()) {
+        let work_done = false
         // Accept a new guest without blocking existing ones.
-        let lready = std.os.term_poll(lraw, 1, 16)
+        let lready = std.os.term_poll(lraw, 1, if conns.len() == 0 { 50 } else { 0 })
         if lready > 0 {
+            work_done = true
             let conn = try { std.sys.Unix.accept(listener)? } catch { _ => continue(conns) }
             let cl = wlood.server.new_client()
             // Cascade continues across clients so simultaneous
@@ -241,11 +246,19 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 oi = oi + 1
             }
             cl.placed_count = placed_offset
+            let new_rank = 1u64
+            let rki = 0u64
+            while rki < conns.len() {
+                if conns[rki].rank >= new_rank {
+                    new_rank = conns[rki].rank + 1
+                }
+                rki = rki + 1
+            }
             conns.push(Conn {
                 fd: conn, client: cl,
                 pending: std.Vec.new(), pending_fds: std.Vec.new(),
                 last_cursor_has: false, last_cursor_buf: 0, last_cursor_hx: 0, last_cursor_hy: 0, dead: false,
-                cursor_sent: false, last_ptr_x: -100, last_ptr_y: -100, last_ptr_has: false,
+                cursor_sent: false, last_ptr_x: -100, last_ptr_y: -100, last_ptr_has: false, rank: new_rank,
             })
         }
         // Receive + dispatch per client; disconnects become zombies.
@@ -255,6 +268,7 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
             let raw = conns[ci].fd.borrow().raw_fd()
             let ready = std.os.term_poll(raw, 1, 0)
             if ready > 0 {
+                work_done = true
                 let buf = std.buf.filled(262144, 0u8)
                 let fd_buf = std.buf.filled(28, 0i32)
                 let nfds_out = std.buf.filled(1, 0u32)
@@ -331,6 +345,9 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
             wlood.server.maybe_resend_keymap(mut conns[ki].client)
             ki = ki + 1
         }
+        if queued.len() > 0 {
+            work_done = true
+        }
         for ev in move queued {
             route_input(mut conns, ev)
         }
@@ -406,10 +423,12 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
             while dmi2 < damages.len() {
                 let r = damages[dmi2]
                 wlood.scene.set_clip(mut frame, r.x0, r.y0, r.x1, r.y1)
+                let order = stack_order(conns)
                 let ri = 0u64
-                while ri < conns.len() {
-                    if !conns[ri].dead {
-                        wlood.server.render_into(mut conns[ri].client, mut frame)
+                while ri < order.len() {
+                    let ci2 = order[ri]
+                    if !conns[ci2].dead {
+                        wlood.server.render_into(mut conns[ci2].client, mut frame, font)
                     }
                     ri = ri + 1
                 }
@@ -439,6 +458,12 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 mi = mi + 1
             }
         }
+        if !work_done && damages.len() == 0 {
+            // Idle: nap briefly instead of spinning. The listener
+            // poll above is non-blocking while clients are active,
+            // so wakeups stay prompt when events actually arrive.
+            let _nap = std.os.term_poll(lraw, 1, 8)
+        }
         if conns.len() > 1000000 {
             break conns
         }
@@ -460,21 +485,61 @@ fn cleanup_conn(mut c: Conn) -> Vec<wlood.server.WinRect> needs { std.os.Libc } 
     rects
 }
 
+/// Client indices sorted ascending by stack rank (last = topmost).
+fn stack_order(conns: Vec<Conn>) -> Vec<u64> {
+    let order: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < conns.len() {
+        order.push(i)
+        i = i + 1
+    }
+    let a = 1u64
+    while a < order.len() {
+        let key = order[a]
+        let kr = conns[key].rank
+        let j = a
+        while j > 0 && conns[order[j - 1]].rank > kr {
+            order[j] = order[j - 1]
+            j = j - 1
+        }
+        order[j] = key
+        a = a + 1
+    }
+    order
+}
+
+/// Raise a client above all others in the stacking order.
+fn raise_conn(mut conns: Vec<Conn>, idx: u64) {
+    let top = 0u64
+    let i = 0u64
+    while i < conns.len() {
+        if conns[i].rank > top {
+            top = conns[i].rank
+        }
+        i = i + 1
+    }
+    if conns[idx].rank <= top {
+        conns[idx].rank = top + 1
+    }
+}
+
 /// Route one host input event to a single guest client (see
 /// serve_all for the routing rules).
 fn route_input(mut conns: Vec<Conn>, ev: wlood.nested.InputEvent) needs { std.os.Libc } {
     if conns.len() == 0 {
         return
     }
+    let order = stack_order(conns)
     if ev.kind == 1 || ev.kind == 3 {
-        // Pointer: topmost client with a surface under the cursor.
+        // Pointer: topmost client whose window (titlebar included)
+        // is under the cursor.
         let px = (ev.x / 256).to_i64()
         let py = (ev.y / 256).to_i64()
         let target = -1i64
-        let j = conns.len()
+        let j = order.len()
         while j > 0 && target < 0 {
-            let jj = j - 1
-            if wlood.server.surface_hit(conns[jj].client, px, py) != 0 {
+            let jj = order[j - 1]
+            if wlood.server.window_hit(conns[jj].client, px, py) != 0 {
                 target = jj.to_i64()
             }
             j = j - 1
@@ -492,33 +557,50 @@ fn route_input(mut conns: Vec<Conn>, ev: wlood.nested.InputEvent) needs { std.os
             wlood.server.dispatch_input(mut conns[target.to_u64()].client, ev)
         }
     } else if ev.kind == 4 || ev.kind == 5 || ev.kind == 2 {
-        // Button/axis/leave: the pointer-entered client.
+        // Button/axis/leave: the pointer-entered client; on a
+        // press with none entered (e.g. on a titlebar), fall back
+        // to the topmost window under the last known pointer pos.
         let target = -1i64
-        let j = conns.len()
+        let j = order.len()
         while j > 0 && target < 0 {
-            let jj = j - 1
+            let jj = order[j - 1]
             if wlood.server.has_ptr_surface(conns[jj].client) {
                 target = jj.to_i64()
             }
             j = j - 1
         }
+        if target < 0 && ev.kind == 4 {
+            let j2 = order.len()
+            while j2 > 0 && target < 0 {
+                let jj = order[j2 - 1]
+                let cl = conns[jj].client
+                if wlood.server.window_hit(cl, cl.ptr_x, cl.ptr_y) != 0 {
+                    target = jj.to_i64()
+                }
+                j2 = j2 - 1
+            }
+        }
         if target >= 0 {
+            if ev.kind == 4 && ev.state == 1 {
+                // Click-to-raise across clients.
+                raise_conn(mut conns, target.to_u64())
+            }
             wlood.server.dispatch_input(mut conns[target.to_u64()].client, ev)
         }
     } else {
-        // Keyboard: focus holder, else the newest client (its
-        // self-focus path picks the first committed surface).
+        // Keyboard: topmost focus holder, else the topmost client
+        // (its self-focus path picks the first committed surface).
         let target = -1i64
-        let j = conns.len()
+        let j = order.len()
         while j > 0 && target < 0 {
-            let jj = j - 1
+            let jj = order[j - 1]
             if wlood.server.has_kb_surface(conns[jj].client) {
                 target = jj.to_i64()
             }
             j = j - 1
         }
         if target < 0 {
-            target = (conns.len() - 1).to_i64()
+            target = order[order.len() - 1].to_i64()
         }
         wlood.server.dispatch_input(mut conns[target.to_u64()].client, ev)
     }

@@ -1,0 +1,697 @@
+/// TrueType font parsing + outline rasterization for SSD text.
+///
+/// Parses sfnt/TTF directly (cmap format 4/12, glyf simple +
+/// composite glyphs, quadratic outlines flattened and filled by
+/// 4x4 supersampling with the nonzero winding rule). No hinting,
+/// no CFF/OTF-CFF fonts. The font file is chosen at startup:
+/// $WLOOD_FONT if set, else IBM Plex Sans if found in the usual
+/// font directories, else the first usable .ttf found there.
+/// When nothing parses, `valid` is false and callers fall back
+/// to the bitmap font in scene.blood.
+namespace wlood.font
+
+pub struct Font {
+    pub valid: bool
+    pub data: Vec<u8>
+    pub units_per_em: u64
+    pub num_glyphs: u64
+    pub glyf_off: u64
+    pub loca_off: u64
+    pub loca_long: bool
+    pub cmap_off: u64
+    pub cmap_fmt: u64
+    pub hmtx_off: u64
+    pub num_hmtx: u64
+}
+
+@derive(Copy)
+pub struct Seg {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+@derive(Copy)
+struct Pt {
+    pub x: f64
+    pub y: f64
+    pub on: bool
+}
+
+fn rd16(d: [u8], off: u64) -> u64 {
+    if off + 2 > d.len() {
+        return 0
+    }
+    (d[off].to_u64() << 8) | d[off + 1].to_u64()
+}
+
+fn rd16s(d: [u8], off: u64) -> i64 {
+    let v = rd16(d, off)
+    if v >= 0x8000 { v.to_i64() - 0x10000 } else { v.to_i64() }
+}
+
+fn rd32(d: [u8], off: u64) -> u64 {
+    if off + 4 > d.len() {
+        return 0
+    }
+    (d[off].to_u64() << 24) | (d[off + 1].to_u64() << 16) | (d[off + 2].to_u64() << 8) | d[off + 3].to_u64()
+}
+
+fn rd8(d: [u8], off: u64) -> u64 {
+    if off >= d.len() { 0 } else { d[off].to_u64() }
+}
+
+pub fn invalid_font() -> Font {
+    Font {
+        valid: false, data: std.Vec.new(), units_per_em: 2048, num_glyphs: 0,
+        glyf_off: 0, loca_off: 0, loca_long: false, cmap_off: 0, cmap_fmt: 0,
+        hmtx_off: 0, num_hmtx: 0,
+    }
+}
+
+/// Load and parse the font at `path`. Invalid on any problem.
+pub fn load(path: str) -> Font needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(path)? } catch { _ => return invalid_font() }
+    let d = data.view_of()
+    if d.len() < 64 {
+        return invalid_font()
+    }
+    let version = rd32(d, 0)
+    // 0x00010000 (TrueType) or 'true'; 'OTTO' (CFF) unsupported.
+    if version != 0x10000 && version != 0x74727565 {
+        return invalid_font()
+    }
+    let num_tables = rd16(d, 4)
+    let glyf_off = 0u64
+    let loca_off = 0u64
+    let cmap_off_full = 0u64
+    let head_off = 0u64
+    let maxp_off = 0u64
+    let hhea_off = 0u64
+    let hmtx_off = 0u64
+    let found_glyf = false
+    let found_loca = false
+    let found_cmap = false
+    let found_head = false
+    let found_maxp = false
+    let found_hhea = false
+    let found_hmtx = false
+    let ti = 0u64
+    while ti < num_tables {
+        let rec = 12 + ti * 16
+        let tag0 = rd8(d, rec)
+        let tag1 = rd8(d, rec + 1)
+        let tag2 = rd8(d, rec + 2)
+        let tag3 = rd8(d, rec + 3)
+        let off = rd32(d, rec + 8)
+        if tag0 == 103 && tag1 == 108 && tag2 == 121 && tag3 == 102 { // glyf
+            glyf_off = off
+            found_glyf = true
+        } else if tag0 == 108 && tag1 == 111 && tag2 == 99 && tag3 == 97 { // loca
+            loca_off = off
+            found_loca = true
+        } else if tag0 == 99 && tag1 == 109 && tag2 == 97 && tag3 == 112 { // cmap
+            cmap_off_full = off
+            found_cmap = true
+        } else if tag0 == 104 && tag1 == 101 && tag2 == 97 && tag3 == 100 { // head
+            head_off = off
+            found_head = true
+        } else if tag0 == 109 && tag1 == 97 && tag2 == 120 && tag3 == 112 { // maxp
+            maxp_off = off
+            found_maxp = true
+        } else if tag0 == 104 && tag1 == 104 && tag2 == 101 && tag3 == 97 { // hhea
+            hhea_off = off
+            found_hhea = true
+        } else if tag0 == 104 && tag1 == 109 && tag2 == 116 && tag3 == 120 { // hmtx
+            hmtx_off = off
+            found_hmtx = true
+        }
+        ti = ti + 1
+    }
+    if !found_glyf || !found_loca || !found_cmap || !found_head || !found_maxp || !found_hhea || !found_hmtx {
+        return invalid_font()
+    }
+    // cmap: pick a Unicode BMP subtable (prefer platform 3,1 / 0,*).
+    let n_sub = rd16(d, cmap_off_full + 2)
+    let cmap_off = 0u64
+    let cmap_fmt = 0u64
+    let best_rank = 99u64
+    let si = 0u64
+    while si < n_sub {
+        let rec = cmap_off_full + 4 + si * 8
+        let platform = rd16(d, rec)
+        let encoding = rd16(d, rec + 2)
+        let sub_off = rd32(d, rec + 4)
+        let fmt = rd16(d, cmap_off_full + sub_off)
+        if fmt == 4 || fmt == 12 {
+            let rank = if platform == 3 && encoding == 1 {
+                0
+            } else if platform == 0 {
+                1
+            } else if platform == 3 && encoding == 10 {
+                2
+            } else {
+                3
+            }
+            if rank < best_rank {
+                best_rank = rank
+                cmap_off = cmap_off_full + sub_off
+                cmap_fmt = fmt
+            }
+        }
+        si = si + 1
+    }
+    if cmap_off == 0 {
+        return invalid_font()
+    }
+    Font {
+        valid: true,
+        data,
+        units_per_em: rd16(d, head_off + 18),
+        num_glyphs: rd16(d, maxp_off + 4),
+        glyf_off,
+        loca_off,
+        loca_long: rd16s(d, head_off + 50) != 0,
+        cmap_off,
+        cmap_fmt,
+        hmtx_off,
+        num_hmtx: rd16(d, hhea_off + 34),
+    }
+}
+
+fn name_contains(name: str, needle: str) -> bool {
+    name.contains(needle)
+}
+
+/// Choose a font file: $WLOOD_FONT, else IBM Plex Sans Regular,
+/// then other IBM Plex Sans weights, then common sans fonts,
+/// then any .ttf in the usual font directories.
+pub fn load_default() -> Font needs { std.sys.Host, std.sys.Fs } {
+    load_with_setting("")
+}
+
+/// Font selection: $WLOOD_FONT wins; else `setting` (from the
+/// config database: a file path or filename substring); else
+/// auto-detect (IBM Plex Sans preferred).
+pub fn load_with_setting(setting: str) -> Font needs { std.sys.Host, std.sys.Fs } {
+    let explicit = std.sys.Env.var("WLOOD_FONT")
+    match move explicit {
+        .Some(path) => return load(path),
+        .None => {},
+    }
+    let dirs = [
+        "/usr/share/fonts/TTF",
+        "/usr/share/fonts",
+        "/usr/share/fonts/ubuntu",
+        "/usr/share/fonts/truetype",
+    ]
+    let all_dirs: Vec<str> = std.Vec.new()
+    for d in dirs {
+        all_dirs.push(d.clone())
+    }
+    let home2 = std.sys.Env.var("HOME")
+    if home2 is .Some(hh) {
+        all_dirs.push("${hh}/.local/share/fonts")
+        all_dirs.push("${hh}/.fonts")
+    }
+    // Collect candidate file names per directory (one level deep,
+    // plus one subdirectory level for distro layouts).
+    let candidates: Vec<str> = std.Vec.new()
+    for dir in all_dirs.view_of() {
+        let entries = try { std.sys.Fs.list(dir)? } catch { _ => continue }
+        for e in entries {
+            let full = "${dir}/${e.name}"
+            if e.name.ends_with(".ttf") {
+                candidates.push(full.clone())
+            }
+            // One subdirectory level (e.g. truetype/dejavu/...).
+            let sub = try { std.sys.Fs.list(full)? } catch { _ => continue }
+            for se in sub {
+                if se.name.ends_with(".ttf") {
+                    candidates.push("${full}/${se.name}")
+                }
+            }
+        }
+    }
+    if setting.len() > 0 {
+        if setting.contains("/") {
+            let f = load(setting.clone())
+            if f.valid {
+                return f
+            }
+        } else {
+            for c in candidates.view_of() {
+                if c.contains(setting) {
+                    let f = load(c.clone())
+                    if f.valid {
+                        return f
+                    }
+                }
+            }
+        }
+    }
+    let preferred = [
+        "IBMPlexSans-Regular.ttf",
+        "IBMPlexSansR-Regular.ttf",
+        "DejaVuSans.ttf",
+        "LiberationSans-Regular.ttf",
+        "Ubuntu-R.ttf",
+        "NotoSans-Regular.ttf",
+    ]
+    for want in preferred {
+        for c in candidates.view_of() {
+            if c.ends_with(want) {
+                let f = load(c.clone())
+                if f.valid {
+                    return f
+                }
+            }
+        }
+    }
+    // Any IBM Plex Sans (non-italic) regular-ish weight, then any ttf.
+    for c in candidates.view_of() {
+        if name_contains(c, "IBMPlexSans-") && !name_contains(c, "Italic") {
+            let f = load(c.clone())
+            if f.valid {
+                return f
+            }
+        }
+    }
+    for c in candidates.view_of() {
+        let f = load(c.clone())
+        if f.valid {
+            return f
+        }
+    }
+    invalid_font()
+}
+
+fn glyph_id(f: Font, cp: u32) -> u64 {
+    let d = f.data.view_of()
+    let base = f.cmap_off
+    if f.cmap_fmt == 4 {
+        let seg_count = rd16(d, base + 6) / 2
+        let end_off = base + 14
+        let start_off = end_off + 2 * seg_count + 2
+        let delta_off = start_off + 2 * seg_count
+        let ro_off = delta_off + 2 * seg_count
+        let seg = 0u64
+        while seg < seg_count {
+            let end_code = rd16(d, end_off + 2 * seg)
+            let start_code = rd16(d, start_off + 2 * seg)
+            if cp.to_u64() >= start_code && cp.to_u64() <= end_code {
+                let delta = rd16s(d, delta_off + 2 * seg)
+                let ro = rd16(d, ro_off + 2 * seg)
+                if ro == 0 {
+                    return (cp.to_i64() + delta).to_u64() & 0xffff
+                }
+                let addr = ro_off + 2 * seg + ro + 2 * (cp.to_u64() - start_code)
+                let gid = rd16(d, addr)
+                if gid != 0 {
+                    return (gid.to_i64() + delta).to_u64() & 0xffff
+                }
+                return 0
+            }
+            seg = seg + 1
+        }
+        0
+    } else if f.cmap_fmt == 12 {
+        let n_groups = rd32(d, base + 12)
+        let g = 0u64
+        while g < n_groups {
+            let rec = base + 16 + g * 12
+            let start = rd32(d, rec)
+            let end = rd32(d, rec + 4)
+            let first = rd32(d, rec + 8)
+            if cp.to_u64() >= start && cp.to_u64() <= end {
+                return first + (cp.to_u64() - start)
+            }
+            g = g + 1
+        }
+        0
+    } else {
+        0
+    }
+}
+
+fn advance(f: Font, gid: u64) -> u64 {
+    if f.num_hmtx == 0 {
+        return 0
+    }
+    let gi = if gid < f.num_hmtx { gid } else { f.num_hmtx - 1 }
+    rd16(f.data.view_of(), f.hmtx_off + gi * 4)
+}
+
+fn glyph_range(f: Font, gid: u64) -> (u64, u64) {
+    let d = f.data.view_of()
+    if f.loca_long {
+        (rd32(d, f.loca_off + gid * 4), rd32(d, f.loca_off + (gid + 1) * 4))
+    } else {
+        (rd16(d, f.loca_off + gid * 2) * 2, rd16(d, f.loca_off + (gid + 1) * 2) * 2)
+    }
+}
+
+fn quad_into(mut out: Vec<Seg>, p0: Pt, p1: Pt, p2: Pt) {
+    // Flatten quadratic Bezier p0 -(p1)-> p2 into 6 segments.
+    let prev = p0
+    let step = 1u64
+    while step <= 6 {
+        let t = step.to_f64() / 6.0
+        let mt = 1.0 - t
+        let x = mt * mt * p0.x + 2.0 * mt * t * p1.x + t * t * p2.x
+        let y = mt * mt * p0.y + 2.0 * mt * t * p1.y + t * t * p2.y
+        let cur = Pt { x, y, on: true }
+        out.push(Seg { x0: prev.x, y0: prev.y, x1: cur.x, y1: cur.y })
+        prev = cur
+        step = step + 1
+    }
+}
+
+fn flatten_contour(mut out: Vec<Seg>, pts: Vec<Pt>) {
+    if pts.len() == 0 {
+        return
+    }
+    // Expand implied midpoints between consecutive off-curve points.
+    let exp: Vec<Pt> = std.Vec.new()
+    let n = pts.len()
+    let i = 0u64
+    while i < n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        exp.push(a)
+        if !a.on && !b.on {
+            exp.push(Pt { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, on: true })
+        }
+        i = i + 1
+    }
+    // Rotate to start at an on-curve point.
+    let start = 0u64
+    let j = 0u64
+    while j < exp.len() {
+        if exp[j].on {
+            start = j
+            break
+        }
+        j = j + 1
+    }
+    if exp.len() == 0 || !exp[start].on {
+        return
+    }
+    let rot: Vec<Pt> = std.Vec.new()
+    let k = 0u64
+    while k < exp.len() {
+        rot.push(exp[(start + k) % exp.len()])
+        k = k + 1
+    }
+    // Walk: on -> (off)? -> on ...
+    let cur = rot[0]
+    let idx = 1u64
+    while idx < rot.len() {
+        let nxt = rot[idx]
+        if nxt.on {
+            out.push(Seg { x0: cur.x, y0: cur.y, x1: nxt.x, y1: nxt.y })
+            cur = nxt
+            idx = idx + 1
+        } else {
+            let end = rot[(idx + 1) % rot.len()]
+            quad_into(mut out, cur, nxt, end)
+            cur = end
+            idx = idx + 2
+        }
+    }
+    // Close the contour back to its start if needed.
+    if cur.x != rot[0].x || cur.y != rot[0].y {
+        out.push(Seg { x0: cur.x, y0: cur.y, x1: rot[0].x, y1: rot[0].y })
+    }
+}
+
+fn outline_depth(f: Font, gid: u64, depth: u64) -> Vec<Seg> {
+    let out: Vec<Seg> = std.Vec.new()
+    if depth > 4 || gid >= f.num_glyphs {
+        return out
+    }
+    let d = f.data.view_of()
+    let (g0, g1) = glyph_range(f, gid)
+    if g1 <= g0 {
+        return out
+    }
+    let g = f.glyf_off + g0
+    let n_contours = rd16s(d, g)
+    if n_contours >= 0 {
+        let nc = n_contours.to_u64()
+        let ends: Vec<u64> = std.Vec.new()
+        let ei = 0u64
+        while ei < nc {
+            ends.push(rd16(d, g + 10 + ei * 2))
+            ei = ei + 1
+        }
+        let pos = g + 10 + nc * 2
+        let instr_len = rd16(d, pos)
+        pos = pos + 2 + instr_len
+        let total = if nc > 0 { ends[nc - 1] + 1 } else { 0 }
+        // Flags (with repeats) into a temp list.
+        let flags: Vec<u64> = std.Vec.new()
+        while flags.len() < total {
+            let fl = rd8(d, pos)
+            pos = pos + 1
+            if fl & 8 != 0 {
+                let rep = rd8(d, pos)
+                pos = pos + 1
+                let r = 0u64
+                while r <= rep {
+                    flags.push(fl)
+                    r = r + 1
+                }
+            } else {
+                flags.push(fl)
+            }
+        }
+        // X coordinates (deltas).
+        let xs: Vec<f64> = std.Vec.new()
+        let xcur = 0.0f64
+        let xi = 0u64
+        while xi < total {
+            let fl = flags[xi]
+            if fl & 2 != 0 {
+                let v = rd8(d, pos).to_f64()
+                pos = pos + 1
+                if fl & 16 == 0 {
+                    xcur = xcur - v
+                } else {
+                    xcur = xcur + v
+                }
+            } else if fl & 16 == 0 {
+                xcur = xcur + rd16s(d, pos).to_f64()
+                pos = pos + 2
+            }
+            xs.push(xcur)
+            xi = xi + 1
+        }
+        // Y coordinates (deltas).
+        let ys: Vec<f64> = std.Vec.new()
+        let ycur = 0.0f64
+        let yi = 0u64
+        while yi < total {
+            let fl = flags[yi]
+            if fl & 4 != 0 {
+                let v = rd8(d, pos).to_f64()
+                pos = pos + 1
+                if fl & 32 == 0 {
+                    ycur = ycur - v
+                } else {
+                    ycur = ycur + v
+                }
+            } else if fl & 32 == 0 {
+                ycur = ycur + rd16s(d, pos).to_f64()
+                pos = pos + 2
+            }
+            ys.push(ycur)
+            yi = yi + 1
+        }
+        // Contours.
+        let cstart = 0u64
+        for end in ends.view_of() {
+            let pts: Vec<Pt> = std.Vec.new()
+            let pi = cstart
+            while pi <= end {
+                pts.push(Pt { x: xs[pi], y: ys[pi], on: flags[pi] & 1 != 0 })
+                pi = pi + 1
+            }
+            flatten_contour(mut out, pts)
+            cstart = end + 1
+        }
+        out
+    } else {
+        // Composite glyph: transformed component outlines.
+        let pos = g + 10
+        let more = true
+        while more {
+            let flags = rd16(d, pos)
+            let comp_gid = rd16(d, pos + 2)
+            pos = pos + 4
+            let dx = 0.0f64
+            let dy = 0.0f64
+            if flags & 1 != 0 {
+                if flags & 2 != 0 {
+                    dx = rd16s(d, pos).to_f64()
+                    dy = rd16s(d, pos + 2).to_f64()
+                }
+                pos = pos + 4
+            } else {
+                if flags & 2 != 0 {
+                    dx = rd8(d, pos).to_i64().to_f64()
+                    dy = rd8(d, pos + 1).to_i64().to_f64()
+                    // int8 args are signed bytes.
+                    if dx >= 128.0 {
+                        dx = dx - 256.0
+                    }
+                    if dy >= 128.0 {
+                        dy = dy - 256.0
+                    }
+                }
+                pos = pos + 2
+            }
+            let sx = 1.0f64
+            let sy = 1.0f64
+            if flags & 8 != 0 {
+                sx = rd16s(d, pos).to_f64() / 16384.0
+                sy = sx
+                pos = pos + 2
+            } else if flags & 64 != 0 {
+                sx = rd16s(d, pos).to_f64() / 16384.0
+                sy = rd16s(d, pos + 2).to_f64() / 16384.0
+                pos = pos + 4
+            } else if flags & 128 != 0 {
+                pos = pos + 8
+            }
+            let child = outline_depth(f, comp_gid, depth + 1)
+            for seg in child.view_of() {
+                out.push(Seg {
+                    x0: seg.x0 * sx + dx,
+                    y0: seg.y0 * sy + dy,
+                    x1: seg.x1 * sx + dx,
+                    y1: seg.y1 * sy + dy,
+                })
+            }
+            more = flags & 32 != 0
+        }
+        out
+    }
+}
+
+fn inside_winding(segs: Vec<Seg>, px: f64, py: f64) -> bool {
+    let wn = 0i64
+    for s in segs.view_of() {
+        if s.y0 <= py {
+            if s.y1 > py {
+                let is_left = (s.x1 - s.x0) * (py - s.y0) - (px - s.x0) * (s.y1 - s.y0)
+                if is_left > 0.0 {
+                    wn = wn + 1
+                }
+            }
+        } else if s.y1 <= py {
+            let is_left = (s.x1 - s.x0) * (py - s.y0) - (px - s.x0) * (s.y1 - s.y0)
+            if is_left < 0.0 {
+                wn = wn - 1
+            }
+        }
+    }
+    wn != 0
+}
+
+/// Decode one UTF-8 codepoint starting at byte `i`.
+/// Returns (codepoint, next_index).
+fn decode_utf8(d: [u8], i: u64) -> (u64, u64) {
+    let b0 = rd8(d, i)
+    if b0 < 0x80 {
+        return (b0, i + 1)
+    }
+    if b0 >= 0xc0 && b0 < 0xe0 {
+        return (((b0 & 0x1f) << 6) | (rd8(d, i + 1) & 0x3f), i + 2)
+    }
+    if b0 >= 0xe0 && b0 < 0xf0 {
+        return (((b0 & 0x0f) << 12) | ((rd8(d, i + 1) & 0x3f) << 6) | (rd8(d, i + 2) & 0x3f), i + 3)
+    }
+    if b0 >= 0xf0 {
+        return (((b0 & 7) << 18) | ((rd8(d, i + 1) & 0x3f) << 12) | ((rd8(d, i + 2) & 0x3f) << 6) | (rd8(d, i + 3) & 0x3f), i + 4)
+    }
+    (0xfffd, i + 1)
+}
+
+/// Draw `text` centered at (cx, baseline) at `size_px` em height.
+/// No-op when the font is invalid (caller falls back).
+pub fn draw_text_centered(mut frame: wlood.scene.Frame, f: Font, text: [u8], cx: i64, baseline: i64, size_px: f64, color: u32) {
+    if !f.valid || f.units_per_em == 0 {
+        return
+    }
+    let scale = size_px / f.units_per_em.to_f64()
+    // Measure.
+    let total_units = 0u64
+    let mi = 0u64
+    while mi < text.len() {
+        let (cp, next) = decode_utf8(text, mi)
+        total_units = total_units + advance(f, glyph_id(f, cp.to_u32()))
+        mi = next
+    }
+    let pen_x = cx.to_f64() - total_units.to_f64() * scale / 2.0
+    let bi = 0u64
+    while bi < text.len() {
+        let (cp, next) = decode_utf8(text, bi)
+        let gid = glyph_id(f, cp.to_u32())
+        let adv = advance(f, gid)
+        let segs = outline_depth(f, gid, 0)
+        if segs.len() > 0 {
+            // Glyph bbox in screen pixels (y down from baseline).
+            let min_sx = 1.0e30f64
+            let max_sx = -1.0e30f64
+            let min_sy = 1.0e30f64
+            let max_sy = -1.0e30f64
+            for s in segs.view_of() {
+                let ax = pen_x + s.x0 * scale
+                let bx = pen_x + s.x1 * scale
+                let ay = baseline.to_f64() - s.y0 * scale
+                let by = baseline.to_f64() - s.y1 * scale
+                if ax < min_sx { min_sx = ax }
+                if bx < min_sx { min_sx = bx }
+                if ax > max_sx { max_sx = ax }
+                if bx > max_sx { max_sx = bx }
+                if ay < min_sy { min_sy = ay }
+                if by < min_sy { min_sy = by }
+                if ay > max_sy { max_sy = ay }
+                if by > max_sy { max_sy = by }
+            }
+            let x_lo = min_sx.floor().to_i64()
+            let x_hi = max_sx.ceil().to_i64()
+            let y_lo = min_sy.floor().to_i64()
+            let y_hi = max_sy.ceil().to_i64()
+            let py = y_lo
+            while py < y_hi {
+                let px = x_lo
+                while px < x_hi {
+                    let inside = 0u64
+                    let sy = 0u64
+                    while sy < 4 {
+                        let sx = 0u64
+                        while sx < 4 {
+                            let gx = (px.to_f64() + (sx.to_f64() + 0.5) / 4.0 - pen_x) / scale
+                            let gy = (baseline.to_f64() - (py.to_f64() + (sy.to_f64() + 0.5) / 4.0)) / scale
+                            if inside_winding(segs, gx, gy) {
+                                inside = inside + 1
+                            }
+                            sx = sx + 1
+                        }
+                        sy = sy + 1
+                    }
+                    if inside > 0 {
+                        wlood.scene.blend_pixel(mut frame, px, py, color, inside.to_f64() / 16.0)
+                    }
+                    px = px + 1
+                }
+                py = py + 1
+            }
+        }
+        pen_x = pen_x + adv.to_f64() * scale
+        bi = next
+    }
+}
