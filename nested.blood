@@ -226,7 +226,7 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
     if xdg_name != 0 {
         bind_global(mut n, 2, xdg_name, b"xdg_wm_base", xdg_ver, xdg_base)
     }
-    let deco_mgr = alloc_id(mut n)
+    let deco_mgr = if deco_name != 0 { alloc_id(mut n) } else { 0u32 }
     if deco_name != 0 {
         let deco_bound_ver = if deco_ver > 2 { 2 } else { deco_ver }
         bind_global(mut n, 2, deco_name, b"zxdg_decoration_manager_v1", deco_bound_ver, deco_mgr)
