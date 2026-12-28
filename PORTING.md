@@ -112,8 +112,8 @@ glue modules are marked `extra`.
 | `types/scene/drag_icon.c` | `types/scene/drag_icon.blood` | pending |
 | `types/scene/layer_shell_v1.c` | `types/scene/layer_shell_v1.blood` | pending |
 | `types/scene/output_layout.c` | `types/scene/output_layout.blood` | converted: scene-output layout binding + position sync on layout change |
-| `types/scene/subsurface_tree.c` | `types/scene/subsurface_tree.blood` | pending |
-| `types/scene/surface.c` | `types/scene/surface.blood` | pending |
+| `types/scene/subsurface_tree.c` | `types/scene/subsurface_tree.blood` | converted: subsurface scene trees, below/surface/above ordering, clip propagation, map/unmap, commit reconfigure |
+| `types/scene/surface.c` | `types/scene/surface.blood` | converted: scene surface binding, reconfigure clip/src-box math, preferred scale/pacing output, point-accepts-input |
 | `types/scene/wlr_scene.c` | `types/scene/wlr_scene.blood` | converted (core): node tree (tree/buffer/rect), parent walks, damage-on-mutate into DamageRing, painter-order render scissored to damage, plain-radius buffer clipping, raise/destroy; surface/text/shadow node kinds pending their files |
 | `types/scene/xdg_shell.c` | `types/scene/xdg_shell.blood` | pending |
 | `types/seat/wlr_seat.c` | `types/seat/wlr_seat.blood` | pending |
@@ -127,7 +127,7 @@ glue modules are marked `extra`.
 | `types/wlr_alpha_modifier_v1.c` | `types/wlr_alpha_modifier_v1.blood` | pending |
 | `types/wlr_color_management_v1.c` | `types/wlr_color_management_v1.blood` | pending |
 | `types/wlr_color_representation_v1.c` | `types/wlr_color_representation_v1.blood` | pending |
-| `types/wlr_compositor.c` | `types/wlr_compositor.blood` | pending |
+| `types/wlr_compositor.c` | `types/wlr_compositor.blood` | converted (core): surface state machine, finalize/damage-update/commit, opaque/input regions, frame callbacks (wire dispatch pending protocol layer) |
 | `types/wlr_content_type_v1.c` | `types/wlr_content_type_v1.blood` | pending |
 | `types/wlr_cursor.c` | `types/wlr_cursor.blood` | pending |
 | `types/wlr_cursor_shape_v1.c` | `types/wlr_cursor_shape_v1.blood` | pending |

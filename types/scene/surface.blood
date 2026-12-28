@@ -1,0 +1,177 @@
+/// Converted from wlroots `types/scene/surface.c`: binds a
+/// wlr_surface (wlood.types.wlr_compositor) to a scene buffer
+/// node. surface_reconfigure ports the C clip/source-box math
+/// exactly; texture upload gathers texels from the surface
+/// buffer's data pointer (ARGB8888/XRGB8888 layouts).
+/// Alpha-modifier / color-management / syncobj state lands
+/// with those protocol files (opacity stays 1.0 until then).
+namespace wlood.types.scene.surface
+
+pub struct SceneSurface {
+    pub node: u64,
+    pub surface_id: u64,
+    pub clip: wlood.util.box.Box,
+}
+
+pub struct SurfaceStore {
+    pub items: Vec<SceneSurface>,
+}
+
+pub fn new_store() -> SurfaceStore {
+    SurfaceStore { items: std.Vec.new() }
+}
+
+/// get_surface_preferred_buffer_scale.
+pub fn preferred_buffer_scale(outputs: [wlood.types.wlr_compositor.SurfaceOutput]) -> f64 {
+    let scale = 1.0
+    for o in outputs {
+        if o.scale > scale {
+            scale = o.scale
+        }
+    }
+    scale
+}
+
+/// get_surface_frame_pacing_output: highest-refresh
+/// non-suspended output name ("" when none).
+pub fn frame_pacing_output(outputs: [wlood.types.wlr_compositor.SurfaceOutput]) -> str {
+    let best = "".clone()
+    let best_refresh = 0i64
+    for o in outputs {
+        if !o.suspended && (best.len() == 0 || o.refresh_mhz > best_refresh) {
+            best = o.name.clone()
+            best_refresh = o.refresh_mhz
+        }
+    }
+    best
+}
+
+fn imin(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+/// Buffer bytes -> texels (4-byte formats, LE u32 load).
+fn buffer_texels(buf: wlood.types.buffer.buffer.Buffer) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.new()
+    let stride = if buf.stride > 0 { buf.stride } else { buf.width * 4 }
+    let y = 0i64
+    while y < buf.height {
+        let x = 0i64
+        while x < buf.width {
+            let off = (y * stride + x * 4).to_u64()
+            if off + 4 <= buf.data.len() {
+                let px = buf.data[off].to_u32() | buf.data[off + 1].to_u32() << 8 | buf.data[off + 2].to_u32() << 16 | buf.data[off + 3].to_u32() << 24
+                out.push(px)
+            } else {
+                out.push(0)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    out
+}
+
+/// surface_reconfigure (C lines 245-367 core math).
+pub fn reconfigure(mut scene: wlood.types.scene.wlr_scene.Scene, store: SurfaceStore, entry: u64, surf: wlood.types.wlr_compositor.Surface) {
+    let clip = store.items[entry].clip
+    let node = store.items[entry].node
+    let cur = wlood.types.wlr_compositor.clone_state(surf.current)
+    let src_box = wlood.types.wlr_compositor.buffer_source_box(surf)
+    let width = cur.width
+    let height = cur.height
+    if !wlood.util.box.is_empty(clip) {
+        let bw = cur.buffer_width
+        let bh = cur.buffer_height
+        width = imin(clip.width, width - clip.x)
+        height = imin(clip.height, height - clip.y)
+        src_box = wlood.util.box.f_transform(src_box, cur.transform, bw.to_f64(), bh.to_f64())
+        let (swapped_w, swapped_h) = wlood.util.transform.coords(cur.transform, bw, bh)
+        bw = swapped_w
+        bh = swapped_h
+        if cur.width != 0 {
+            src_box.x = src_box.x + (clip.x.to_f64() * src_box.width) / cur.width.to_f64()
+            src_box.width = src_box.width * (width.to_f64() / cur.width.to_f64())
+        }
+        if cur.height != 0 {
+            src_box.y = src_box.y + (clip.y.to_f64() * src_box.height) / cur.height.to_f64()
+            src_box.height = src_box.height * (height.to_f64() / cur.height.to_f64())
+        }
+        src_box = wlood.util.box.f_transform(src_box, wlood.util.transform.invert(cur.transform), bw.to_f64(), bh.to_f64())
+    }
+    if width <= 0 || height <= 0 {
+        wlood.types.scene.wlr_scene.set_buffer_pixels(mut scene, node, std.Vec.new(), 0, 0)
+        wlood.types.scene.wlr_scene.set_dest_size(mut scene, node, 0, 0)
+        return
+    }
+    wlood.types.scene.wlr_scene.set_source_box(mut scene, node, src_box.x, src_box.y, src_box.width, src_box.height)
+    wlood.types.scene.wlr_scene.set_dest_size(mut scene, node, width, height)
+    wlood.types.scene.wlr_scene.set_transform(mut scene, node, cur.transform)
+    wlood.types.scene.wlr_scene.set_opacity(mut scene, node, 1.0)
+    if surf.has_buffer {
+        let texels = buffer_texels(surf.buffer)
+        wlood.types.scene.wlr_scene.set_buffer_pixels(mut scene, node, move texels, surf.buffer.width, surf.buffer.height)
+    } else {
+        wlood.types.scene.wlr_scene.set_buffer_pixels(mut scene, node, std.Vec.new(), 0, 0)
+    }
+}
+
+/// wlr_scene_surface_create.
+pub fn create(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: SurfaceStore, parent: u64, surf: wlood.types.wlr_compositor.Surface) -> u64 {
+    let node = wlood.types.scene.wlr_scene.add_buffer(mut scene, parent, 0, 0, std.Vec.new(), 0, 0, 0.0)
+    let entry = store.items.len()
+    store.items.push(SceneSurface { node, surface_id: surf.id, clip: wlood.util.box.empty_box() })
+    reconfigure(mut scene, store, entry, surf)
+    entry
+}
+
+/// scene_surface_set_clip.
+pub fn set_clip(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: SurfaceStore, entry: u64, clip: wlood.util.box.Box, surf: wlood.types.wlr_compositor.Surface) {
+    let cur = store.items[entry].clip
+    if wlood.util.box.equal(cur, clip) {
+        return
+    }
+    store.items[entry].clip = clip
+    reconfigure(mut scene, store, entry, surf)
+}
+
+/// handle_scene_surface_surface_commit tail: schedule frame
+/// when callbacks pending, node visible, and a pacing output exists.
+pub fn on_commit(scene: wlood.types.scene.wlr_scene.Scene, store: SurfaceStore, entry: u64, surf: wlood.types.wlr_compositor.Surface) -> bool {
+    let node = store.items[entry].node
+    if surf.current.frame_callbacks.len() == 0 {
+        return false
+    }
+    if frame_pacing_output(surf.outputs.view_of()).len() == 0 {
+        return false
+    }
+    wlood.types.scene.wlr_scene.is_visible_chain(scene, node)
+}
+
+/// scene_buffer_point_accepts_input: clip offset then surface test.
+pub fn point_accepts_input(store: SurfaceStore, entry: u64, surf: wlood.types.wlr_compositor.Surface, sx: f64, sy: f64) -> bool {
+    let clip = store.items[entry].clip
+    wlood.types.wlr_compositor.point_accepts_input(surf, sx + clip.x.to_f64(), sy + clip.y.to_f64())
+}
+
+test "scene surface: commit configures buffer node, clip adjusts src" {
+    provide { std.os.Libc } {
+        let scene = wlood.types.scene.wlr_scene.create_scene(0xff000000u32)
+        let store = new_store()
+        let surf = wlood.types.wlr_compositor.new_surface(1)
+        let buf = wlood.types.buffer.buffer.init_buffer(1, wlood.types.buffer.buffer.BufferKind.Shm, 4, 4, wlood.render.drm_fourcc.ARGB8888, 16, wlood.util.mem.filled_vec(64, 0xff))
+        wlood.types.wlr_compositor.attach_buffer(mut surf, move buf)
+        let (ok, _, _, _) = wlood.types.wlr_compositor.commit(mut surf)
+        assert ok
+        let entry = create(mut scene, mut store, scene.root, wlood.types.wlr_compositor.clone_surface(surf))
+        let node = store.items[entry].node
+        let n = scene.nodes[node]
+        assert n.tex_w == 4 && n.dest_w == 4
+        // clip to right half: dest width 2, src x shifted by half
+        set_clip(mut scene, mut store, entry, wlood.util.box.Box { x: 2, y: 0, width: 2, height: 4 }, wlood.types.wlr_compositor.clone_surface(surf))
+        let n2 = scene.nodes[node]
+        assert n2.dest_w == 2 && n2.src_x >= 1.9
+        assert point_accepts_input(store, entry, wlood.types.wlr_compositor.clone_surface(surf), 0.5, 0.5)
+        assert !point_accepts_input(store, entry, wlood.types.wlr_compositor.clone_surface(surf), -3.0, 0.5)
+    }
+}

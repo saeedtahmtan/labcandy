@@ -170,6 +170,28 @@ pub fn add_buffer(mut s: Scene, parent: u64, x: i64, y: i64, move pixels: Vec<u3
     idx
 }
 
+/// Damage the node's current rect without changing it
+/// (texture/content replacement path).
+pub fn touch_node(mut s: Scene, idx: u64) {
+    damage_node(mut s, idx)
+}
+
+/// Replace a Buffer node's texels + natural size, damaging
+/// old and new rects (wlr_scene_buffer_set_buffer core).
+pub fn set_buffer_pixels(mut s: Scene, idx: u64, move pixels: Vec<u32>, tex_w: i64, tex_h: i64) {
+    damage_node(mut s, idx)
+    s.nodes[idx].pixels = pixels
+    s.nodes[idx].tex_w = tex_w
+    s.nodes[idx].tex_h = tex_h
+    damage_node(mut s, idx)
+}
+
+pub fn set_transform(mut s: Scene, idx: u64, t: i64) {
+    damage_node(mut s, idx)
+    s.nodes[idx].transform = t
+    damage_node(mut s, idx)
+}
+
 /// wlr_scene_node_set_position: damage old + new.
 pub fn set_position(mut s: Scene, idx: u64, nx: i64, ny: i64) {
     damage_node(mut s, idx)

@@ -1,0 +1,484 @@
+/// Converted from wlroots `types/wlr_compositor.c` (surface
+/// state machine core): pending/current wlr_surface_state,
+/// finalize (buffer size/scale/viewport sizing, damage
+/// clipping), damage update (surface+buffer damage unioned
+/// in buffer coords), state move on commit, opaque/input
+/// region updates, frame callbacks. Wire request dispatch
+/// (wl_surface/wl_subcompositor resources) lands with the
+/// protocol layer; this module is the state machine it drives.
+namespace wlood.types.wlr_compositor
+
+pub const ST_BUFFER: u64 = 1 << 0
+pub const ST_SURFACE_DAMAGE: u64 = 1 << 1
+pub const ST_BUFFER_DAMAGE: u64 = 1 << 2
+pub const ST_OPAQUE_REGION: u64 = 1 << 3
+pub const ST_INPUT_REGION: u64 = 1 << 4
+pub const ST_TRANSFORM: u64 = 1 << 5
+pub const ST_SCALE: u64 = 1 << 6
+pub const ST_FRAME_CALLBACK_LIST: u64 = 1 << 7
+pub const ST_VIEWPORT: u64 = 1 << 8
+pub const ST_OFFSET: u64 = 1 << 9
+
+@derive(Copy)
+pub struct Viewport {
+    pub has_src: bool,
+    pub has_dst: bool,
+    pub src: wlood.util.box.FBox,
+    pub dst_width: i64,
+    pub dst_height: i64,
+}
+
+pub struct State {
+    pub committed: u64,
+    pub seq: u32,
+    pub has_buffer: bool,
+    pub buffer: wlood.types.buffer.buffer.Buffer,
+    pub dx: i64,
+    pub dy: i64,
+    pub surface_damage: wlood.util.region.Region,
+    pub buffer_damage: wlood.util.region.Region,
+    pub opaque: wlood.util.region.Region,
+    pub input: wlood.util.region.Region,
+    pub transform: i64,
+    pub scale: i64,
+    pub frame_callbacks: Vec<u64>,
+    pub width: i64,
+    pub height: i64,
+    pub buffer_width: i64,
+    pub buffer_height: i64,
+    pub viewport: Viewport,
+    pub subsurfaces_below: Vec<u64>,
+    pub subsurfaces_above: Vec<u64>,
+}
+
+fn empty_buffer() -> wlood.types.buffer.buffer.Buffer {
+    wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.Shm, 0, 0, 0, 0, std.Vec.new())
+}
+
+pub fn new_state() -> State {
+    State {
+        committed: 0, seq: 0, has_buffer: false, buffer: empty_buffer(),
+        dx: 0, dy: 0,
+        surface_damage: wlood.util.region.new_region(),
+        buffer_damage: wlood.util.region.new_region(),
+        opaque: wlood.util.region.new_region(),
+        input: wlood.util.region.from_rect(wlood.util.region.Rect { x0: -2147483648, y0: -2147483648, x1: 2147483647, y1: 2147483647 }),
+        transform: 0, scale: 1, frame_callbacks: std.Vec.new(),
+        width: 0, height: 0, buffer_width: 0, buffer_height: 0,
+        viewport: Viewport { has_src: false, has_dst: false, src: wlood.util.box.FBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, dst_width: 0, dst_height: 0 },
+        subsurfaces_below: std.Vec.new(), subsurfaces_above: std.Vec.new(),
+    }
+}
+
+pub struct SurfaceOutput {
+    pub name: str,
+    pub scale: f64,
+    pub refresh_mhz: i64,
+    pub suspended: bool,
+}
+
+pub struct Surface {
+    pub id: u64,
+    pub current: State,
+    pub pending: State,
+    pub prev_scale: i64,
+    pub prev_transform: i64,
+    pub prev_width: i64,
+    pub prev_height: i64,
+    pub prev_buffer_width: i64,
+    pub prev_buffer_height: i64,
+    pub mapped: bool,
+    pub role_name: str,
+    /// Uploaded client buffer (scene texture source).
+    pub has_buffer: bool,
+    pub buffer: wlood.types.buffer.buffer.Buffer,
+    pub buffer_damage: wlood.util.region.Region,
+    pub opaque_region: wlood.util.region.Region,
+    pub input_region: wlood.util.region.Region,
+    pub opaque: bool,
+    pub outputs: Vec<SurfaceOutput>,
+    /// Subsurface children (surface ids), synced order lists.
+    pub subsurfaces_below: Vec<u64>,
+    pub subsurfaces_above: Vec<u64>,
+}
+
+pub fn new_surface(id: u64) -> Surface {
+    Surface {
+        id, current: new_state(), pending: new_state(),
+        prev_scale: 1, prev_transform: 0, prev_width: 0, prev_height: 0,
+        prev_buffer_width: 0, prev_buffer_height: 0,
+        mapped: false, role_name: "".clone(),
+        has_buffer: false, buffer: empty_buffer(),
+        buffer_damage: wlood.util.region.new_region(),
+        opaque_region: wlood.util.region.new_region(),
+        input_region: wlood.util.region.new_region(),
+        opaque: false, outputs: std.Vec.new(),
+        subsurfaces_below: std.Vec.new(), subsurfaces_above: std.Vec.new(),
+    }
+}
+
+// -- pending setters (wl_surface requests) --
+
+pub fn attach_buffer(mut s: Surface, move buffer: wlood.types.buffer.buffer.Buffer) {
+    s.pending.buffer = buffer
+    s.pending.has_buffer = true
+    s.pending.committed = s.pending.committed | ST_BUFFER
+}
+
+pub fn add_surface_damage(mut s: Surface, q: wlood.util.region.Rect) {
+    s.pending.surface_damage = wlood.util.region.add_rect(s.pending.surface_damage, q)
+    s.pending.committed = s.pending.committed | ST_SURFACE_DAMAGE
+}
+
+pub fn add_buffer_damage(mut s: Surface, q: wlood.util.region.Rect) {
+    s.pending.buffer_damage = wlood.util.region.add_rect(s.pending.buffer_damage, q)
+    s.pending.committed = s.pending.committed | ST_BUFFER_DAMAGE
+}
+
+pub fn set_opaque_region(mut s: Surface, move r: wlood.util.region.Region) {
+    s.pending.opaque = r
+    s.pending.committed = s.pending.committed | ST_OPAQUE_REGION
+}
+
+/// NULL input region = infinite (INT32_MIN..UINT32_MAX in C).
+pub fn set_input_region(mut s: Surface, move r: wlood.util.region.Region, has_region: bool) {
+    if has_region {
+        s.pending.input = r
+    } else {
+        s.pending.input = wlood.util.region.from_rect(wlood.util.region.Rect { x0: -2147483648, y0: -2147483648, x1: 4294967295, y1: 4294967295 })
+    }
+    s.pending.committed = s.pending.committed | ST_INPUT_REGION
+}
+
+pub fn set_transform(mut s: Surface, t: i64) {
+    s.pending.transform = t
+    s.pending.committed = s.pending.committed | ST_TRANSFORM
+}
+
+pub fn set_scale(mut s: Surface, scale: i64) {
+    s.pending.scale = scale
+    s.pending.committed = s.pending.committed | ST_SCALE
+}
+
+pub fn set_offset(mut s: Surface, dx: i64, dy: i64) {
+    s.pending.dx = dx
+    s.pending.dy = dy
+    s.pending.committed = s.pending.committed | ST_OFFSET
+}
+
+pub fn add_frame_callback(mut s: Surface, serial: u64) {
+    s.pending.frame_callbacks.push(serial)
+    s.pending.committed = s.pending.committed | ST_FRAME_CALLBACK_LIST
+}
+
+pub fn set_viewport_src(mut s: Surface, x: f64, y: f64, w: f64, h: f64) {
+    s.pending.viewport.has_src = true
+    s.pending.viewport.src = wlood.util.box.FBox { x, y, width: w, height: h }
+    s.pending.committed = s.pending.committed | ST_VIEWPORT
+}
+
+pub fn set_viewport_dst(mut s: Surface, w: i64, h: i64) {
+    s.pending.viewport.has_dst = true
+    s.pending.viewport.dst_width = w
+    s.pending.viewport.dst_height = h
+    s.pending.committed = s.pending.committed | ST_VIEWPORT
+}
+
+// -- sizing helpers (surface_state_* in C) --
+
+pub fn transformed_buffer_size(st: State) -> (i64, i64) {
+    wlood.util.transform.coords(st.transform, st.buffer_width, st.buffer_height)
+}
+
+/// surface_state_viewport_src_size
+pub fn viewport_src_size(st: State) -> (i64, i64) {
+    if st.buffer_width == 0 && st.buffer_height == 0 {
+        return (0, 0)
+    }
+    if st.viewport.has_src {
+        return (st.viewport.src.width.to_i64(), st.viewport.src.height.to_i64())
+    }
+    let (tw, th) = transformed_buffer_size(st)
+    let scale = if st.scale == 0 { 1 } else { st.scale }
+    (tw / scale, th / scale)
+}
+
+fn translate_region(r: wlood.util.region.Region, dx: i64, dy: i64) -> wlood.util.region.Region {
+    let out: Vec<wlood.util.region.Rect> = std.Vec.new()
+    for q in r.rects.view_of() {
+        out.push(wlood.util.region.Rect { x0: q.x0 + dx, y0: q.y0 + dy, x1: q.x1 + dx, y1: q.y1 + dy })
+    }
+    wlood.util.region.normalize(out)
+}
+
+/// surface_finalize_pending (size validation + damage clipping).
+/// Returns false when the pending buffer size is invalid
+/// (non-cursor roles are rejected in C via protocol error;
+/// here the commit is refused and pending is cleared).
+pub fn finalize_pending(mut s: Surface) -> bool {
+    if (s.pending.committed & ST_BUFFER) != 0 {
+        if s.pending.has_buffer {
+            s.pending.buffer_width = s.pending.buffer.width
+            s.pending.buffer_height = s.pending.buffer.height
+        } else {
+            s.pending.buffer_width = 0
+            s.pending.buffer_height = 0
+        }
+    }
+    let scale = if s.pending.scale == 0 { 1 } else { s.pending.scale }
+    if !s.pending.viewport.has_src && (s.pending.buffer_width % scale != 0 || s.pending.buffer_height % scale != 0) {
+        let is_cursor = s.role_name == "wl_pointer-cursor" || s.role_name == "wp_tablet_tool-cursor"
+        if !is_cursor {
+            s.pending = new_state()
+            return false
+        }
+    }
+    if s.pending.viewport.has_dst {
+        if s.pending.buffer_width == 0 && s.pending.buffer_height == 0 {
+            s.pending.width = 0
+            s.pending.height = 0
+        } else {
+            s.pending.width = s.pending.viewport.dst_width
+            s.pending.height = s.pending.viewport.dst_height
+        }
+    } else {
+        let (w, h) = viewport_src_size(s.pending)
+        s.pending.width = w
+        s.pending.height = h
+    }
+    s.pending.surface_damage = wlood.util.region.intersect_rect(s.pending.surface_damage, wlood.util.region.Rect { x0: 0, y0: 0, x1: s.pending.width, y1: s.pending.height })
+    s.pending.buffer_damage = wlood.util.region.intersect_rect(s.pending.buffer_damage, wlood.util.region.Rect { x0: 0, y0: 0, x1: s.pending.buffer_width, y1: s.pending.buffer_height })
+    true
+}
+
+/// surface_update_damage: surface+buffer damage -> buffer coords.
+pub fn update_damage(st: State) -> wlood.util.region.Region {
+    let sd = clone_region(st.surface_damage)
+    if st.viewport.has_dst {
+        let (src_w, src_h) = viewport_src_size(st)
+        if src_w != 0 && src_h != 0 {
+            let sx = st.viewport.dst_width.to_f64() / src_w.to_f64()
+            let sy = st.viewport.dst_height.to_f64() / src_h.to_f64()
+            sd = wlood.util.region.scale_xy(sd, 1.0 / sx, 1.0 / sy)
+        }
+    }
+    if st.viewport.has_src {
+        sd = translate_region(sd, std.f64.floor(st.viewport.src.x).to_i64(), std.f64.floor(st.viewport.src.y).to_i64())
+    }
+    sd = wlood.util.region.scale(sd, st.scale.to_f64())
+    let (tw, th) = transformed_buffer_size(st)
+    sd = wlood.util.region.transform(sd, wlood.util.transform.invert(st.transform), tw, th)
+    wlood.util.region.union(st.buffer_damage, sd)
+}
+
+fn move_state(move cur: State, move next: State) -> State {
+    cur.width = next.width
+    cur.height = next.height
+    cur.buffer_width = next.buffer_width
+    cur.buffer_height = next.buffer_height
+    if (next.committed & ST_SCALE) != 0 {
+        cur.scale = next.scale
+    }
+    if (next.committed & ST_TRANSFORM) != 0 {
+        cur.transform = next.transform
+    }
+    if (next.committed & ST_OFFSET) != 0 {
+        cur.dx = next.dx
+        cur.dy = next.dy
+    } else {
+        cur.dx = 0
+        cur.dy = 0
+    }
+    if (next.committed & ST_BUFFER) != 0 {
+        cur.buffer = next.buffer
+        cur.has_buffer = next.has_buffer
+    }
+    if (next.committed & ST_SURFACE_DAMAGE) != 0 {
+        cur.surface_damage = next.surface_damage
+    } else {
+        cur.surface_damage = wlood.util.region.new_region()
+    }
+    if (next.committed & ST_BUFFER_DAMAGE) != 0 {
+        cur.buffer_damage = next.buffer_damage
+    } else {
+        cur.buffer_damage = wlood.util.region.new_region()
+    }
+    if (next.committed & ST_OPAQUE_REGION) != 0 {
+        cur.opaque = next.opaque
+    }
+    if (next.committed & ST_INPUT_REGION) != 0 {
+        cur.input = next.input
+    }
+    if (next.committed & ST_VIEWPORT) != 0 {
+        cur.viewport = next.viewport
+    }
+    if (next.committed & ST_FRAME_CALLBACK_LIST) != 0 {
+        for cb in next.frame_callbacks.view_of() {
+            cur.frame_callbacks.push(cb)
+        }
+    }
+    cur.subsurfaces_below = next.subsurfaces_below
+    cur.subsurfaces_above = next.subsurfaces_above
+    cur.committed = next.committed
+    cur.seq = next.seq
+    cur
+}
+
+/// surface_commit_state + apply_damage + region updates.
+/// Returns (ok, dx, dy, buffer_damage, frame_callbacks count moved).
+/// Buffer lock/drop bookkeeping: old current buffer is dropped
+/// (wlroots unlocks on replace; here drop_buffer marks deferred
+/// destroy while scene/texture locks may still hold it).
+pub fn commit(mut s: Surface) -> (bool, i64, i64, wlood.util.region.Region) needs { std.os.Libc } {
+    if !finalize_pending(mut s) {
+        return (false, 0, 0, wlood.util.region.new_region())
+    }
+    let invalid_buffer = (s.pending.committed & ST_BUFFER) != 0
+    let unmap = invalid_buffer && !s.pending.has_buffer
+    s.prev_scale = s.current.scale
+    s.prev_transform = s.current.transform
+    s.prev_width = s.current.width
+    s.prev_height = s.current.height
+    s.prev_buffer_width = s.current.buffer_width
+    s.prev_buffer_height = s.current.buffer_height
+    let old_has = s.current.has_buffer
+    let old_buf = clone_buffer(s.current.buffer)
+    s.current = move_state(move s.current, clone_state(s.pending))
+    s.pending = new_state()
+    s.pending.seq = s.current.seq + 1
+    s.buffer_damage = update_damage(s.current)
+    if old_has {
+        wlood.types.buffer.buffer.drop_buffer(mut old_buf)
+    }
+    if invalid_buffer {
+        if s.current.has_buffer {
+            s.opaque = wlood.types.buffer.buffer.is_opaque(s.current.buffer)
+            s.buffer = clone_buffer(s.current.buffer)
+            s.has_buffer = true
+        } else {
+            s.has_buffer = false
+            s.buffer = empty_buffer()
+            s.opaque = false
+        }
+    }
+    s.mapped = s.current.has_buffer && !unmap
+    // opaque region
+    if !s.has_buffer {
+        s.opaque_region = wlood.util.region.new_region()
+    } else if s.opaque {
+        s.opaque_region = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 0, y0: 0, x1: s.current.width, y1: s.current.height })
+    } else {
+        s.opaque_region = wlood.util.region.intersect_rect(clone_region(s.current.opaque), wlood.util.region.Rect { x0: 0, y0: 0, x1: s.current.width, y1: s.current.height })
+    }
+    s.input_region = wlood.util.region.intersect_rect(clone_region(s.current.input), wlood.util.region.Rect { x0: 0, y0: 0, x1: s.current.width, y1: s.current.height })
+    (true, s.current.dx, s.current.dy, clone_region(s.buffer_damage))
+}
+
+pub fn clone_region(r: wlood.util.region.Region) -> wlood.util.region.Region {
+    wlood.util.region.Region { rects: r.rects.clone() }
+}
+
+pub fn clone_surface(s: Surface) -> Surface {
+    let outputs: Vec<SurfaceOutput> = std.Vec.new()
+    for o in s.outputs.view_of() {
+        outputs.push(SurfaceOutput { name: o.name.clone(), scale: o.scale, refresh_mhz: o.refresh_mhz, suspended: o.suspended })
+    }
+    Surface {
+        id: s.id, current: clone_state(s.current), pending: clone_state(s.pending),
+        prev_scale: s.prev_scale, prev_transform: s.prev_transform,
+        prev_width: s.prev_width, prev_height: s.prev_height,
+        prev_buffer_width: s.prev_buffer_width, prev_buffer_height: s.prev_buffer_height,
+        mapped: s.mapped, role_name: s.role_name.clone(),
+        has_buffer: s.has_buffer, buffer: clone_buffer(s.buffer),
+        buffer_damage: clone_region(s.buffer_damage),
+        opaque_region: clone_region(s.opaque_region),
+        input_region: clone_region(s.input_region),
+        opaque: s.opaque, outputs,
+        subsurfaces_below: s.subsurfaces_below.clone(),
+        subsurfaces_above: s.subsurfaces_above.clone(),
+    }
+}
+
+pub fn clone_buffer(b: wlood.types.buffer.buffer.Buffer) -> wlood.types.buffer.buffer.Buffer {
+    wlood.types.buffer.buffer.Buffer {
+        id: b.id, kind: b.kind, width: b.width, height: b.height,
+        drm_format: b.drm_format, stride: b.stride, data: b.data.clone(),
+        n_locks: b.n_locks, dropped: b.dropped, accessing: b.accessing,
+        destroyed: b.destroyed, destroy_listeners: b.destroy_listeners.clone(),
+        release_listeners: b.release_listeners.clone(),
+        addons: wlood.util.addon.new_set(), shm_fd: b.shm_fd,
+    }
+}
+
+pub fn clone_state(st: State) -> State {
+    State {
+        committed: st.committed, seq: st.seq, has_buffer: st.has_buffer,
+        buffer: clone_buffer(st.buffer), dx: st.dx, dy: st.dy,
+        surface_damage: clone_region(st.surface_damage),
+        buffer_damage: clone_region(st.buffer_damage),
+        opaque: clone_region(st.opaque), input: clone_region(st.input),
+        transform: st.transform, scale: st.scale,
+        frame_callbacks: st.frame_callbacks.clone(),
+        width: st.width, height: st.height,
+        buffer_width: st.buffer_width, buffer_height: st.buffer_height,
+        viewport: st.viewport,
+        subsurfaces_below: st.subsurfaces_below.clone(),
+        subsurfaces_above: st.subsurfaces_above.clone(),
+    }
+}
+
+/// wlr_surface_get_buffer_source_box.
+pub fn buffer_source_box(s: Surface) -> wlood.util.box.FBox {
+    let cur = s.current
+    let bx = wlood.util.box.FBox { x: 0.0, y: 0.0, width: cur.buffer_width.to_f64(), height: cur.buffer_height.to_f64() }
+    if cur.viewport.has_src {
+        let scale = cur.scale.to_f64()
+        bx = wlood.util.box.FBox {
+            x: cur.viewport.src.x * scale,
+            y: cur.viewport.src.y * scale,
+            width: cur.viewport.src.width * scale,
+            height: cur.viewport.src.height * scale,
+        }
+        let (tw, th) = transformed_buffer_size(cur)
+        bx = wlood.util.box.f_transform(bx, wlood.util.transform.invert(cur.transform), tw.to_f64(), th.to_f64())
+    }
+    bx
+}
+
+/// wlr_surface_point_accepts_input.
+pub fn point_accepts_input(s: Surface, sx: f64, sy: f64) -> bool {
+    if !(sx >= 0.0 && sx < s.current.width.to_f64() && sy >= 0.0 && sy < s.current.height.to_f64()) {
+        return false
+    }
+    let (hit, _) = wlood.util.region.contains_point(s.input_region, std.f64.floor(sx).to_i64(), std.f64.floor(sy).to_i64())
+    hit
+}
+
+test "compositor: attach/commit/damage transform" {
+    provide { std.os.Libc } {
+        let s = new_surface(1)
+        let buf = wlood.types.buffer.buffer.init_buffer(1, wlood.types.buffer.buffer.BufferKind.Shm, 100, 50, wlood.render.drm_fourcc.ARGB8888, 400, wlood.util.mem.filled_vec(20000, 0xff))
+        attach_buffer(mut s, move buf)
+        add_surface_damage(mut s, wlood.util.region.Rect { x0: 0, y0: 0, x1: 100, y1: 50 })
+        add_frame_callback(mut s, 77)
+        let (ok, dx, dy, dmg) = commit(mut s)
+        assert ok && dx == 0 && dy == 0
+        assert s.current.width == 100 && s.mapped
+        assert s.current.frame_callbacks.len() == 1
+        assert dmg.rects.len() == 1
+        // scaled commit: buffer 100x50 scale 2 -> surface 50x25, damage scales x2 in buffer coords
+        let s2 = new_surface(2)
+        set_scale(mut s2, 2)
+        let buf2 = wlood.types.buffer.buffer.init_buffer(2, wlood.types.buffer.buffer.BufferKind.Shm, 100, 50, wlood.render.drm_fourcc.ARGB8888, 400, wlood.util.mem.filled_vec(20000, 0xff))
+        attach_buffer(mut s2, move buf2)
+        add_surface_damage(mut s2, wlood.util.region.Rect { x0: 0, y0: 0, x1: 50, y1: 25 })
+        let (ok2, _, _, dmg2) = commit(mut s2)
+        assert ok2 && s2.current.width == 50
+        assert wlood.util.region.extents(dmg2).x1 == 100
+        // null commit unmaps
+        attach_buffer(mut s2, wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.Shm, 0, 0, 0, 0, std.Vec.new()))
+        s2.pending.has_buffer = false
+        let (ok3, _, _, _) = commit(mut s2)
+        assert ok3 && !s2.mapped
+    }
+}

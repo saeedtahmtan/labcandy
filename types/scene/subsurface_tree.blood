@@ -1,0 +1,268 @@
+/// Converted from wlroots `types/scene/subsurface_tree.c`:
+/// per-surface scene trees holding the surface's own buffer
+/// node plus child trees for sub-surfaces, ordered
+/// below -> surface -> above. Clip propagates from parent
+/// trees (parent clip minus tree position). Subsurface
+/// records (position/sync/above-below) live in
+/// types/wlr_subcompositor.blood; this module consumes
+/// snapshot lists of them per reconfigure, as the C code
+/// reads subsurface->current at commit time.
+namespace wlood.types.scene.subsurface_tree
+
+pub struct SubsurfaceInfo {
+    pub child_id: u64,
+    pub parent_id: u64,
+    pub x: i64,
+    pub y: i64,
+    pub sync: bool,
+    pub above: bool,
+}
+
+pub struct SubsurfaceTree {
+    pub tree_node: u64,
+    pub surface_id: u64,
+    pub scene_surface: u64,
+    pub parent: i64,
+    pub clip: wlood.util.box.Box,
+}
+
+pub struct SubsurfaceTrees {
+    pub trees: Vec<SubsurfaceTree>,
+}
+
+pub fn new_trees() -> SubsurfaceTrees {
+    SubsurfaceTrees { trees: std.Vec.new() }
+}
+
+fn find_surface(surfaces: [wlood.types.wlr_compositor.Surface], id: u64) -> (bool, wlood.types.wlr_compositor.Surface) {
+    for s in surfaces {
+        if s.id == id {
+            return (true, wlood.types.wlr_compositor.clone_surface(s))
+        }
+    }
+    (false, wlood.types.wlr_compositor.new_surface(0))
+}
+
+pub fn find_tree(trees: SubsurfaceTrees, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < trees.trees.len() {
+        if trees.trees[i].surface_id == surface_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// scene_surface_tree_create (recursive over existing subs).
+pub fn create_tree(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: wlood.types.scene.surface.SurfaceStore, mut trees: SubsurfaceTrees, parent_node: u64, parent_tree: i64, surf: wlood.types.wlr_compositor.Surface, surfaces: [wlood.types.wlr_compositor.Surface], subs: [SubsurfaceInfo]) -> (bool, u64) {
+    let tree_node = wlood.types.scene.wlr_scene.add_tree(mut scene, parent_node, 0, 0)
+    let entry = wlood.types.scene.surface.create(mut scene, mut store, tree_node, surf)
+    let idx = trees.trees.len()
+    trees.trees.push(SubsurfaceTree {
+        tree_node, surface_id: surf.id, scene_surface: entry,
+        parent: parent_tree, clip: wlood.util.box.empty_box(),
+    })
+    // children from pending/current ordering lists
+    for child_id in surf.current.subsurfaces_below.view_of() {
+        let (found, child) = find_surface(surfaces, child_id)
+        if found {
+            let child_subs = subs_for(subs, child_id)
+            create_tree(mut scene, mut store, mut trees, tree_node, idx.to_i64(), child, surfaces, child_subs.view_of())
+        }
+    }
+    for child_id in surf.current.subsurfaces_above.view_of() {
+        let (found, child) = find_surface(surfaces, child_id)
+        if found {
+            let child_subs = subs_for(subs, child_id)
+            create_tree(mut scene, mut store, mut trees, tree_node, idx.to_i64(), child, surfaces, child_subs.view_of())
+        }
+    }
+    reconfigure(mut scene, mut store, mut trees, idx, surfaces, subs)
+    (true, idx)
+}
+
+fn subs_for(subs: [SubsurfaceInfo], parent_id: u64) -> Vec<SubsurfaceInfo> {
+    let out: Vec<SubsurfaceInfo> = std.Vec.new()
+    for s in subs {
+        if s.parent_id == parent_id {
+            out.push(SubsurfaceInfo { child_id: s.child_id, parent_id: s.parent_id, x: s.x, y: s.y, sync: s.sync, above: s.above })
+        }
+    }
+    out
+}
+
+fn reorder_children(mut scene: wlood.types.scene.wlr_scene.Scene, tree_node: u64, move order: Vec<u64>) {
+    scene.nodes[tree_node].children = order
+}
+
+/// subsurface_tree_reconfigure_clip: returns has_clip.
+pub fn reconfigure_clip(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: wlood.types.scene.surface.SurfaceStore, mut trees: SubsurfaceTrees, idx: u64, surf: wlood.types.wlr_compositor.Surface) -> bool {
+    let parent = trees.trees[idx].parent
+    if parent >= 0 {
+        let p = parent.to_u64()
+        let (tx, ty) = (scene.nodes[trees.trees[idx].tree_node].x, scene.nodes[trees.trees[idx].tree_node].y)
+        trees.trees[idx].clip = wlood.util.box.Box {
+            x: trees.trees[p].clip.x - tx,
+            y: trees.trees[p].clip.y - ty,
+            width: trees.trees[p].clip.width,
+            height: trees.trees[p].clip.height,
+        }
+    }
+    let clip = trees.trees[idx].clip
+    let entry = trees.trees[idx].scene_surface
+    let node = store.items[entry].node
+    if wlood.util.box.is_empty(clip) {
+        wlood.types.scene.surface.set_clip(mut scene, mut store, entry, wlood.util.box.empty_box(), surf)
+        wlood.types.scene.wlr_scene.set_enabled(mut scene, node, true)
+        wlood.types.scene.wlr_scene.set_position(mut scene, node, 0, 0)
+        return false
+    }
+    let surface_box = wlood.util.box.Box { x: 0, y: 0, width: surf.current.width, height: surf.current.height }
+    let (hit, inter) = wlood.util.box.intersection(clip, surface_box)
+    wlood.types.scene.wlr_scene.set_enabled(mut scene, node, hit)
+    if hit {
+        wlood.types.scene.wlr_scene.set_position(mut scene, node, inter.x, inter.y)
+        wlood.types.scene.surface.set_clip(mut scene, mut store, entry, inter, surf)
+    }
+    true
+}
+
+/// subsurface_tree_reconfigure: order below/surface/above,
+/// position child trees, recurse clips when clipped.
+pub fn reconfigure(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: wlood.types.scene.surface.SurfaceStore, mut trees: SubsurfaceTrees, idx: u64, surfaces: [wlood.types.wlr_compositor.Surface], subs: [SubsurfaceInfo]) {
+    let (found, surf) = find_surface(surfaces, trees.trees[idx].surface_id)
+    if !found {
+        return
+    }
+    let has_clip = reconfigure_clip(mut scene, mut store, mut trees, idx, wlood.types.wlr_compositor.clone_surface(surf))
+    let order: Vec<u64> = std.Vec.new()
+    // below children first, in list order
+    for child_id in surf.current.subsurfaces_below.view_of() {
+        let ci = find_tree(trees, child_id)
+        if ci >= 0 {
+            let cidx = ci.to_u64()
+            order.push(trees.trees[cidx].tree_node)
+            let (sx, sy) = sub_pos(subs, child_id)
+            wlood.types.scene.wlr_scene.set_position(mut scene, trees.trees[cidx].tree_node, sx, sy)
+            if has_clip {
+                let (cfound, csurf) = find_surface(surfaces, child_id)
+                if cfound {
+                    reconfigure_clip(mut scene, mut store, mut trees, cidx, csurf)
+                }
+            }
+        }
+    }
+    let own_node = store.items[trees.trees[idx].scene_surface].node
+    order.push(own_node)
+    for child_id in surf.current.subsurfaces_above.view_of() {
+        let ci = find_tree(trees, child_id)
+        if ci >= 0 {
+            let cidx = ci.to_u64()
+            order.push(trees.trees[cidx].tree_node)
+            let (sx, sy) = sub_pos(subs, child_id)
+            wlood.types.scene.wlr_scene.set_position(mut scene, trees.trees[cidx].tree_node, sx, sy)
+            if has_clip {
+                let (cfound, csurf) = find_surface(surfaces, child_id)
+                if cfound {
+                    reconfigure_clip(mut scene, mut store, mut trees, cidx, csurf)
+                }
+            }
+        }
+    }
+    reorder_children(mut scene, trees.trees[idx].tree_node, move order)
+}
+
+fn sub_pos(subs: [SubsurfaceInfo], child_id: u64) -> (i64, i64) {
+    for s in subs {
+        if s.child_id == child_id {
+            return (s.x, s.y)
+        }
+    }
+    (0, 0)
+}
+
+/// handle_surface_map / unmap.
+pub fn set_mapped(mut scene: wlood.types.scene.wlr_scene.Scene, trees: SubsurfaceTrees, idx: u64, mapped: bool) {
+    wlood.types.scene.wlr_scene.set_enabled(mut scene, trees.trees[idx].tree_node, mapped)
+}
+
+/// subsurface_tree_set_clip (top tree only sets the clip;
+/// recursion pushes it down): returns whether any tree found.
+pub fn set_clip(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: wlood.types.scene.surface.SurfaceStore, mut trees: SubsurfaceTrees, idx: u64, clip: wlood.util.box.Box, surfaces: [wlood.types.wlr_compositor.Surface], subs: [SubsurfaceInfo]) -> bool {
+    let found = false
+    if trees.trees[idx].parent < 0 {
+        if wlood.util.box.equal(trees.trees[idx].clip, clip) {
+            return true
+        }
+        trees.trees[idx].clip = clip
+        found = true
+    }
+    let (sfound, surf) = find_surface(surfaces, trees.trees[idx].surface_id)
+    if sfound {
+        reconfigure_clip(mut scene, mut store, mut trees, idx, surf)
+    }
+    let children: Vec<u64> = std.Vec.new()
+    for t in trees.trees.view_of() {
+        if t.parent == idx.to_i64() {
+            children.push(t.surface_id)
+        }
+    }
+    for cid in children.view_of() {
+        let ci = find_tree(trees, cid)
+        if ci >= 0 {
+            let f2 = set_clip(mut scene, mut store, mut trees, ci.to_u64(), clip, surfaces, subs)
+            found = f2 || found
+        }
+    }
+    found
+}
+
+fn mk_surf(id: u64, texel: u32, w: i64, h: i64) -> wlood.types.wlr_compositor.Surface needs { std.os.Libc } {
+    let s = wlood.types.wlr_compositor.new_surface(id)
+    let data: Vec<u8> = std.Vec.new()
+    let npix = (w * h).to_u64()
+    let i = 0u64
+    while i < npix {
+        std.Vec.push_byte(mut data, texel.to_u8())
+        std.Vec.push_byte(mut data, (texel >> 8).to_u8())
+        std.Vec.push_byte(mut data, (texel >> 16).to_u8())
+        std.Vec.push_byte(mut data, (texel >> 24).to_u8())
+        i = i + 1
+    }
+    let buf = wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.Shm, w, h, wlood.render.drm_fourcc.ARGB8888, w * 4, move data)
+    wlood.types.wlr_compositor.attach_buffer(mut s, move buf)
+    let (ok, _, _, _) = wlood.types.wlr_compositor.commit(mut s)
+    assert ok
+    s
+}
+
+test "subsurface tree: below under parent, above over, positions" {
+    provide { std.os.Libc } {
+        let scene = wlood.types.scene.wlr_scene.create_scene(0xff000000u32)
+        let store = wlood.types.scene.surface.new_store()
+        let trees = new_trees()
+        let parent = mk_surf(1, 0xffff0000u32, 20, 20)
+        let below = mk_surf(2, 0xff0000ffu32, 10, 10)
+        let above = mk_surf(3, 0xff00ff00u32, 10, 10)
+        parent.current.subsurfaces_below.push(2)
+        parent.current.subsurfaces_above.push(3)
+        let surfaces: Vec<wlood.types.wlr_compositor.Surface> = std.Vec.new()
+        surfaces.push(wlood.types.wlr_compositor.clone_surface(parent))
+        surfaces.push(wlood.types.wlr_compositor.clone_surface(below))
+        surfaces.push(wlood.types.wlr_compositor.clone_surface(above))
+        let subs: Vec<SubsurfaceInfo> = std.Vec.new()
+        subs.push(SubsurfaceInfo { child_id: 2, parent_id: 1, x: 2, y: 2, sync: false, above: false })
+        subs.push(SubsurfaceInfo { child_id: 3, parent_id: 1, x: 10, y: 10, sync: false, above: true })
+        let (ok, tidx) = create_tree(mut scene, mut store, mut trees, scene.root, -1, parent, surfaces.view_of(), subs.view_of())
+        assert ok && trees.trees.len() == 3
+        let f = wlood.types.scene.wlr_scene.new_frame(32, 32, 0xff000000u32)
+        let _ = wlood.types.scene.wlr_scene.render(mut scene, mut f)
+        // below child at (2,2) is under parent surface -> red wins
+        assert f.pixels[(3u64 * 32 + 3)] == 0xffff0000u32
+        // above child at (10,10) over parent -> green wins
+        assert f.pixels[(15u64 * 32 + 15)] == 0xff00ff00u32
+        assert f.pixels[(1u64 * 32 + 1)] == 0xffff0000u32
+        let _ = tidx
+    }
+}
