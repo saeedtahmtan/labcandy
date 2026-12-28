@@ -93,7 +93,7 @@ pub struct Client {
     pub held_fds: Vec<std.os.Fd>
 }
 
-pub fn new_client() -> Client {
+pub fn new_client() -> Client needs { std.os.Libc } {
     let c = Client {
         entries: std.Vec.new(),
         out: std.Vec.new(),
@@ -110,8 +110,17 @@ pub fn new_client() -> Client {
     c
 }
 
-fn push_object(mut c: Client, id: u32, move obj: Obj) {
-    c.entries.push(Entry { id, obj: move obj })
+fn push_object(mut c: Client, id: u32, move obj: Obj) needs { std.os.Libc } {
+    // Clients reuse freed ids (libwayland allocates the lowest free
+    // one); replace any stale entry instead of appending a duplicate
+    // that take_out/index_of would then find first.
+    let i = index_of(c, id)
+    if i >= 0 {
+        let old = std.mem.replace(mut c.entries[i.to_u64()].obj, move obj)
+        consume_old(move old)
+    } else {
+        c.entries.push(Entry { id, obj: move obj })
+    }
 }
 
 fn index_of(c: Client, id: u32) -> i64 {
@@ -354,7 +363,7 @@ fn send_configure(mut c: Client, toplevel_id: u32, xdg_id: u32, width: i32, heig
 
 // -- pool creation (shared by dispatch and tests) ------------------------
 
-pub fn create_pool(mut c: Client, id: u32, move map: std.SharedReadMap) {
+pub fn create_pool(mut c: Client, id: u32, move map: std.SharedReadMap) needs { std.os.Libc } {
     push_object(mut c, id, Obj.Pool(move map))
 }
 

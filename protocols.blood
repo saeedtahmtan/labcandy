@@ -308,3 +308,27 @@ test "wl_region destroy sends delete_id" {
     assert wlood.wire.read_u32(mut r)? == 20
     }
 }
+
+test "sync reusing callback id answers twice" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
+    let c = wlood.server.new_client()
+    defer wlood.server.close_client(move c)
+    request(mut c, 1, 0, arg_u32(3))?
+    request(mut c, 1, 0, arg_u32(3))?
+    // Two callback.done(3, opcode 0) messages must be in the reply stream.
+    let dones = 0u32
+    let at = 0u64
+    while at + 8 <= c.out.len() {
+        let h = wlood.wire.decode_header(c.out.view_of(), at)
+        if h is .Some(hh) {
+            if hh.object == 3 && hh.opcode == 0 {
+                dones = dones + 1
+            }
+            at = at + hh.size.to_u64()
+        } else {
+            break
+        }
+    }
+    assert dones == 2
+    }
+}
