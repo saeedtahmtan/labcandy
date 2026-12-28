@@ -1,0 +1,438 @@
+/// Converted from wlroots `types/scene/xdg_shell.c`: scene
+/// integration for xdg surfaces — a scene tree per xdg surface
+/// holding its subsurface (surface) tree, `update_position`
+/// on creation and on every surface commit (surface tree at
+/// `-geometry.x/y`, and for popups the outer tree at the
+/// popup's current geometry x/y), and destroy cascades in
+/// both directions.
+///
+/// Adaptations (no wl_resource / wl_signal in Blood):
+/// - Xdg surface/toplevel/popup state is modelled by the local
+///   `XdgInfo` record (surface id, wl_surface id, role,
+///   window geometry, popup geometry). SEAM: field-for-field
+///   the fields this file reads in C; the parallel
+///   `wlood.types.xdg_shell.*` modules are NOT imported —
+///   the compositor copies geometry/role across (see
+///   `info_from_fields`).
+/// - Signals become explicit calls: `on_commit` (the C commit
+///   listener body), `on_xdg_destroy`, `on_tree_destroy`, plus
+///   `set_mapped` for map/unmap enable sync.
+/// - Popup positioning/unconstraining lives in C in
+///   `wlr_xdg_popup` (positioner), not in this file; the scene
+///   layer only consumes the resulting popup geometry. The
+///   local `PositionerRecord` + `popup_box`/`unconstrain`
+///   helpers implement the core anchor/gravity placement and
+///   slide/flip/resize constraint passes over records so the
+///   scene integration can be exercised end to end; they are
+///   a documented subset (no reactive nudging) and the seam
+///   is `popup_geometry` on `XdgInfo`.
+/// - Hit-testing: `layer_point` converts layout coords to
+///   surface-local coords (tree absolute pos minus geometry
+///   offset), mirroring what `wlr_scene_node_at` + surface
+///   input acceptance do in C; visibility follows the scene
+///   enabled chain.
+namespace wlood.types.scene.xdg_shell
+
+pub const ROLE_NONE: i64 = 0
+pub const ROLE_TOPLEVEL: i64 = 1
+pub const ROLE_POPUP: i64 = 2
+
+// xdg_positioner anchor/gravity values (ASCII order as in the
+// protocol enum: NONE=0, TOP=1, BOTTOM=2, LEFT=3, RIGHT=4,
+// TOP_LEFT=5, BOTTOM_LEFT=6, TOP_RIGHT=7, BOTTOM_RIGHT=8).
+pub const ANCHOR_NONE: i64 = 0
+pub const ANCHOR_TOP: i64 = 1
+pub const ANCHOR_BOTTOM: i64 = 2
+pub const ANCHOR_LEFT: i64 = 3
+pub const ANCHOR_RIGHT: i64 = 4
+pub const ANCHOR_TOP_LEFT: i64 = 5
+pub const ANCHOR_BOTTOM_LEFT: i64 = 6
+pub const ANCHOR_TOP_RIGHT: i64 = 7
+pub const ANCHOR_BOTTOM_RIGHT: i64 = 8
+
+pub const CONSTR_SLIDE_X: i64 = 1
+pub const CONSTR_SLIDE_Y: i64 = 2
+pub const CONSTR_FLIP_X: i64 = 4
+pub const CONSTR_FLIP_Y: i64 = 8
+pub const CONSTR_RESIZE_X: i64 = 16
+pub const CONSTR_RESIZE_Y: i64 = 32
+
+pub struct XdgInfo {
+    pub id: u64,
+    pub wl_surface_id: u64,
+    pub role: i64,
+    pub geometry: wlood.util.box.Box,
+    pub popup_geometry: wlood.util.box.Box,
+    pub has_popup: bool,
+    pub mapped: bool,
+    pub destroyed: bool,
+}
+
+pub fn info_from_fields(id: u64, wl_surface_id: u64, role: i64, geometry: wlood.util.box.Box, popup_geometry: wlood.util.box.Box, has_popup: bool, mapped: bool) -> XdgInfo {
+    XdgInfo { id, wl_surface_id, role, geometry, popup_geometry, has_popup, mapped, destroyed: false }
+}
+
+pub fn empty_info() -> XdgInfo {
+    XdgInfo { id: 0, wl_surface_id: 0, role: ROLE_NONE, geometry: wlood.util.box.empty_box(), popup_geometry: wlood.util.box.empty_box(), has_popup: false, mapped: false, destroyed: false }
+}
+
+@derive(Copy)
+pub struct PositionerRecord {
+    pub anchor_rect: wlood.util.box.Box,
+    pub anchor: i64,
+    pub gravity: i64,
+    pub constraint_adjustment: i64,
+    pub offset_x: i64,
+    pub offset_y: i64,
+    pub size_width: i64,
+    pub size_height: i64,
+}
+
+pub fn default_positioner() -> PositionerRecord {
+    PositionerRecord { anchor_rect: wlood.util.box.empty_box(), anchor: ANCHOR_TOP_LEFT, gravity: ANCHOR_BOTTOM_RIGHT, constraint_adjustment: CONSTR_SLIDE_X | CONSTR_SLIDE_Y | CONSTR_FLIP_X | CONSTR_FLIP_Y, offset_x: 0, offset_y: 0, size_width: 0, size_height: 0 }
+}
+
+/// Anchor point inside the anchor rect for an anchor value.
+fn anchor_point(anchor: i64, rect: wlood.util.box.Box, is_gravity: bool) -> (i64, i64) {
+    let left = anchor == ANCHOR_LEFT || anchor == ANCHOR_TOP_LEFT || anchor == ANCHOR_BOTTOM_LEFT
+    let right = anchor == ANCHOR_RIGHT || anchor == ANCHOR_TOP_RIGHT || anchor == ANCHOR_BOTTOM_RIGHT
+    let top = anchor == ANCHOR_TOP || anchor == ANCHOR_TOP_LEFT || anchor == ANCHOR_TOP_RIGHT
+    let bottom = anchor == ANCHOR_BOTTOM || anchor == ANCHOR_BOTTOM_LEFT || anchor == ANCHOR_BOTTOM_RIGHT
+    let x = if left { rect.x } else if right { rect.x + rect.width } else { rect.x + rect.width / 2 }
+    let y = rect.y + rect.height / 2
+    if top {
+        y = rect.y
+    } else if bottom {
+        y = rect.y + rect.height
+    }
+    let _ = is_gravity
+    (x, y)
+}
+
+/// wlr_xdg_positioner_get_geometry core: place a box of the
+/// positioner size so its gravity corner meets the anchor
+/// point, then apply offsets. Coordinates are relative to
+/// the parent surface origin (the caller supplies the anchor
+/// rect in parent-local coords).
+pub fn popup_box(rec: PositionerRecord) -> wlood.util.box.Box {
+    let (ax, ay) = anchor_point(rec.anchor, rec.anchor_rect, false)
+    let grav_left = rec.gravity == ANCHOR_LEFT || rec.gravity == ANCHOR_TOP_LEFT || rec.gravity == ANCHOR_BOTTOM_LEFT
+    let grav_top = rec.gravity == ANCHOR_TOP || rec.gravity == ANCHOR_TOP_LEFT || rec.gravity == ANCHOR_TOP_RIGHT
+    let grav_right = rec.gravity == ANCHOR_RIGHT || rec.gravity == ANCHOR_TOP_RIGHT || rec.gravity == ANCHOR_BOTTOM_RIGHT
+    let grav_bottom = rec.gravity == ANCHOR_BOTTOM || rec.gravity == ANCHOR_BOTTOM_LEFT || rec.gravity == ANCHOR_BOTTOM_RIGHT
+    let x = ax + rec.offset_x
+    let y = ay + rec.offset_y
+    if grav_left {
+        // box's left edge at the anchor point: nothing to subtract
+    } else if grav_right {
+        x = x - rec.size_width
+    } else if grav_top || grav_bottom {
+        // horizontally centred gravity beside a vertical anchor:
+        // box centre on the anchor point
+        x = x - rec.size_width / 2
+    } else {
+        x = x - rec.size_width / 2
+    }
+    if grav_top {
+    } else if grav_bottom {
+        y = y - rec.size_height
+    } else {
+        y = y - rec.size_height / 2
+    }
+    wlood.util.box.Box { x, y, width: rec.size_width, height: rec.size_height }
+}
+
+/// Unconstrain a popup box inside `constraint` (parent-local
+/// coords): slide first, then flip, then resize — the same
+/// pass order as `wlr_xdg_positioner_unconstrain_box`, over
+/// local records. Flip mirrors the box across the anchor
+/// rect on the overflowing axis when allowed.
+pub fn unconstrain(rec: PositionerRecord, constraint: wlood.util.box.Box, mut b: wlood.util.box.Box) -> wlood.util.box.Box {
+    let adj = rec.constraint_adjustment
+    if adj & CONSTR_SLIDE_X != 0 {
+        if b.x < constraint.x {
+            b.x = constraint.x
+        } else if b.x + b.width > constraint.x + constraint.width {
+            b.x = constraint.x + constraint.width - b.width
+        }
+    }
+    if adj & CONSTR_SLIDE_Y != 0 {
+        if b.y < constraint.y {
+            b.y = constraint.y
+        } else if b.y + b.height > constraint.y + constraint.height {
+            b.y = constraint.y + constraint.height - b.height
+        }
+    }
+    if adj & CONSTR_FLIP_X != 0 && (b.x < constraint.x || b.x + b.width > constraint.x + constraint.width) {
+        let flipped = popup_box(PositionerRecord { anchor_rect: rec.anchor_rect, anchor: rec.anchor, gravity: invert_gravity_x(rec.gravity), constraint_adjustment: rec.constraint_adjustment, offset_x: rec.offset_x, offset_y: rec.offset_y, size_width: b.width, size_height: b.height })
+        if flipped.x >= constraint.x && flipped.x + flipped.width <= constraint.x + constraint.width {
+            b.x = flipped.x
+        }
+    }
+    if adj & CONSTR_FLIP_Y != 0 && (b.y < constraint.y || b.y + b.height > constraint.y + constraint.height) {
+        let flipped = popup_box(PositionerRecord { anchor_rect: rec.anchor_rect, anchor: rec.anchor, gravity: invert_gravity_y(rec.gravity), constraint_adjustment: rec.constraint_adjustment, offset_x: rec.offset_x, offset_y: rec.offset_y, size_width: b.width, size_height: b.height })
+        if flipped.y >= constraint.y && flipped.y + flipped.height <= constraint.y + constraint.height {
+            b.y = flipped.y
+        }
+    }
+    if adj & CONSTR_RESIZE_X != 0 {
+        if b.x < constraint.x {
+            b.width = b.width - (constraint.x - b.x)
+            b.x = constraint.x
+        }
+        if b.x + b.width > constraint.x + constraint.width {
+            b.width = constraint.x + constraint.width - b.x
+        }
+        if b.width < 0 { b.width = 0 }
+    }
+    if adj & CONSTR_RESIZE_Y != 0 {
+        if b.y < constraint.y {
+            b.height = b.height - (constraint.y - b.y)
+            b.y = constraint.y
+        }
+        if b.y + b.height > constraint.y + constraint.height {
+            b.height = constraint.y + constraint.height - b.y
+        }
+        if b.height < 0 { b.height = 0 }
+    }
+    b
+}
+
+fn invert_gravity_x(g: i64) -> i64 {
+    match g {
+        3 => 4,
+        4 => 3,
+        5 => 7,
+        7 => 5,
+        6 => 8,
+        8 => 6,
+        _ => g,
+    }
+}
+
+fn invert_gravity_y(g: i64) -> i64 {
+    match g {
+        1 => 2,
+        2 => 1,
+        5 => 6,
+        6 => 5,
+        7 => 8,
+        8 => 7,
+        _ => g,
+    }
+}
+
+pub struct SceneXdgSurface {
+    pub tree: u64,
+    pub surface_tree: u64,
+    pub info_idx: u64,
+    pub alive: bool,
+}
+
+pub struct XdgSurfaces {
+    pub items: Vec<SceneXdgSurface>,
+    pub infos: Vec<XdgInfo>,
+}
+
+pub fn new_xdg_surfaces() -> XdgSurfaces {
+    XdgSurfaces { items: std.Vec.new(), infos: std.Vec.new() }
+}
+
+fn live_idx(store: XdgSurfaces, idx: u64) -> bool {
+    idx < store.items.len() && store.items[idx].alive && !store.infos[store.items[idx].info_idx].destroyed
+}
+
+/// scene_xdg_surface_update_position.
+pub fn update_position(mut scene: wlood.types.scene.wlr_scene.Scene, surf_store: wlood.types.scene.surface.SurfaceStore, store: XdgSurfaces, trees: wlood.types.scene.subsurface_tree.SubsurfaceTrees, idx: u64) {
+    if !live_idx(store, idx) {
+        return
+    }
+    let info = store.infos[store.items[idx].info_idx]
+    let surf_node = trees.trees[store.items[idx].surface_tree].tree_node
+    // touch the surface buffer node around the move so old and
+    // new footprints damage (tree nodes carry no damage rect)
+    let entry = trees.trees[store.items[idx].surface_tree].scene_surface
+    let buf_node = surf_store.items[entry].node
+    wlood.types.scene.wlr_scene.touch_node(mut scene, buf_node)
+    wlood.types.scene.wlr_scene.set_position(mut scene, surf_node, -info.geometry.x, -info.geometry.y)
+    wlood.types.scene.wlr_scene.touch_node(mut scene, buf_node)
+    if info.role == ROLE_POPUP && info.has_popup {
+        let tree = store.items[idx].tree
+        wlood.types.scene.wlr_scene.set_position(mut scene, tree, info.popup_geometry.x, info.popup_geometry.y)
+    }
+}
+
+/// wlr_scene_xdg_surface_create.
+pub fn create(mut scene: wlood.types.scene.wlr_scene.Scene, mut surf_store: wlood.types.scene.surface.SurfaceStore, mut trees: wlood.types.scene.subsurface_tree.SubsurfaceTrees, mut store: XdgSurfaces, parent: u64, move info: XdgInfo, surf: wlood.types.wlr_compositor.Surface, surfaces: [wlood.types.wlr_compositor.Surface], subs: [wlood.types.scene.subsurface_tree.SubsurfaceInfo]) -> (bool, u64) {
+    let tree = wlood.types.scene.wlr_scene.add_tree(mut scene, parent, 0, 0)
+    let (ok, surf_tree) = wlood.types.scene.subsurface_tree.create_tree(mut scene, mut surf_store, mut trees, tree, -1, wlood.types.wlr_compositor.clone_surface(surf), surfaces, subs)
+    if !ok {
+        wlood.types.scene.wlr_scene.destroy_node(mut scene, tree)
+        return (false, 0)
+    }
+    let info_idx = store.infos.len()
+    store.infos.push(info)
+    let idx = store.items.len()
+    store.items.push(SceneXdgSurface { tree, surface_tree: surf_tree, info_idx, alive: true })
+    update_position(mut scene, surf_store, store, trees, idx)
+    (true, idx)
+}
+
+/// scene_xdg_surface_handle_xdg_surface_commit.
+pub fn on_commit(mut scene: wlood.types.scene.wlr_scene.Scene, surf_store: wlood.types.scene.surface.SurfaceStore, store: XdgSurfaces, trees: wlood.types.scene.subsurface_tree.SubsurfaceTrees, idx: u64) {
+    update_position(mut scene, surf_store, store, trees, idx)
+}
+
+/// Refresh a stored info record (geometry/role changed on the
+/// xdg side) — the compositor then calls `on_commit`.
+pub fn set_info(mut store: XdgSurfaces, idx: u64, move info: XdgInfo) {
+    if idx < store.items.len() {
+        store.infos[store.items[idx].info_idx] = info
+    }
+}
+
+/// Map/unmap enable sync.
+pub fn set_mapped(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: XdgSurfaces, idx: u64, mapped: bool) {
+    if !live_idx(store, idx) {
+        return
+    }
+    let info_idx = store.items[idx].info_idx
+    store.infos[info_idx].mapped = mapped
+    let tree = store.items[idx].tree
+    wlood.types.scene.wlr_scene.set_enabled(mut scene, tree, mapped)
+}
+
+/// scene_xdg_surface_handle_xdg_surface_destroy.
+pub fn on_xdg_destroy(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: XdgSurfaces, idx: u64) {
+    if idx >= store.items.len() {
+        return
+    }
+    let info_idx = store.items[idx].info_idx
+    store.infos[info_idx].destroyed = true
+    if store.items[idx].alive {
+        let tree = store.items[idx].tree
+        wlood.types.scene.wlr_scene.destroy_node(mut scene, tree)
+    }
+    store.items[idx].alive = false
+}
+
+/// scene_xdg_surface_handle_tree_destroy.
+pub fn on_tree_destroy(mut store: XdgSurfaces, idx: u64) {
+    if idx < store.items.len() {
+        store.items[idx].alive = false
+    }
+}
+
+/// Window geometry box of the xdg surface.
+pub fn geometry_box(store: XdgSurfaces, idx: u64) -> wlood.util.box.Box {
+    if idx < store.items.len() {
+        return store.infos[store.items[idx].info_idx].geometry
+    }
+    wlood.util.box.empty_box()
+}
+
+pub fn tree_of(store: XdgSurfaces, idx: u64) -> u64 {
+    if idx < store.items.len() {
+        return store.items[idx].tree
+    }
+    0
+}
+
+/// Layout coords -> surface-local coords for hit-testing:
+/// subtract the tree's absolute position, then the surface
+/// tree offset already encodes `-geometry`, so local coords
+/// are `abs - tree_abs + geometry` per axis (window geometry
+/// origin). Returns (visible_chain, lx, ly).
+pub fn layer_point(scene: wlood.types.scene.wlr_scene.Scene, store: XdgSurfaces, idx: u64, abs_x: f64, abs_y: f64) -> (bool, f64, f64) {
+    if !live_idx(store, idx) {
+        return (false, abs_x, abs_y)
+    }
+    let tree = store.items[idx].tree
+    let info = store.infos[store.items[idx].info_idx]
+    let (tx, ty) = wlood.types.scene.wlr_scene.abs_pos(scene, tree)
+    let vis = wlood.types.scene.wlr_scene.is_visible_chain(scene, tree)
+    (vis, abs_x - tx.to_f64() + info.geometry.x.to_f64(), abs_y - ty.to_f64() + info.geometry.y.to_f64())
+}
+
+fn mk_surf(id: u64, texel: u32, w: i64, h: i64) -> wlood.types.wlr_compositor.Surface needs { std.os.Libc } {
+    let s = wlood.types.wlr_compositor.new_surface(id)
+    let data: Vec<u8> = std.Vec.new()
+    let npix = (w * h).to_u64()
+    let i = 0u64
+    while i < npix {
+        std.Vec.push_byte(mut data, texel.to_u8())
+        std.Vec.push_byte(mut data, (texel >> 8).to_u8())
+        std.Vec.push_byte(mut data, (texel >> 16).to_u8())
+        std.Vec.push_byte(mut data, (texel >> 24).to_u8())
+        i = i + 1
+    }
+    let buf = wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.Shm, w, h, wlood.render.drm_fourcc.ARGB8888, w * 4, move data)
+    wlood.types.wlr_compositor.attach_buffer(mut s, move buf)
+    let (ok, _, _, _) = wlood.types.wlr_compositor.commit(mut s)
+    assert ok
+    s
+}
+
+test "scene xdg: geometry offset on create/commit, popup tree pos, destroy" {
+    provide { std.os.Libc } {
+        let scene = wlood.types.scene.wlr_scene.create_scene(0xff000000u32)
+        let surf_store = wlood.types.scene.surface.new_store()
+        let trees = wlood.types.scene.subsurface_tree.new_trees()
+        let store = new_xdg_surfaces()
+        let surf = mk_surf(1, 0xffff0000u32, 20, 20)
+        let surfaces: Vec<wlood.types.wlr_compositor.Surface> = std.Vec.new()
+        surfaces.push(wlood.types.wlr_compositor.clone_surface(surf))
+        let subs: Vec<wlood.types.scene.subsurface_tree.SubsurfaceInfo> = std.Vec.new()
+        // toplevel with window geometry offset (5,7): surface shifts by -5,-7
+        let info = info_from_fields(1, 1, ROLE_TOPLEVEL, wlood.util.box.Box { x: 5, y: 7, width: 20, height: 20 }, wlood.util.box.empty_box(), false, true)
+        let (ok, idx) = create(mut scene, mut surf_store, mut trees, mut store, scene.root, move info, surf, surfaces.view_of(), subs.view_of())
+        assert ok
+        let tree = tree_of(store, idx)
+        let surf_node = trees.trees[store.items[idx].surface_tree].tree_node
+        assert scene.nodes[surf_node].x == -5 && scene.nodes[surf_node].y == -7
+        assert geometry_box(store, idx).x == 5
+        // move parent tree via commit after geometry change
+        let info2 = info_from_fields(1, 1, ROLE_TOPLEVEL, wlood.util.box.Box { x: 2, y: 3, width: 20, height: 20 }, wlood.util.box.empty_box(), false, true)
+        set_info(mut store, idx, move info2)
+        on_commit(mut scene, surf_store, store, trees, idx)
+        assert scene.nodes[surf_node].x == -2 && scene.nodes[surf_node].y == -3
+        // layer coords: tree at (0,0), so local = abs + geometry
+        let (vis, lx, ly) = layer_point(scene, store, idx, 10.0, 10.0)
+        assert vis && lx == 12.0 && ly == 13.0
+        // unmap hides the chain
+        set_mapped(mut scene, mut store, idx, false)
+        let (vis2, _, _) = layer_point(scene, store, idx, 10.0, 10.0)
+        assert !vis2
+        set_mapped(mut scene, mut store, idx, true)
+        // second surface: popup positions its outer tree at popup geometry
+        let surf2 = mk_surf(2, 0xff0000ffu32, 10, 10)
+        surfaces.push(wlood.types.wlr_compositor.clone_surface(surf2))
+        let info3 = info_from_fields(2, 2, ROLE_POPUP, wlood.util.box.Box { x: 0, y: 0, width: 10, height: 10 }, wlood.util.box.Box { x: 30, y: 40, width: 10, height: 10 }, true, true)
+        let (ok2, idx2) = create(mut scene, mut surf_store, mut trees, mut store, scene.root, move info3, surf2, surfaces.view_of(), subs.view_of())
+        assert ok2
+        let tree2 = tree_of(store, idx2)
+        assert scene.nodes[tree2].x == 30 && scene.nodes[tree2].y == 40
+        // destroy cascade on the toplevel
+        on_xdg_destroy(mut scene, mut store, idx)
+        assert scene.nodes[tree].destroyed
+        let _ = tree2
+    }
+}
+
+test "scene xdg: positioner placement and unconstrain slide/flip/resize" {
+    // anchor bottom-left of a 100x20 rect at (50,50), gravity
+    // top-left: box starts at (50,70)
+    let rec = PositionerRecord { anchor_rect: wlood.util.box.Box { x: 50, y: 50, width: 100, height: 20 }, anchor: ANCHOR_BOTTOM_LEFT, gravity: ANCHOR_TOP_LEFT, constraint_adjustment: CONSTR_SLIDE_X | CONSTR_SLIDE_Y | CONSTR_FLIP_Y | CONSTR_RESIZE_X | CONSTR_RESIZE_Y, offset_x: 0, offset_y: 0, size_width: 80, size_height: 60 }
+    let b = popup_box(rec)
+    assert b.x == 50 && b.y == 70 && b.width == 80 && b.height == 60
+    // constraint 200x120: overflows bottom (70+60>120) -> flip Y
+    // puts gravity bottom-left at the anchor top (50): y=50-60=-10,
+    // still overflowing, so resize trims to the constraint.
+    let c = wlood.util.box.Box { x: 0, y: 0, width: 200, height: 120 }
+    let u = unconstrain(rec, c, mut b)
+    assert u.x >= 0 && u.y >= 0 && u.y + u.height <= 120
+    // slide only, no flip/resize: clamped inside
+    let rec2 = PositionerRecord { anchor_rect: rec.anchor_rect, anchor: ANCHOR_BOTTOM_LEFT, gravity: ANCHOR_TOP_LEFT, constraint_adjustment: CONSTR_SLIDE_X | CONSTR_SLIDE_Y, offset_x: 0, offset_y: 0, size_width: 80, size_height: 60 }
+    let u2 = unconstrain(rec2, c, mut b)
+    assert u2.y == 60 && u2.y + u2.height == 120
+}

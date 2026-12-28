@@ -1,0 +1,405 @@
+/// Converted from wlroots `types/scene/layer_shell_v1.c`: scene
+/// integration for layer surfaces — a scene tree per layer
+/// surface holding its subsurface tree, the
+/// `wlr_scene_layer_surface_v1_configure` geometry (bounds =
+/// full area when exclusive_zone == -1, else the usable area;
+/// desired-0 stretches between margins; both-edge anchor with
+/// a size centers; single-edge pins with margin; unanchored
+/// centers), exclusive-zone shrinking of the usable area, and
+/// destroy cascades in both directions.
+///
+/// Adaptations (no wl_resource / wl_signal in Blood):
+/// - Layer-surface state is modelled by the local `LayerInfo` /
+///   `LayerState` records below, field-for-field copies of the
+///   fields this file reads in C (`anchor`, `exclusive_zone`,
+///   margins, `desired_width/height`, plus `configured`,
+///   pending configures, scheduled size, `mapped`). SEAM: these
+///   mirror `wlood.types.wlr_layer_shell_v1.State` /
+///   `LayerSurface`; the compositor copies fields across (see
+///   `info_from_fields`) rather than this module importing that
+///   parallel port's internals.
+/// - `wlr_layer_surface_v1_configure(...)` (the protocol
+///   configure request) becomes a returned `ConfigureRecord`;
+///   needs-configure follows the C predicate: not yet
+///   configured and no pending configures, or the arranged
+///   size differs from the scheduled size.
+/// - Signals become explicit calls: `on_layer_destroy`
+///   (destroys the scene tree), `on_tree_destroy` (frees the
+///   binding), `set_mapped` (map/unmap enable sync).
+/// - Exclusive edge derivation mirrors
+///   `wlr_layer_surface_v1_get_exclusive_edge` (explicit
+///   `exclusive_edge` if set, else inferred from anchor).
+/// - `configure_all` mirrors the sway-style two-pass caller
+///   pattern over `configure`: exclusive surfaces first
+///   (overlay -> background), shrinking usable, then the rest;
+///   per-surface results also give exclusive-zone occupied
+///   space via `occupied_from_usable`.
+namespace wlood.types.scene.layer_shell_v1
+
+pub const ANCHOR_TOP: u64 = 1
+pub const ANCHOR_BOTTOM: u64 = 2
+pub const ANCHOR_LEFT: u64 = 4
+pub const ANCHOR_RIGHT: u64 = 8
+
+pub const EDGE_NONE: i64 = 0
+pub const EDGE_TOP: i64 = 1
+pub const EDGE_BOTTOM: i64 = 2
+pub const EDGE_LEFT: i64 = 4
+pub const EDGE_RIGHT: i64 = 8
+
+pub const LAYER_BACKGROUND: i64 = 0
+pub const LAYER_BOTTOM: i64 = 1
+pub const LAYER_TOP: i64 = 2
+pub const LAYER_OVERLAY: i64 = 3
+
+@derive(Copy)
+pub struct LayerState {
+    pub anchor: u64,
+    pub exclusive_zone: i64,
+    pub exclusive_edge: u64,
+    pub margin_top: i64,
+    pub margin_right: i64,
+    pub margin_bottom: i64,
+    pub margin_left: i64,
+    pub layer: i64,
+    pub desired_width: i64,
+    pub desired_height: i64,
+}
+
+pub struct LayerInfo {
+    pub id: u64,
+    pub surface_id: u64,
+    pub state: LayerState,
+    pub configured: bool,
+    pub has_pending_configures: bool,
+    pub scheduled_width: i64,
+    pub scheduled_height: i64,
+    pub mapped: bool,
+    pub destroyed: bool,
+}
+
+/// Build an info record from primitive fields (the seam
+/// adapter for `wlood.types.wlr_layer_shell_v1` state).
+pub fn info_from_fields(id: u64, surface_id: u64, anchor: u64, exclusive_zone: i64, exclusive_edge: u64, margin_top: i64, margin_right: i64, margin_bottom: i64, margin_left: i64, layer: i64, desired_width: i64, desired_height: i64, configured: bool, has_pending_configures: bool, scheduled_width: i64, scheduled_height: i64, mapped: bool) -> LayerInfo {
+    LayerInfo {
+        id, surface_id,
+        state: LayerState { anchor, exclusive_zone, exclusive_edge, margin_top, margin_right, margin_bottom, margin_left, layer, desired_width, desired_height },
+        configured, has_pending_configures, scheduled_width, scheduled_height, mapped, destroyed: false,
+    }
+}
+
+/// The protocol configure this arrange would send (if any).
+pub struct ConfigureRecord {
+    pub idx: u64,
+    pub serial: u64,
+    pub width: i64,
+    pub height: i64,
+    pub needs_configure: bool,
+    pub box: wlood.util.box.Box,
+}
+
+@derive(Copy)
+pub struct Occupied {
+    pub top: i64,
+    pub bottom: i64,
+    pub left: i64,
+    pub right: i64,
+}
+
+pub fn occupied_from_usable(full: wlood.util.box.Box, usable: wlood.util.box.Box) -> Occupied {
+    Occupied {
+        top: usable.y - full.y,
+        bottom: (full.y + full.height) - (usable.y + usable.height),
+        left: usable.x - full.x,
+        right: (full.x + full.width) - (usable.x + usable.width),
+    }
+}
+
+pub struct SceneLayerSurface {
+    pub tree: u64,
+    pub surface_tree: u64,
+    pub info_idx: u64,
+    pub alive: bool,
+}
+
+pub struct LayerSurfaces {
+    pub items: Vec<SceneLayerSurface>,
+    pub infos: Vec<LayerInfo>,
+    pub next_serial: u64,
+}
+
+pub fn new_layer_surfaces() -> LayerSurfaces {
+    LayerSurfaces { items: std.Vec.new(), infos: std.Vec.new(), next_serial: 1 }
+}
+
+fn live_idx(store: LayerSurfaces, idx: u64) -> bool {
+    idx < store.items.len() && store.items[idx].alive && !store.infos[store.items[idx].info_idx].destroyed
+}
+
+/// wlr_layer_surface_v1_get_exclusive_edge.
+pub fn get_exclusive_edge(st: LayerState) -> i64 {
+    if st.exclusive_zone <= 0 {
+        return EDGE_NONE
+    }
+    let anchor = if st.exclusive_edge != 0 { st.exclusive_edge } else { st.anchor }
+    if anchor == ANCHOR_TOP || anchor == (ANCHOR_LEFT | ANCHOR_RIGHT | ANCHOR_TOP) {
+        return EDGE_TOP
+    }
+    if anchor == ANCHOR_BOTTOM || anchor == (ANCHOR_LEFT | ANCHOR_RIGHT | ANCHOR_BOTTOM) {
+        return EDGE_BOTTOM
+    }
+    if anchor == ANCHOR_LEFT || anchor == (ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT) {
+        return EDGE_LEFT
+    }
+    if anchor == ANCHOR_RIGHT || anchor == (ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_RIGHT) {
+        return EDGE_RIGHT
+    }
+    EDGE_NONE
+}
+
+/// layer_surface_exclusive_zone: shrink usable by zone+margin
+/// on the edge; width/height clamp at 0.
+pub fn apply_exclusive_zone(st: LayerState, edge: i64, usable_in: wlood.util.box.Box) -> wlood.util.box.Box {
+    let u = usable_in
+    if edge == EDGE_TOP {
+        u.y = u.y + st.exclusive_zone + st.margin_top
+        u.height = u.height - st.exclusive_zone - st.margin_top
+    } else if edge == EDGE_BOTTOM {
+        u.height = u.height - st.exclusive_zone - st.margin_bottom
+    } else if edge == EDGE_LEFT {
+        u.x = u.x + st.exclusive_zone + st.margin_left
+        u.width = u.width - st.exclusive_zone - st.margin_left
+    } else if edge == EDGE_RIGHT {
+        u.width = u.width - st.exclusive_zone - st.margin_right
+    }
+    if u.width < 0 { u.width = 0 }
+    if u.height < 0 { u.height = 0 }
+    u
+}
+
+/// The configure box math of
+/// `wlr_scene_layer_surface_v1_configure`, as a pure function
+/// of state + bounds.
+pub fn arrange_one(st: LayerState, bounds: wlood.util.box.Box) -> wlood.util.box.Box {
+    let b = wlood.util.box.Box { x: bounds.x, y: bounds.y, width: st.desired_width, height: st.desired_height }
+    if b.width == 0 {
+        b.x = bounds.x + st.margin_left
+        b.width = bounds.width - (st.margin_left + st.margin_right)
+    } else if st.anchor & ANCHOR_LEFT != 0 && st.anchor & ANCHOR_RIGHT != 0 {
+        b.x = bounds.x + bounds.width / 2 - b.width / 2
+    } else if st.anchor & ANCHOR_LEFT != 0 {
+        b.x = bounds.x + st.margin_left
+    } else if st.anchor & ANCHOR_RIGHT != 0 {
+        b.x = bounds.x + bounds.width - b.width - st.margin_right
+    } else {
+        b.x = bounds.x + bounds.width / 2 - b.width / 2
+    }
+    if b.height == 0 {
+        b.y = bounds.y + st.margin_top
+        b.height = bounds.height - (st.margin_top + st.margin_bottom)
+    } else if st.anchor & ANCHOR_TOP != 0 && st.anchor & ANCHOR_BOTTOM != 0 {
+        b.y = bounds.y + bounds.height / 2 - b.height / 2
+    } else if st.anchor & ANCHOR_TOP != 0 {
+        b.y = bounds.y + st.margin_top
+    } else if st.anchor & ANCHOR_BOTTOM != 0 {
+        b.y = bounds.y + bounds.height - b.height - st.margin_bottom
+    } else {
+        b.y = bounds.y + bounds.height / 2 - b.height / 2
+    }
+    b
+}
+
+/// wlr_scene_layer_surface_v1_create.
+pub fn create(mut scene: wlood.types.scene.wlr_scene.Scene, mut surf_store: wlood.types.scene.surface.SurfaceStore, mut trees: wlood.types.scene.subsurface_tree.SubsurfaceTrees, mut store: LayerSurfaces, parent: u64, move info: LayerInfo, surf: wlood.types.wlr_compositor.Surface, surfaces: [wlood.types.wlr_compositor.Surface], subs: [wlood.types.scene.subsurface_tree.SubsurfaceInfo]) -> (bool, u64) {
+    let tree = wlood.types.scene.wlr_scene.add_tree(mut scene, parent, 0, 0)
+    let (ok, surf_tree) = wlood.types.scene.subsurface_tree.create_tree(mut scene, mut surf_store, mut trees, tree, -1, wlood.types.wlr_compositor.clone_surface(surf), surfaces, subs)
+    if !ok {
+        wlood.types.scene.wlr_scene.destroy_node(mut scene, tree)
+        return (false, 0)
+    }
+    let info_idx = store.infos.len()
+    store.infos.push(info)
+    let idx = store.items.len()
+    store.items.push(SceneLayerSurface { tree, surface_tree: surf_tree, info_idx, alive: true })
+    (true, idx)
+}
+
+/// wlr_scene_layer_surface_v1_configure for one surface:
+/// positions the tree, computes whether a protocol configure
+/// is due (allocating the next serial when so), shrinks
+/// `usable_in` when mapped with a positive exclusive zone.
+/// Returns (record, new_usable).
+pub fn configure(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: LayerSurfaces, idx: u64, full: wlood.util.box.Box, usable_in: wlood.util.box.Box) -> (ConfigureRecord, wlood.util.box.Box) {
+    let none = ConfigureRecord { idx, serial: 0, width: 0, height: 0, needs_configure: false, box: wlood.util.box.empty_box() }
+    if !live_idx(store, idx) {
+        return (none, usable_in)
+    }
+    let info_idx = store.items[idx].info_idx
+    let info = store.infos[info_idx]
+    let st = info.state
+    let bounds = if st.exclusive_zone == -1 { full } else { usable_in }
+    let b = arrange_one(st, bounds)
+    let tree = store.items[idx].tree
+    wlood.types.scene.wlr_scene.set_position(mut scene, tree, b.x, b.y)
+    let configured = info.configured || info.has_pending_configures
+    let needs = !configured || b.width != info.scheduled_width || b.height != info.scheduled_height
+    let serial = 0u64
+    if needs {
+        serial = store.next_serial
+        store.next_serial = store.next_serial + 1
+        store.infos[info_idx].scheduled_width = b.width
+        store.infos[info_idx].scheduled_height = b.height
+        store.infos[info_idx].has_pending_configures = true
+    }
+    let usable = usable_in
+    if info.mapped && st.exclusive_zone > 0 {
+        usable = apply_exclusive_zone(st, get_exclusive_edge(st), usable_in)
+    }
+    (ConfigureRecord { idx, serial, width: b.width, height: b.height, needs_configure: needs, box: b }, usable)
+}
+
+/// Two-pass arrange for one output: exclusive surfaces first
+/// in layer order overlay,top,bottom,background (input order
+/// within a layer), then the rest. Returns records in input
+/// order, the final usable area, and occupied space.
+pub fn configure_all(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: LayerSurfaces, full: wlood.util.box.Box) -> (Vec<ConfigureRecord>, wlood.util.box.Box, Occupied) {
+    let records: Vec<ConfigureRecord> = std.Vec.new()
+    let i0 = 0u64
+    while i0 < store.items.len() {
+        records.push(ConfigureRecord { idx: i0, serial: 0, width: 0, height: 0, needs_configure: false, box: wlood.util.box.empty_box() })
+        i0 = i0 + 1
+    }
+    let usable = full
+    let layer_order: Vec<i64> = std.Vec.new()
+    layer_order.push(LAYER_OVERLAY)
+    layer_order.push(LAYER_TOP)
+    layer_order.push(LAYER_BOTTOM)
+    layer_order.push(LAYER_BACKGROUND)
+    let pass = 0i64
+    while pass < 2 {
+        let exclusive_pass = pass == 0
+        for layer in layer_order.view_of() {
+            let i = 0u64
+            while i < store.items.len() {
+                if live_idx(store, i) {
+                    let info = store.infos[store.items[i].info_idx]
+                    if info.state.layer == layer && (info.state.exclusive_zone > 0) == exclusive_pass {
+                        let (rec, new_usable) = configure(mut scene, mut store, i, full, usable)
+                        records[i] = rec
+                        usable = new_usable
+                    }
+                }
+                i = i + 1
+            }
+        }
+        pass = pass + 1
+    }
+    (records, usable, occupied_from_usable(full, usable))
+}
+
+/// Map/unmap enable sync for the surface tree.
+pub fn set_mapped(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: LayerSurfaces, idx: u64, mapped: bool) {
+    if !live_idx(store, idx) {
+        return
+    }
+    let info_idx = store.items[idx].info_idx
+    store.infos[info_idx].mapped = mapped
+    let tree = store.items[idx].tree
+    wlood.types.scene.wlr_scene.set_enabled(mut scene, tree, mapped)
+}
+
+/// scene_layer_surface_handle_layer_surface_destroy.
+pub fn on_layer_destroy(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: LayerSurfaces, idx: u64) {
+    if idx >= store.items.len() {
+        return
+    }
+    let info_idx = store.items[idx].info_idx
+    store.infos[info_idx].destroyed = true
+    if store.items[idx].alive {
+        let tree = store.items[idx].tree
+        wlood.types.scene.wlr_scene.destroy_node(mut scene, tree)
+    }
+    store.items[idx].alive = false
+}
+
+/// scene_layer_surface_handle_tree_destroy.
+pub fn on_tree_destroy(mut store: LayerSurfaces, idx: u64) {
+    if idx < store.items.len() {
+        store.items[idx].alive = false
+    }
+}
+
+pub fn tree_of(store: LayerSurfaces, idx: u64) -> u64 {
+    if idx < store.items.len() {
+        return store.items[idx].tree
+    }
+    0
+}
+
+fn mk_surf(id: u64, texel: u32, w: i64, h: i64) -> wlood.types.wlr_compositor.Surface needs { std.os.Libc } {
+    let s = wlood.types.wlr_compositor.new_surface(id)
+    let data: Vec<u8> = std.Vec.new()
+    let npix = (w * h).to_u64()
+    let i = 0u64
+    while i < npix {
+        std.Vec.push_byte(mut data, texel.to_u8())
+        std.Vec.push_byte(mut data, (texel >> 8).to_u8())
+        std.Vec.push_byte(mut data, (texel >> 16).to_u8())
+        std.Vec.push_byte(mut data, (texel >> 24).to_u8())
+        i = i + 1
+    }
+    let buf = wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.Shm, w, h, wlood.render.drm_fourcc.ARGB8888, w * 4, move data)
+    wlood.types.wlr_compositor.attach_buffer(mut s, move buf)
+    let (ok, _, _, _) = wlood.types.wlr_compositor.commit(mut s)
+    assert ok
+    s
+}
+
+test "scene layer: arrange math, exclusive shrink, configure records, destroy" {
+    provide { std.os.Libc } {
+        let full = wlood.util.box.Box { x: 0, y: 0, width: 1920, height: 1080 }
+        // pure arrange: top panel stretched full width
+        let panel = LayerState { anchor: ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT, exclusive_zone: 48, exclusive_edge: 0, margin_top: 0, margin_right: 0, margin_bottom: 0, margin_left: 0, layer: LAYER_TOP, desired_width: 0, desired_height: 48 }
+        let b = arrange_one(panel, full)
+        assert b.x == 0 && b.y == 0 && b.width == 1920 && b.height == 48
+        assert get_exclusive_edge(panel) == EDGE_TOP
+        let shrunk = apply_exclusive_zone(panel, EDGE_TOP, full)
+        assert shrunk.y == 48 && shrunk.height == 1080 - 48
+        // scene integration with two surfaces
+        let scene = wlood.types.scene.wlr_scene.create_scene(0xff000000u32)
+        let surf_store = wlood.types.scene.surface.new_store()
+        let trees = wlood.types.scene.subsurface_tree.new_trees()
+        let store = new_layer_surfaces()
+        let s1 = mk_surf(1, 0xffff0000u32, 100, 48)
+        let s2 = mk_surf(2, 0xff0000ffu32, 120, 40)
+        let surfaces: Vec<wlood.types.wlr_compositor.Surface> = std.Vec.new()
+        surfaces.push(wlood.types.wlr_compositor.clone_surface(s1))
+        surfaces.push(wlood.types.wlr_compositor.clone_surface(s2))
+        let subs: Vec<wlood.types.scene.subsurface_tree.SubsurfaceInfo> = std.Vec.new()
+        let info1 = info_from_fields(10, 1, ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT, 48, 0, 0, 0, 0, 0, LAYER_TOP, 0, 48, false, false, 0, 0, true)
+        let (ok1, i1) = create(mut scene, mut surf_store, mut trees, mut store, scene.root, move info1, s1, surfaces.view_of(), subs.view_of())
+        assert ok1
+        let info2 = info_from_fields(11, 2, ANCHOR_TOP | ANCHOR_RIGHT, 0, 0, 6, 8, 0, 0, LAYER_TOP, 120, 40, false, false, 0, 0, true)
+        let (ok2, i2) = create(mut scene, mut surf_store, mut trees, mut store, scene.root, move info2, s2, surfaces.view_of(), subs.view_of())
+        assert ok2
+        let (records, usable, occupied) = configure_all(mut scene, mut store, full)
+        assert records[i1].box.width == 1920 && records[i1].box.height == 48 && records[i1].needs_configure && records[i1].serial != 0
+        // second surface is placed against the shrunk usable area
+        assert records[i2].box.y == 48 + 6
+        assert records[i2].box.x == 1920 - 120 - 8
+        assert usable.y == 48 && occupied.top == 48
+        // repeat configure with same size + pending -> no new serial
+        let (rec2, _) = configure(mut scene, mut store, i2, full, usable)
+        assert !rec2.needs_configure
+        // unmapped surface does not shrink usable further via configure
+        set_mapped(mut scene, mut store, i1, false)
+        let (_, usable2) = configure(mut scene, mut store, i1, full, full)
+        assert usable2.y == 0
+        // destroy cascade
+        let tree = tree_of(store, i1)
+        on_layer_destroy(mut scene, mut store, i1)
+        assert scene.nodes[tree].destroyed
+        let _ = i2
+    }
+}
+

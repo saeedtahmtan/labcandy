@@ -1,0 +1,16 @@
+/// Converted from wlroots `backend/libinput/keyboard.c`:
+/// keyboard key events (evdev keycode + state) forwarded to
+/// the seat keyboard. Key state: released=0, pressed=1
+/// (libinput_key_state, same values as wl_keyboard).
+namespace wlood.backend.libinput.keyboard
+
+pub const KEY_RELEASED: u32 = 0
+pub const KEY_PRESSED: u32 = 1
+
+pub fn translate(ev: u64) -> (u32, u32) needs { wlood.util.libinput.Libinput } {
+    (wlood.util.libinput.Libinput.keyboard_get_key(ev), wlood.util.libinput.Libinput.keyboard_get_key_state(ev))
+}
+
+test "libinput keyboard: state constants" {
+    assert KEY_PRESSED == 1 && KEY_RELEASED == 0
+}

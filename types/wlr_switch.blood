@@ -1,0 +1,175 @@
+/// Converted from wlroots `types/wlr_switch.c` (+
+/// `include/wlr/types/wlr_switch.h`): a switch input device
+/// (lid / tablet-mode / keypad-slide / camera-lens-cover)
+/// with its toggle event.
+///
+/// Adaptations (no C pointers / wl_signal in Blood):
+/// - `struct wlr_switch*` -> the `Switch` record carrying a
+///   `wlood.types.wlr_input_device.InputDevice` base (by
+///   value, not container_of); `from_input_device` checks the
+///   base kind and returns ok=false instead of asserting.
+/// - `wlr_switch_impl` vtable -> `impl_id` u64.
+/// - `events.toggle` signal -> `ToggleEvent` records returned
+///   from `notify_toggle`; the device also remembers the last
+///   reported state per switch type (`states`, indexed by
+///   SwitchKind) so callers can query current lid/tablet
+///   state without replaying events.
+namespace wlood.types.wlr_switch
+
+@derive(Copy)
+pub enum SwitchKind {
+    Lid,
+    TabletMode,
+    KeypadSlide,
+    CameraLensCover,
+}
+
+@derive(Copy)
+pub enum SwitchState {
+    Off,
+    On,
+}
+
+pub const TYPE_LID: u64 = 0
+pub const TYPE_TABLET_MODE: u64 = 1
+pub const TYPE_KEYPAD_SLIDE: u64 = 2
+pub const TYPE_CAMERA_LENS_COVER: u64 = 3
+
+pub const STATE_OFF: u32 = 0
+pub const STATE_ON: u32 = 1
+
+@derive(Copy)
+pub struct ToggleEvent {
+    pub switch_id: u64,
+    pub time_msec: u32,
+    pub switch_kind: SwitchKind,
+    pub state: SwitchState,
+}
+
+pub struct Switch {
+    pub base: wlood.types.wlr_input_device.InputDevice,
+    pub impl_id: u64,
+    /// Last known state per SwitchKind, in TYPE_* order.
+    pub states: Vec<u32>,
+    pub data_id: u64,
+}
+
+pub fn clone_switch(swt: Switch) -> Switch {
+    Switch {
+        base: wlood.types.wlr_input_device.InputDevice {
+            id: swt.base.id, kind: swt.base.kind, name: swt.base.name.clone(),
+            vendor: swt.base.vendor, product: swt.base.product,
+            data_id: swt.base.data_id, finished: swt.base.finished, impl_id: swt.base.impl_id,
+        },
+        impl_id: swt.impl_id, states: swt.states.clone(), data_id: swt.data_id,
+    }
+}
+
+/// wlr_switch_init.
+pub fn init_switch(id: u64, impl_id: u64, name: str) -> Switch {
+    let states: Vec<u32> = std.Vec.new()
+    states.push(STATE_OFF)
+    states.push(STATE_OFF)
+    states.push(STATE_OFF)
+    states.push(STATE_OFF)
+    Switch {
+        base: wlood.types.wlr_input_device.init_device(id, wlood.types.wlr_input_device.DeviceKind.Switch, name.clone()),
+        impl_id, states, data_id: 0,
+    }
+}
+
+/// wlr_switch_from_input_device: ok=false when the base
+/// device is not a switch (C asserts).
+pub fn from_input_device(dev: wlood.types.wlr_input_device.InputDevice) -> bool {
+    dev.kind is .Switch
+}
+
+pub fn kind_index(kind: SwitchKind) -> u64 {
+    match kind {
+        SwitchKind.Lid => TYPE_LID,
+        SwitchKind.TabletMode => TYPE_TABLET_MODE,
+        SwitchKind.KeypadSlide => TYPE_KEYPAD_SLIDE,
+        SwitchKind.CameraLensCover => TYPE_CAMERA_LENS_COVER,
+    }
+}
+
+pub fn kind_from_index(i: u64) -> (bool, SwitchKind) {
+    if i == TYPE_TABLET_MODE {
+        return (true, SwitchKind.TabletMode)
+    }
+    if i == TYPE_KEYPAD_SLIDE {
+        return (true, SwitchKind.KeypadSlide)
+    }
+    if i == TYPE_CAMERA_LENS_COVER {
+        return (true, SwitchKind.CameraLensCover)
+    }
+    if i == TYPE_LID {
+        return (true, SwitchKind.Lid)
+    }
+    (false, SwitchKind.Lid)
+}
+
+pub fn state_value(state: SwitchState) -> u32 {
+    match state {
+        SwitchState.Off => STATE_OFF,
+        SwitchState.On => STATE_ON,
+    }
+}
+
+pub fn state_from_value(v: u32) -> SwitchState {
+    if v == STATE_ON {
+        SwitchState.On
+    } else {
+        SwitchState.Off
+    }
+}
+
+/// events.toggle: the backend reports a switch change; the
+/// device records it and returns the event for dispatch.
+pub fn notify_toggle(mut swt: Switch, ev: ToggleEvent) -> ToggleEvent {
+    let idx = kind_index(ev.switch_kind)
+    if idx < swt.states.len() {
+        swt.states[idx] = state_value(ev.state)
+    }
+    ToggleEvent {
+        switch_id: swt.base.id, time_msec: ev.time_msec,
+        switch_kind: ev.switch_kind, state: ev.state,
+    }
+}
+
+/// Current known state for a switch kind (Off if never reported).
+pub fn get_state(swt: Switch, kind: SwitchKind) -> SwitchState {
+    let idx = kind_index(kind)
+    if idx >= swt.states.len() {
+        return SwitchState.Off
+    }
+    state_from_value(swt.states[idx])
+}
+
+/// wlr_switch_finish: finish the base device.
+pub fn finish(mut swt: Switch) {
+    let _done = wlood.types.wlr_input_device.finish(mut swt.base)
+}
+
+test "switch: init, toggle records state, finish" {
+    let swt = init_switch(11, 0, "lid")
+    assert (swt.base.kind is .Switch)
+    assert from_input_device(swt.base)
+    let ptr = wlood.types.wlr_input_device.init_device(12, wlood.types.wlr_input_device.DeviceKind.Pointer, "p")
+    assert !from_input_device(ptr)
+    assert get_state(swt, SwitchKind.Lid) is .Off
+    let ev = notify_toggle(mut swt, ToggleEvent { switch_id: 11, time_msec: 42, switch_kind: SwitchKind.Lid, state: SwitchState.On })
+    assert ev.switch_id == 11 && ev.time_msec == 42
+    assert get_state(swt, SwitchKind.Lid) is .On
+    assert get_state(swt, SwitchKind.TabletMode) is .Off
+    let _ev2 = notify_toggle(mut swt, ToggleEvent { switch_id: 11, time_msec: 43, switch_kind: SwitchKind.TabletMode, state: SwitchState.On })
+    assert get_state(swt, SwitchKind.TabletMode) is .On
+    assert state_value(SwitchState.Off) == 0 && state_value(SwitchState.On) == 1
+    assert state_from_value(7) is .Off
+    let (ok, k) = kind_from_index(2)
+    assert ok && (k is .KeypadSlide)
+    let (ok2, _k2) = kind_from_index(9)
+    assert !ok2
+    finish(mut swt)
+    assert swt.base.finished
+}

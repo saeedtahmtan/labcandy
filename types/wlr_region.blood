@@ -1,0 +1,161 @@
+/// Converted from wlroots `types/wlr_region.c`: the
+/// `wl_region` protocol object accumulating surface-local
+/// add/subtract rectangles into a pixman region.
+///
+/// Adaptations (no libwayland resources in Blood):
+/// - `wl_resource` per client -> u64 region ids in an explicit
+///   `RegionSet` registry owned by the caller; unknown or
+///   destroyed ids are no-ops (C would assert the resource is
+///   a `wl_region` instance).
+/// - `pixman_region32_t*` -> `wlood.util.region.Region`
+///   (normalized disjoint rects); `region_add` is a union,
+///   `region_subtract` is union-then-subtract in C, which is
+///   exactly a subtract of the rect. Error-free accumulate:
+///   invalid rects (non-positive width/height) are dropped by
+///   `from_rect`, matching pixman.
+/// - `region_destroy` / resource-destroy callback frees the
+///   pixman region -> id removed from the set.
+/// (The accumulated field is named `reg`, never `region`.)
+namespace wlood.types.wlr_region
+
+pub struct RegionObject {
+    pub id: u64,
+    pub client_id: u64,
+    /// Accumulated normalized region (surface-local coords).
+    pub reg: wlood.util.region.Region,
+    pub destroyed: bool,
+}
+
+pub struct RegionSet {
+    pub objects: Vec<RegionObject>,
+    pub next_id: u64,
+}
+
+pub fn new_set() -> RegionSet {
+    RegionSet { objects: std.Vec.new(), next_id: 1 }
+}
+
+fn find_index(s: RegionSet, id: u64) -> i64 {
+    let i = 0u64
+    while i < s.objects.len() {
+        if s.objects[i].id == id && !s.objects[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// region_create: fresh empty region for a client.
+/// Returns the new object id (0 is never assigned).
+pub fn create(mut s: RegionSet, client_id: u64) -> u64 {
+    let id = s.next_id
+    s.next_id = s.next_id + 1
+    s.objects.push(RegionObject {
+        id, client_id, reg: wlood.util.region.new_region(), destroyed: false,
+    })
+    id
+}
+
+pub fn exists(s: RegionSet, id: u64) -> bool {
+    find_index(s, id) >= 0
+}
+
+/// wlr_region_from_resource: copy of the accumulated region
+/// (normalized) for an id; empty region for unknown ids.
+pub fn from_id(s: RegionSet, id: u64) -> wlood.util.region.Region {
+    let idx = find_index(s, id)
+    if idx < 0 {
+        return wlood.util.region.new_region()
+    }
+    wlood.util.region.Region { rects: s.objects[idx.to_u64()].reg.rects.clone() }
+}
+
+/// region_add: union one (x, y, width, height) rect in.
+pub fn add(mut s: RegionSet, id: u64, x: i64, y: i64, width: i64, height: i64) {
+    let idx = find_index(s, id)
+    if idx < 0 {
+        return
+    }
+    let u = idx.to_u64()
+    let q = wlood.util.region.Rect { x0: x, y0: y, x1: x + width, y1: y + height }
+    let cur = wlood.util.region.Region { rects: s.objects[u].reg.rects.clone() }
+    s.objects[u].reg = wlood.util.region.add_rect(cur, q)
+}
+
+/// region_subtract: union then subtract the rect in C; net
+/// effect is subtracting it from the accumulation.
+pub fn subtract(mut s: RegionSet, id: u64, x: i64, y: i64, width: i64, height: i64) {
+    let idx = find_index(s, id)
+    if idx < 0 {
+        return
+    }
+    let u = idx.to_u64()
+    let q = wlood.util.region.Rect { x0: x, y0: y, x1: x + width, y1: y + height }
+    let cut = wlood.util.region.from_rect(q)
+    let cur2 = wlood.util.region.Region { rects: s.objects[u].reg.rects.clone() }
+    s.objects[u].reg = wlood.util.region.subtract(cur2, cut)
+}
+
+/// region_destroy: destroy the population object.
+pub fn destroy(mut s: RegionSet, id: u64) {
+    let idx = find_index(s, id)
+    if idx < 0 {
+        return
+    }
+    let u = idx.to_u64()
+    s.objects[u].destroyed = true
+    s.objects[u].reg = wlood.util.region.new_region()
+}
+
+/// Drop every region owned by a client (client disconnect).
+pub fn destroy_client(mut s: RegionSet, client_id: u64) {
+    let i = 0u64
+    while i < s.objects.len() {
+        if s.objects[i].client_id == client_id && !s.objects[i].destroyed {
+            s.objects[i].destroyed = true
+            s.objects[i].reg = wlood.util.region.new_region()
+        }
+        i = i + 1
+    }
+}
+
+pub fn is_empty(s: RegionSet, id: u64) -> bool {
+    wlood.util.region.is_empty(from_id(s, id))
+}
+
+pub fn extents(s: RegionSet, id: u64) -> wlood.util.region.Rect {
+    wlood.util.region.extents(from_id(s, id))
+}
+
+pub fn n_rects(s: RegionSet, id: u64) -> u64 {
+    from_id(s, id).rects.len()
+}
+
+test "region: add/subtract accumulate normalized, destroy clears" {
+    let s = new_set()
+    let id = create(mut s, 10)
+    assert id == 1 && exists(s, id) && is_empty(s, id)
+    add(mut s, id, 0, 0, 10, 10)
+    add(mut s, id, 5, 5, 10, 10)
+    assert !is_empty(s, id)
+    let e = extents(s, id)
+    assert e.x0 == 0 && e.y0 == 0 && e.x1 == 15 && e.y1 == 15
+    subtract(mut s, id, 0, 0, 10, 10)
+    let r = from_id(s, id)
+    assert !wlood.util.region.contains_point(r, 2, 2).0
+    assert wlood.util.region.contains_point(r, 12, 12).0
+    // invalid rects are dropped (pixman semantics)
+    add(mut s, id, 100, 100, 0, 5)
+    let e2 = extents(s, id)
+    assert e2.x1 == 15
+    // unknown id is a no-op
+    add(mut s, 999, 0, 0, 4, 4)
+    assert !exists(s, 999)
+    destroy(mut s, id)
+    assert !exists(s, id) && is_empty(s, id)
+    let id2 = create(mut s, 10)
+    add(mut s, id2, 0, 0, 3, 3)
+    destroy_client(mut s, 10)
+    assert is_empty(s, id2)
+}

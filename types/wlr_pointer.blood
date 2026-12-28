@@ -1,0 +1,366 @@
+/// Converted from wlroots `types/wlr_pointer.c` (+
+/// `include/wlr/types/wlr_pointer.h`): the pointer device
+/// abstraction used by backends — base input device, output
+/// name, pressed-button set, and the motion / motion_absolute
+/// / button / axis / frame / swipe / pinch / hold event
+/// records. SIGBUS-style signal emissions in C become
+/// returned event records here (callers dispatch them).
+///
+/// Adaptations (no C pointers / wl_signal in Blood):
+/// - `struct wlr_pointer*` -> the `Pointer` record carrying a
+///   `wlood.types.wlr_input_device.InputDevice` base (by
+///   value, not container_of); `from_input_device` checks the
+///   base kind and returns ok=false instead of asserting.
+/// - `wlr_pointer_impl` vtable -> `impl_id` u64 (the backend
+///   that owns motion/button generation is the caller's).
+/// - `events.*` signals -> the `*Event` records below plus
+///   `notify_*` helpers that update device state (button set
+///   in `notify_button`, exactly as C) and return the event
+///   for the caller to fan out.
+/// - C `wlr_pointer_finish` releases every pressed button
+///   (top of stack first) with the current time: here the
+///   release events are returned, stamped with the caller-
+///   supplied `time_msec` (no clock service in test paths);
+///   `finish_now` uses `wlood.util.time.now_msec` in real use.
+/// - `util/set.c` button set semantics are reproduced:
+///   add is dedup, append at end, ignore when at capacity
+///   (16); remove swaps the last element into the slot.
+namespace wlood.types.wlr_pointer
+
+pub const BUTTONS_CAP: u64 = 16
+pub const AXIS_DISCRETE_STEP: i32 = 120
+
+/// wl_pointer.button_state.
+pub const BUTTON_PRESSED: u32 = 1
+pub const BUTTON_RELEASED: u32 = 0
+
+/// wl_pointer.axis_source values.
+pub const AXIS_SOURCE_WHEEL: u32 = 0
+pub const AXIS_SOURCE_FINGER: u32 = 1
+pub const AXIS_SOURCE_CONTINUOUS: u32 = 2
+pub const AXIS_SOURCE_WHEEL_TILT: u32 = 3
+
+/// wl_pointer.axis values.
+pub const AXIS_VERTICAL: u32 = 0
+pub const AXIS_HORIZONTAL: u32 = 1
+
+/// wl_pointer.axis_relative_direction values.
+pub const REL_DIR_RIGHT_UP: u32 = 0
+pub const REL_DIR_LEFT_DOWN: u32 = 1
+
+@derive(Copy)
+pub struct MotionEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    pub delta_x: f64,
+    pub delta_y: f64,
+    pub unaccel_dx: f64,
+    pub unaccel_dy: f64,
+}
+
+@derive(Copy)
+pub struct MotionAbsoluteEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    /// 0..1 fractions of the device range.
+    pub x: f64,
+    pub y: f64,
+}
+
+@derive(Copy)
+pub struct ButtonEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    pub button: u32,
+    pub state: u32,
+}
+
+@derive(Copy)
+pub struct AxisEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    pub source: u32,
+    pub orientation: u32,
+    pub relative_direction: u32,
+    pub delta: f64,
+    pub delta_discrete: i32,
+}
+
+@derive(Copy)
+pub struct SwipeBeginEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    pub fingers: u32,
+}
+
+@derive(Copy)
+pub struct SwipeUpdateEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    pub fingers: u32,
+    pub dx: f64,
+    pub dy: f64,
+}
+
+@derive(Copy)
+pub struct SwipeEndEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    pub cancelled: bool,
+}
+
+@derive(Copy)
+pub struct PinchBeginEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    pub fingers: u32,
+}
+
+@derive(Copy)
+pub struct PinchUpdateEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    pub fingers: u32,
+    pub dx: f64,
+    pub dy: f64,
+    pub scale: f64,
+    /// Degrees clockwise since the previous event.
+    pub rotation: f64,
+}
+
+@derive(Copy)
+pub struct PinchEndEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    pub cancelled: bool,
+}
+
+@derive(Copy)
+pub struct HoldBeginEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    pub fingers: u32,
+}
+
+@derive(Copy)
+pub struct HoldEndEvent {
+    pub pointer_id: u64,
+    pub time_msec: u32,
+    pub cancelled: bool,
+}
+
+pub struct Pointer {
+    pub base: wlood.types.wlr_input_device.InputDevice,
+    pub impl_id: u64,
+    /// `output_name`: "" when unset (C NULL).
+    pub output_name: str,
+    /// Pressed buttons, C array+count semantics (see header).
+    pub buttons: Vec<u32>,
+    pub data_id: u64,
+}
+
+pub fn clone_pointer(p: Pointer) -> Pointer {
+    Pointer {
+        base: wlood.types.wlr_input_device.InputDevice {
+            id: p.base.id, kind: p.base.kind, name: p.base.name.clone(),
+            vendor: p.base.vendor, product: p.base.product,
+            data_id: p.base.data_id, finished: p.base.finished, impl_id: p.base.impl_id,
+        },
+        impl_id: p.impl_id, output_name: p.output_name.clone(),
+        buttons: p.buttons.clone(), data_id: p.data_id,
+    }
+}
+
+/// wlr_pointer_init.
+pub fn init_pointer(id: u64, impl_id: u64, name: str) -> Pointer {
+    Pointer {
+        base: wlood.types.wlr_input_device.init_device(id, wlood.types.wlr_input_device.DeviceKind.Pointer, name.clone()),
+        impl_id, output_name: "".clone(),
+        buttons: std.Vec.new(), data_id: 0,
+    }
+}
+
+/// wlr_pointer_from_input_device: ok=false when the base
+/// device is not a pointer (C asserts).
+pub fn from_input_device(dev: wlood.types.wlr_input_device.InputDevice) -> bool {
+    dev.kind is .Pointer
+}
+
+/// util/set.c set_add: dedup, cap at BUTTONS_CAP.
+fn set_add(mut buttons: Vec<u32>, target: u32) {
+    let i = 0u64
+    while i < buttons.len() {
+        if buttons[i] == target {
+            return
+        }
+        i = i + 1
+    }
+    if buttons.len() >= BUTTONS_CAP {
+        return
+    }
+    buttons.push(target)
+}
+
+/// util/set.c set_remove: swap-remove with the last element.
+fn set_remove(mut buttons: Vec<u32>, target: u32) {
+    let i = 0u64
+    while i < buttons.len() {
+        if buttons[i] == target {
+            let last = buttons[buttons.len() - 1]
+            buttons[i] = last
+            let _gone = buttons.pop() ?? 0
+            return
+        }
+        i = i + 1
+    }
+}
+
+/// wlr_pointer_notify_button: maintain the pressed set, then
+/// the event is returned for dispatch (C emits the signal).
+pub fn notify_button(mut p: Pointer, ev: ButtonEvent) -> ButtonEvent {
+    if ev.state == BUTTON_PRESSED {
+        set_add(mut p.buttons, ev.button)
+    } else {
+        set_remove(mut p.buttons, ev.button)
+    }
+    ButtonEvent { pointer_id: p.base.id, time_msec: ev.time_msec, button: ev.button, state: ev.state }
+}
+
+pub fn notify_motion(p: Pointer, ev: MotionEvent) -> MotionEvent {
+    MotionEvent {
+        pointer_id: p.base.id, time_msec: ev.time_msec,
+        delta_x: ev.delta_x, delta_y: ev.delta_y,
+        unaccel_dx: ev.unaccel_dx, unaccel_dy: ev.unaccel_dy,
+    }
+}
+
+pub fn notify_motion_absolute(p: Pointer, ev: MotionAbsoluteEvent) -> MotionAbsoluteEvent {
+    MotionAbsoluteEvent { pointer_id: p.base.id, time_msec: ev.time_msec, x: ev.x, y: ev.y }
+}
+
+pub fn notify_axis(p: Pointer, ev: AxisEvent) -> AxisEvent {
+    AxisEvent {
+        pointer_id: p.base.id, time_msec: ev.time_msec, source: ev.source,
+        orientation: ev.orientation, relative_direction: ev.relative_direction,
+        delta: ev.delta, delta_discrete: ev.delta_discrete,
+    }
+}
+
+pub fn notify_swipe_begin(p: Pointer, ev: SwipeBeginEvent) -> SwipeBeginEvent {
+    SwipeBeginEvent { pointer_id: p.base.id, time_msec: ev.time_msec, fingers: ev.fingers }
+}
+
+pub fn notify_swipe_update(p: Pointer, ev: SwipeUpdateEvent) -> SwipeUpdateEvent {
+    SwipeUpdateEvent {
+        pointer_id: p.base.id, time_msec: ev.time_msec, fingers: ev.fingers,
+        dx: ev.dx, dy: ev.dy,
+    }
+}
+
+pub fn notify_swipe_end(p: Pointer, ev: SwipeEndEvent) -> SwipeEndEvent {
+    SwipeEndEvent { pointer_id: p.base.id, time_msec: ev.time_msec, cancelled: ev.cancelled }
+}
+
+pub fn notify_pinch_begin(p: Pointer, ev: PinchBeginEvent) -> PinchBeginEvent {
+    PinchBeginEvent { pointer_id: p.base.id, time_msec: ev.time_msec, fingers: ev.fingers }
+}
+
+pub fn notify_pinch_update(p: Pointer, ev: PinchUpdateEvent) -> PinchUpdateEvent {
+    PinchUpdateEvent {
+        pointer_id: p.base.id, time_msec: ev.time_msec, fingers: ev.fingers,
+        dx: ev.dx, dy: ev.dy, scale: ev.scale, rotation: ev.rotation,
+    }
+}
+
+pub fn notify_pinch_end(p: Pointer, ev: PinchEndEvent) -> PinchEndEvent {
+    PinchEndEvent { pointer_id: p.base.id, time_msec: ev.time_msec, cancelled: ev.cancelled }
+}
+
+pub fn notify_hold_begin(p: Pointer, ev: HoldBeginEvent) -> HoldBeginEvent {
+    HoldBeginEvent { pointer_id: p.base.id, time_msec: ev.time_msec, fingers: ev.fingers }
+}
+
+pub fn notify_hold_end(p: Pointer, ev: HoldEndEvent) -> HoldEndEvent {
+    HoldEndEvent { pointer_id: p.base.id, time_msec: ev.time_msec, cancelled: ev.cancelled }
+}
+
+/// wlr_pointer_finish: release all pressed buttons (stack
+/// order) stamped `time_msec`, then finish the base device.
+/// Returns the release events for dispatch.
+pub fn finish(mut p: Pointer, time_msec: u32) -> Vec<ButtonEvent> {
+    let events: Vec<ButtonEvent> = std.Vec.new()
+    while p.buttons.len() > 0 {
+        let last = p.buttons[p.buttons.len() - 1]
+        let ev = ButtonEvent {
+            pointer_id: p.base.id, time_msec, button: last, state: BUTTON_RELEASED,
+        }
+        let _r = notify_button(mut p, ev)
+        events.push(ev)
+    }
+    let _done = wlood.types.wlr_input_device.finish(mut p.base)
+    p.output_name = "".clone()
+    events
+}
+
+/// wlr_pointer_finish with the monotonic clock (real backends;
+/// tests call `finish` with an explicit stamp).
+pub fn finish_now(mut p: Pointer) -> Vec<ButtonEvent> {
+    let t = wlood.util.time.now_msec()
+    finish(mut p, t.to_u32())
+}
+
+pub fn is_pressed(p: Pointer, button: u32) -> bool {
+    let i = 0u64
+    while i < p.buttons.len() {
+        if p.buttons[i] == button {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn button_count(p: Pointer) -> u64 {
+    p.buttons.len()
+}
+
+/// Discrete axis steps (wheel ticks) in C's 120ths.
+pub fn axis_delta_discrete(delta: f64) -> i32 {
+    (delta * 1.0).to_i64().to_i32()
+}
+
+test "pointer: init, button set semantics, finish releases in stack order" {
+    let p = init_pointer(5, 0, "ptr")
+    assert p.base.id == 5 && (p.base.kind is .Pointer)
+    assert from_input_device(p.base)
+    let kb = wlood.types.wlr_input_device.init_device(6, wlood.types.wlr_input_device.DeviceKind.Keyboard, "kb")
+    assert !from_input_device(kb)
+    let ev = ButtonEvent { pointer_id: 5, time_msec: 10, button: 0x110, state: BUTTON_PRESSED }
+    let _r = notify_button(mut p, ev)
+    let _r2 = notify_button(mut p, ButtonEvent { pointer_id: 5, time_msec: 11, button: 0x110, state: BUTTON_PRESSED })
+    assert button_count(p) == 1 && is_pressed(p, 0x110)
+    let _r3 = notify_button(mut p, ButtonEvent { pointer_id: 5, time_msec: 12, button: 0x111, state: BUTTON_PRESSED })
+    let _r4 = notify_button(mut p, ButtonEvent { pointer_id: 5, time_msec: 13, button: 0x112, state: BUTTON_PRESSED })
+    assert button_count(p) == 3
+    // releasing the middle swaps the last into its slot (set_remove)
+    let _r5 = notify_button(mut p, ButtonEvent { pointer_id: 5, time_msec: 14, button: 0x111, state: BUTTON_RELEASED })
+    assert button_count(p) == 2 && !is_pressed(p, 0x111)
+    assert p.buttons[1] == 0x112
+    let rel = finish(mut p, 99)
+    assert rel.len() == 2
+    assert rel[0].button == 0x112 && rel[0].state == BUTTON_RELEASED && rel[0].time_msec == 99
+    assert rel[1].button == 0x110
+    assert p.base.finished && button_count(p) == 0
+    // gesture event records round-trip with the pointer id restamped
+    let p2 = init_pointer(9, 0, "g")
+    let sw = notify_swipe_update(p2, SwipeUpdateEvent { pointer_id: 0, time_msec: 7, fingers: 3, dx: 1.5, dy: -2.0 })
+    assert sw.pointer_id == 9 && sw.fingers == 3 && sw.dy == -2.0
+    let pin = notify_pinch_update(p2, PinchUpdateEvent { pointer_id: 0, time_msec: 8, fingers: 2, dx: 0.0, dy: 0.0, scale: 1.25, rotation: 15.0 })
+    assert pin.pointer_id == 9 && pin.scale == 1.25 && pin.rotation == 15.0
+    let mo = notify_motion(p2, MotionEvent { pointer_id: 0, time_msec: 1, delta_x: 3.0, delta_y: 4.0, unaccel_dx: 5.0, unaccel_dy: 6.0 })
+    assert mo.unaccel_dx == 5.0 && mo.delta_y == 4.0
+    let ma = notify_motion_absolute(p2, MotionAbsoluteEvent { pointer_id: 0, time_msec: 2, x: 0.5, y: 0.25 })
+    assert ma.x == 0.5 && ma.y == 0.25
+    let ax = notify_axis(p2, AxisEvent { pointer_id: 0, time_msec: 3, source: AXIS_SOURCE_WHEEL, orientation: AXIS_VERTICAL, relative_direction: REL_DIR_RIGHT_UP, delta: 10.0, delta_discrete: 1 })
+    assert ax.orientation == 0 && ax.delta_discrete == 1
+}

@@ -1,0 +1,15 @@
+/// Converted from wlroots `backend/libinput/tablet_pad.c`:
+/// pad button translation (ring/strip values arrive via the
+/// pad sub-event getters in the extended shim surface).
+namespace wlood.backend.libinput.tablet_pad
+
+pub fn translate_button(ev: u64) -> (u32, u32) needs { wlood.util.libinput.Libinput } {
+    (wlood.util.libinput.Libinput.tablet_pad_get_button(ev), wlood.util.libinput.Libinput.tablet_pad_get_button_state(ev))
+}
+
+test "libinput tablet pad: button getters total on null event" {
+    provide { wlood.util.libinput.Libinput } {
+        let (b, s) = translate_button(0)
+        assert b == 0 && s == 0
+    }
+}

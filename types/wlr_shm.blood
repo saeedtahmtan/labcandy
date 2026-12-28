@@ -1,0 +1,409 @@
+/// Converted from wlroots `types/wlr_shm.c`: the wl_shm
+/// global, its pools (fd + mmap mapping) and the buffers
+/// created from them, with resize remapping and the
+/// release-on-unlock contract.
+///
+/// Adaptations (no libwayland resources / mmap in Blood):
+/// - `wl_resource`/`wl_global` -> u64 ids in explicit
+///   `Pool`/`ShmBuffer` registries inside `ShmState`; the
+///   caller (wire layer) owns protocol dispatch.
+/// - The pool's mmap'd client file -> owned `Vec<u8>` backing
+///   copied from the fd bytes at `create_pool` time (the wire
+///   layer supplies the snapshot + the fd id). Pool resize
+///   replaces the backing with the caller-supplied new
+///   snapshot; live buffers keep their own copied slices, as
+///   a C mapping swap keeps old mappings alive under access.
+/// - `wlr_buffer` impl vtable -> `wlood.types.buffer.buffer.
+///   Buffer` records (kind Shm) created in `create_buffer`;
+///   `begin/end_data_ptr_access` delegate to that module. The
+///   SIGBUS guard has no Blood equivalent (owned copies
+///   cannot fault) and is dropped.
+/// - Protocol errors (`wl_resource_post_error` with
+///   WL_SHM_ERROR_INVALID_FORMAT/STRIDE/FD) -> returned error
+///   codes (the `ERR_*` consts, wl_shm.error values).
+/// - Format list: `Shm.formats` holds wl_shm format enums
+///   (converted from the DRM list at create, as C does);
+///   `shm_formats` collected by the Wayland backend belong
+///   to a *client* compositor and are not this global's list.
+/// - Buffer `release`: C posts `wl_buffer.release` when the
+///   last lock drops; here `unlock_buffer` returns the ids
+///   whose release fired (a release-listener token per
+///   buffer is registered at create).
+/// - Note: `Buffer.get_shm` reports offset 0; the true pool
+///   offset lives on `ShmBuffer.offset` here.
+namespace wlood.types.wlr_shm
+
+pub const SHM_VERSION: u32 = 2
+
+/// wl_shm.error values.
+pub const ERR_INVALID_FORMAT: u32 = 0
+pub const ERR_INVALID_STRIDE: u32 = 1
+pub const ERR_INVALID_FD: u32 = 2
+
+pub struct Shm {
+    /// Advertised wl_shm format enums.
+    pub formats: Vec<u32>,
+    pub version: u32,
+    pub destroyed: bool,
+}
+
+pub struct Pool {
+    pub id: u64,
+    pub fd: i32,
+    /// Owned snapshot of the fd bytes (the mapping).
+    pub data: Vec<u8>,
+    pub resource_alive: bool,
+    /// Pool storage fully released (C: mapping dropped, fd closed).
+    pub closed: bool,
+}
+
+pub struct ShmBuffer {
+    pub id: u64,
+    pub pool_id: u64,
+    pub buffer: wlood.types.buffer.buffer.Buffer,
+    pub offset: i64,
+    pub drm_format: u32,
+    pub stride: i64,
+    /// wl_buffer resource still exists (guest has not destroyed it).
+    pub resource_alive: bool,
+    /// A release has been posted since creation/last lock.
+    pub released: bool,
+}
+
+pub struct ShmState {
+    pub shm: Shm,
+    pub pools: Vec<Pool>,
+    pub buffers: Vec<ShmBuffer>,
+    pub next_id: u64,
+}
+
+pub fn clone_pool(p: Pool) -> Pool {
+    Pool { id: p.id, fd: p.fd, data: p.data.clone(), resource_alive: p.resource_alive, closed: p.closed }
+}
+
+/// wlr_shm_create: DRM formats in, wl_shm enums stored.
+/// C asserts ARGB8888+XRGB8888 are present; here ok=false
+/// (with the converted list still returned) when they are not.
+pub fn create_shm(drm_formats: Vec<u32>, version: u32) -> (bool, Shm) {
+    let formats: Vec<u32> = std.Vec.new()
+    let has_argb = false
+    let has_xrgb = false
+    for f in drm_formats.view_of() {
+        formats.push(wlood.render.pixel_format.drm_to_wl_shm(f))
+        if f == wlood.render.drm_fourcc.ARGB8888 {
+            has_argb = true
+        }
+        if f == wlood.render.drm_fourcc.XRGB8888 {
+            has_xrgb = true
+        }
+    }
+    (has_argb && has_xrgb, Shm { formats, version, destroyed: false })
+}
+
+pub fn new_state(drm_formats: Vec<u32>, version: u32) -> ShmState {
+    let (_ok, shm) = create_shm(drm_formats.clone(), version)
+    ShmState { shm, pools: std.Vec.new(), buffers: std.Vec.new(), next_id: 1 }
+}
+
+pub fn has_format(s: ShmState, shm_format: u32) -> bool {
+    let i = 0u64
+    while i < s.shm.formats.len() {
+        if s.shm.formats[i] == shm_format {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn pool_index(s: ShmState, pool_id: u64) -> i64 {
+    let i = 0u64
+    while i < s.pools.len() {
+        if s.pools[i].id == pool_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn buffer_index(s: ShmState, buffer_id: u64) -> i64 {
+    let i = 0u64
+    while i < s.buffers.len() {
+        if s.buffers[i].id == buffer_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn pool_exists(s: ShmState, pool_id: u64) -> bool {
+    let idx = pool_index(s, pool_id)
+    idx >= 0 && !s.pools[idx.to_u64()].closed
+}
+
+/// shm_handle_create_pool: size<=0 -> INVALID_STRIDE; an
+/// empty snapshot -> INVALID_FD (C: mmap failure). The fd id
+/// is recorded on the pool (the caller owns the real fd).
+pub fn create_pool(mut s: ShmState, fd: i32, move bytes: Vec<u8>) -> (u32, u64) {
+    if bytes.is_empty() {
+        return (ERR_INVALID_FD, 0)
+    }
+    let id = s.next_id
+    s.next_id = s.next_id + 1
+    s.pools.push(Pool { id, fd, data: bytes, resource_alive: true, closed: false })
+    (0, id)
+}
+
+/// pool_handle_create_buffer. Checks in C order: geometry /
+/// bounds (INVALID_STRIDE), advertised format
+/// (INVALID_FORMAT), known DRM format (INVALID_FORMAT),
+/// stride vs format (INVALID_STRIDE). On success returns the
+/// Buffer record id created (the caller picks `buffer_id`).
+pub fn create_buffer(mut s: ShmState, pool_id: u64, buffer_id: u64, offset: i64, width: i64, height: i64, stride: i64, shm_format: u32) -> u32 {
+    let pidx = pool_index(s, pool_id)
+    if pidx < 0 || s.pools[pidx.to_u64()].closed {
+        return ERR_INVALID_FD
+    }
+    let p = pidx.to_u64()
+    let size = s.pools[p].data.len().to_i64()
+    if offset < 0 || width <= 0 || height <= 0 || stride < width || offset + stride * height > size {
+        return ERR_INVALID_STRIDE
+    }
+    if !has_format(s, shm_format) {
+        return ERR_INVALID_FORMAT
+    }
+    let drm_format = wlood.render.pixel_format.wl_shm_to_drm(shm_format)
+    let (found, info) = wlood.render.pixel_format.get_info(drm_format)
+    if !found {
+        return ERR_INVALID_FORMAT
+    }
+    if !wlood.render.pixel_format.check_stride(info, stride, width) {
+        return ERR_INVALID_STRIDE
+    }
+    let data: Vec<u8> = std.Vec.new()
+    let start = offset.to_u64()
+    let end = (offset + stride * height).to_u64()
+    let i = start
+    while i < end {
+        data.push(s.pools[p].data[i])
+        i = i + 1
+    }
+    let buf = wlood.types.buffer.buffer.init_buffer(buffer_id, wlood.types.buffer.buffer.BufferKind.Shm, width, height, drm_format, stride, move data)
+    let rec = ShmBuffer {
+        id: buffer_id, pool_id, buffer: buf, offset, drm_format, stride,
+        resource_alive: true, released: false,
+    }
+    s.buffers.push(rec)
+    // register a release-listener token (the buffer's own id)
+    let bidx = buffer_index(s, buffer_id)
+    if bidx >= 0 {
+        wlood.types.buffer.buffer.add_release_listener(mut s.buffers[bidx.to_u64()].buffer, buffer_id)
+    }
+    0
+}
+
+/// pool_handle_resize: shrinking (or non-positive) is
+/// INVALID_STRIDE; a snapshot shorter than the new size is
+/// INVALID_FD (C: remap failure). Growing replaces the pool
+/// backing; existing buffer slices are unaffected.
+pub fn resize_pool(mut s: ShmState, pool_id: u64, new_size: i64, move bytes: Vec<u8>) -> u32 {
+    let pidx = pool_index(s, pool_id)
+    if pidx < 0 || s.pools[pidx.to_u64()].closed {
+        return ERR_INVALID_FD
+    }
+    let p = pidx.to_u64()
+    let cur = s.pools[p].data.len().to_i64()
+    if new_size <= 0 || new_size < cur {
+        return ERR_INVALID_STRIDE
+    }
+    if bytes.len() < new_size.to_u64() {
+        return ERR_INVALID_FD
+    }
+    let data: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i < new_size.to_u64() {
+        data.push(bytes[i])
+        i = i + 1
+    }
+    s.pools[p].data = data
+    0
+}
+
+fn pool_consider_destroy(mut s: ShmState, pool_id: u64) {
+    let pidx = pool_index(s, pool_id)
+    if pidx < 0 {
+        return
+    }
+    let p = pidx.to_u64()
+    if s.pools[p].resource_alive {
+        return
+    }
+    let i = 0u64
+    while i < s.buffers.len() {
+        if s.buffers[i].pool_id == pool_id && s.buffers[i].resource_alive {
+            return
+        }
+        i = i + 1
+    }
+    s.pools[p].closed = true
+    s.pools[p].data = std.Vec.new()
+}
+
+/// pool resource destroy (wl_shm_pool.destroy / disconnect).
+pub fn destroy_pool(mut s: ShmState, pool_id: u64) {
+    let pidx = pool_index(s, pool_id)
+    if pidx < 0 {
+        return
+    }
+    s.pools[pidx.to_u64()].resource_alive = false
+    pool_consider_destroy(mut s, pool_id)
+}
+
+/// buffer resource destroy: drops the Buffer and lets the
+/// pool be destroyed once its last buffer goes.
+pub fn destroy_buffer(mut s: ShmState, buffer_id: u64) needs { std.os.Libc } {
+    let bidx = buffer_index(s, buffer_id)
+    if bidx < 0 {
+        return
+    }
+    let b = bidx.to_u64()
+    s.buffers[b].resource_alive = false
+    wlood.types.buffer.buffer.drop_buffer(mut s.buffers[b].buffer)
+    let pool_id = s.buffers[b].pool_id
+    pool_consider_destroy(mut s, pool_id)
+}
+
+pub fn lock_buffer(mut s: ShmState, buffer_id: u64) {
+    let bidx = buffer_index(s, buffer_id)
+    if bidx < 0 {
+        return
+    }
+    wlood.types.buffer.buffer.lock(mut s.buffers[bidx.to_u64()].buffer)
+}
+
+/// wlr_buffer_unlock wrapper: returns buffer ids whose
+/// release fired (guest should be sent wl_buffer.release).
+pub fn unlock_buffer(mut s: ShmState, buffer_id: u64) -> Vec<u64> needs { std.os.Libc } {
+    let out: Vec<u64> = std.Vec.new()
+    let bidx = buffer_index(s, buffer_id)
+    if bidx < 0 {
+        return out
+    }
+    let b = bidx.to_u64()
+    let fired = wlood.types.buffer.buffer.unlock(mut s.buffers[b].buffer)
+    if fired.len() > 0 && s.buffers[b].resource_alive {
+        s.buffers[b].released = true
+        out.push(buffer_id)
+    }
+    out
+}
+
+pub fn begin_access(mut s: ShmState, buffer_id: u64, flags: u64) -> (bool, u32, i64) {
+    let bidx = buffer_index(s, buffer_id)
+    if bidx < 0 {
+        return (false, 0, 0)
+    }
+    wlood.types.buffer.buffer.begin_data_ptr_access(mut s.buffers[bidx.to_u64()].buffer, flags)
+}
+
+pub fn end_access(mut s: ShmState, buffer_id: u64) {
+    let bidx = buffer_index(s, buffer_id)
+    if bidx < 0 {
+        return
+    }
+    wlood.types.buffer.buffer.end_data_ptr_access(mut s.buffers[bidx.to_u64()].buffer)
+}
+
+/// buffer_get_shm with the true pool offset (see header note).
+pub fn buffer_shm_attrs(s: ShmState, buffer_id: u64) -> (bool, wlood.types.buffer.buffer.ShmAttrs) {
+    let bidx = buffer_index(s, buffer_id)
+    if bidx < 0 {
+        return (false, wlood.types.buffer.buffer.ShmAttrs { format: 0, width: 0, height: 0, stride: 0, offset: 0 })
+    }
+    let b = s.buffers[bidx.to_u64()]
+    (true, wlood.types.buffer.buffer.ShmAttrs {
+        format: b.drm_format, width: b.buffer.width, height: b.buffer.height,
+        stride: b.stride, offset: b.offset,
+    })
+}
+
+pub fn buffer_exists(s: ShmState, buffer_id: u64) -> bool {
+    let bidx = buffer_index(s, buffer_id)
+    bidx >= 0 && s.buffers[bidx.to_u64()].resource_alive
+}
+
+pub fn pool_size(s: ShmState, pool_id: u64) -> u64 {
+    let pidx = pool_index(s, pool_id)
+    if pidx < 0 {
+        return 0
+    }
+    s.pools[pidx.to_u64()].data.len()
+}
+
+test "shm: create validates formats, pool/buffer geometry, resize, release" {
+    provide { std.os.Libc } {
+        let drm: Vec<u32> = std.Vec.new()
+        drm.push(wlood.render.drm_fourcc.ARGB8888)
+        drm.push(wlood.render.drm_fourcc.XRGB8888)
+        let (ok, shm) = create_shm(drm.clone(), 2)
+        assert ok && shm.formats.len() == 2 && shm.formats[0] == 0 && shm.formats[1] == 1
+        let bad: Vec<u32> = std.Vec.new()
+        bad.push(12345)
+        let (ok2, _s2) = create_shm(bad, 2)
+        assert !ok2
+        let s = new_state(drm.clone(), 2)
+        assert has_format(s, 1) && !has_format(s, 77)
+        // empty snapshot: INVALID_FD
+        let empty: Vec<u8> = std.Vec.new()
+        let (err0, _pid0) = create_pool(mut s, 9, move empty)
+        assert err0 == ERR_INVALID_FD
+        let bytes: Vec<u8> = std.Vec.new()
+        let i = 0u64
+        while i < 4096 {
+            bytes.push(i.to_u8())
+            i = i + 1
+        }
+        let (err, pool) = create_pool(mut s, 9, move bytes)
+        assert err == 0 && pool == 1 && pool_exists(s, pool)
+        assert pool_size(s, pool) == 4096
+        // geometry errors first (stride < width, out of bounds)
+        assert create_buffer(mut s, pool, 100, 0, 4, 2, 3, 1) == ERR_INVALID_STRIDE
+        assert create_buffer(mut s, pool, 100, 4050, 4, 4, 16, 1) == ERR_INVALID_STRIDE
+        assert create_buffer(mut s, pool, 100, -1, 4, 2, 16, 1) == ERR_INVALID_STRIDE
+        // unknown wl_shm format (not advertised)
+        assert create_buffer(mut s, pool, 100, 0, 4, 2, 16, 77) == ERR_INVALID_FORMAT
+        // advertised but stride too small for XRGB8888 (min 16)
+        assert create_buffer(mut s, pool, 100, 0, 4, 2, 8, 1) == ERR_INVALID_STRIDE
+        // happy path: 4x2 XRGB8888 at offset 16, stride 16
+        assert create_buffer(mut s, pool, 100, 16, 4, 2, 16, 1) == 0
+        assert buffer_exists(s, 100)
+        let (has, attrs) = buffer_shm_attrs(s, 100)
+        assert has && attrs.offset == 16 && attrs.stride == 16 && attrs.width == 4
+        assert attrs.format == wlood.render.drm_fourcc.XRGB8888
+        // data-ptr access + lock/release cycle
+        lock_buffer(mut s, 100)
+        let (aok, fmt, stride) = begin_access(mut s, 100, wlood.types.buffer.buffer.DATA_PTR_ACCESS_READ | wlood.types.buffer.buffer.DATA_PTR_ACCESS_WRITE)
+        assert aok && fmt == wlood.render.drm_fourcc.XRGB8888 && stride == 16
+        end_access(mut s, 100)
+        let rel = unlock_buffer(mut s, 100)
+        assert rel.len() == 1 && rel[0] == 100
+        // resize: shrink forbidden, grow swaps backing
+        let small: Vec<u8> = std.Vec.new()
+        assert resize_pool(mut s, pool, 128, move small) == ERR_INVALID_STRIDE
+        let big: Vec<u8> = std.Vec.new()
+        let j = 0u64
+        while j < 8192 {
+            big.push(7)
+            j = j + 1
+        }
+        assert resize_pool(mut s, pool, 8192, move big) == 0
+        assert pool_size(s, pool) == 8192
+        // pool survives buffer destroy until resource destroy
+        destroy_buffer(mut s, 100)
+        assert pool_exists(s, pool)
+        destroy_pool(mut s, pool)
+        assert !pool_exists(s, pool)
+    }
+}

@@ -1,0 +1,15 @@
+/// Converted from wlroots `backend/libinput/switch.c`:
+/// switch toggle events (lid/tablet-mode switches) as
+/// u32 state (libinput_switch_state: off=0, on=1).
+namespace wlood.backend.libinput.switch
+
+pub const SWITCH_OFF: u32 = 0
+pub const SWITCH_ON: u32 = 1
+
+pub fn translate(ev: u64) -> u32 needs { wlood.util.libinput.Libinput } {
+    wlood.util.libinput.Libinput.switch_get_state(ev)
+}
+
+test "libinput switch: state constants" {
+    assert SWITCH_OFF == 0 && SWITCH_ON == 1
+}

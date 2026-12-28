@@ -21,14 +21,14 @@ glue modules are marked `extra`.
 | `backend/drm/util.c` | `backend/drm/util.blood` | pending |
 | `backend/headless/backend.c` | `backend/headless/backend.blood` | converted: create (caps+timeline), start new_output emission, add_output HEADLESS-N |
 | `backend/headless/output.c` | `backend/headless/output.blood` | converted: supported-state mask, test/commit, refresh->frame delay, deferred present/frame_pending |
-| `backend/libinput/backend.c` | `backend/libinput/backend.blood` | pending |
-| `backend/libinput/events.c` | `backend/libinput/events.blood` | pending |
-| `backend/libinput/keyboard.c` | `backend/libinput/keyboard.blood` | pending |
-| `backend/libinput/pointer.c` | `backend/libinput/pointer.blood` | pending |
-| `backend/libinput/switch.c` | `backend/libinput/switch.blood` | pending |
-| `backend/libinput/tablet_pad.c` | `backend/libinput/tablet_pad.blood` | pending |
-| `backend/libinput/tablet_tool.c` | `backend/libinput/tablet_tool.blood` | pending |
-| `backend/libinput/touch.c` | `backend/libinput/touch.blood` | pending |
+| `backend/libinput/backend.c` | `backend/libinput/backend.blood` | converted: libinput context/devices/dispatch routing to records |
+| `backend/libinput/events.c` | `backend/libinput/events.blood` | converted: event-type routing to per-kind translators |
+| `backend/libinput/keyboard.c` | `backend/libinput/keyboard.blood` | converted: key translation |
+| `backend/libinput/pointer.c` | `backend/libinput/pointer.blood` | converted: motion/absolute/button/axis translation |
+| `backend/libinput/switch.c` | `backend/libinput/switch.blood` | converted: switch state translation |
+| `backend/libinput/tablet_pad.c` | `backend/libinput/tablet_pad.blood` | converted: pad button translation (+ring/strip/mode getters in shim) |
+| `backend/libinput/tablet_tool.c` | `backend/libinput/tablet_tool.blood` | converted: tablet tool axis/tip/button translation |
+| `backend/libinput/touch.c` | `backend/libinput/touch.blood` | converted: touch point translation |
 | `backend/multi/backend.c` | `backend/multi/backend.blood` | converted: sub-backend fan-out, caps intersection + timeline feature refresh, drm-fd passthrough, add/remove |
 | `backend/session/session.c` | `backend/session/session.blood` | pending |
 | `backend/wayland/backend.c` | `backend/wayland/backend.blood` | converted (core): connect/registry binds with wlroots version clamps, toplevel create + SERVER_SIDE decoration, configure ack, event dispatch core (dmabuf/presentation/tablet globals pending their files) |
@@ -69,7 +69,7 @@ glue modules are marked `extra`.
 | `render/gles2/pixel_format.c` | `render/gles2/pixel_format.blood` | pending |
 | `render/gles2/renderer.c` | `render/gles2/renderer.blood` | pending |
 | `render/gles2/texture.c` | `render/gles2/texture.blood` | pending |
-| `render/pass.c` | `render/pass.blood` | pending |
+| `render/pass.c` | `render/pass.blood` | converted (sub-agent): render pass options/getters, pixman submit dispatch (gles/vulkan record-only until their renderers) |
 | `render/pixel_format.c` | `render/pixel_format.blood` | converted: info lookup, wl_shm<->drm, min/check stride, has_alpha |
 | `render/pixel_format_table.c` | `render/pixel_format_table.blood` | converted: generated info table + is_opaque/opaque_substitute/is_ycbcr (script-generated from C table) |
 | `render/pixman/pass.c` | `render/pixman/pass.blood` | converted: pass begin/submit, add_texture (crop/transform sampling/clip/alpha/blend), add_rect |
@@ -109,13 +109,13 @@ glue modules are marked `extra`.
 | `types/output/render.c` | `types/output/render.blood` | converted (sub-agent): init_render caps, pick_format, acquire_empty_buffer, ensure_buffer, begin_render_pass |
 | `types/output/state.c` | `types/output/state.blood` | converted: OutputState fields/setters (committed bitflags), buffer lock lifecycle, pending resolution/enabled (syncobj/color-transform tracked as ids until their files) |
 | `types/output/swapchain.c` | `types/output/swapchain.blood` | converted (sub-agent): configure_primary_swapchain reuse/create-test/retry structure |
-| `types/scene/drag_icon.c` | `types/scene/drag_icon.blood` | pending |
-| `types/scene/layer_shell_v1.c` | `types/scene/layer_shell_v1.blood` | pending |
+| `types/scene/drag_icon.c` | `types/scene/drag_icon.blood` | converted (sub-agent): drag icon scene tree, dx/dy commit shift, destroy cascade |
+| `types/scene/layer_shell_v1.c` | `types/scene/layer_shell_v1.blood` | converted (sub-agent): layer surface scene arrange/configure integration |
 | `types/scene/output_layout.c` | `types/scene/output_layout.blood` | converted: scene-output layout binding + position sync on layout change |
 | `types/scene/subsurface_tree.c` | `types/scene/subsurface_tree.blood` | converted: subsurface scene trees, below/surface/above ordering, clip propagation, map/unmap, commit reconfigure |
 | `types/scene/surface.c` | `types/scene/surface.blood` | converted: scene surface binding, reconfigure clip/src-box math, preferred scale/pacing output, point-accepts-input |
 | `types/scene/wlr_scene.c` | `types/scene/wlr_scene.blood` | converted (core): node tree (tree/buffer/rect), parent walks, damage-on-mutate into DamageRing, painter-order render scissored to damage, plain-radius buffer clipping, raise/destroy; surface/text/shadow node kinds pending their files |
-| `types/scene/xdg_shell.c` | `types/scene/xdg_shell.blood` | pending |
+| `types/scene/xdg_shell.c` | `types/scene/xdg_shell.blood` | converted (sub-agent): xdg surface scene tree, geometry/popup positioning, map sync, hit-test |
 | `types/seat/wlr_seat.c` | `types/seat/wlr_seat.blood` | converted (sub-agent): seat/clients/focus state, serial ringset, capability masks, event records |
 | `types/seat/wlr_seat_keyboard.c` | `types/seat/wlr_seat_keyboard.blood` | converted (sub-agent): kb focus stack, keymap-on-change, focused key forwarding |
 | `types/seat/wlr_seat_pointer.c` | `types/seat/wlr_seat_pointer.blood` | converted (sub-agent): pointer focus/motion/button/axis, grabs, serial validation, cursor requests |
@@ -147,7 +147,7 @@ glue modules are marked `extra`.
 | `types/wlr_gamma_control_v1.c` | `types/wlr_gamma_control_v1.blood` | pending |
 | `types/wlr_idle_inhibit_v1.c` | `types/wlr_idle_inhibit_v1.blood` | converted: inhibitor create/destroy/surface-destroy, global inhibited query |
 | `types/wlr_idle_notify_v1.c` | `types/wlr_idle_notify_v1.blood` | pending |
-| `types/wlr_input_device.c` | `types/wlr_input_device.blood` | pending |
+| `types/wlr_input_device.c` | `types/wlr_input_device.blood` | converted (sub-agent): canonical input device base (seat seam documented) |
 | `types/wlr_input_method_v2.c` | `types/wlr_input_method_v2.blood` | pending |
 | `types/wlr_keyboard.c` | `types/wlr_keyboard.blood` | converted: keyboard over libxkbcommon shim (keymap set/dump/shm fd, key/modifier/led updates, repeat info, keysym pointer helpers) |
 | `types/wlr_keyboard_group.c` | `types/wlr_keyboard_group.blood` | converted: device grouping, key dedupe counting, modifiers/keymap/repeat sync, enter/leave refresh |
@@ -155,33 +155,33 @@ glue modules are marked `extra`.
 | `types/wlr_layer_shell_v1.c` | `types/wlr_layer_shell_v1.blood` | converted (sub-agent): layer state, ack serials, arrange math (exclusive zones, margins, anchors) from scene layer_shell |
 | `types/wlr_linux_dmabuf_v1.c` | `types/wlr_linux_dmabuf_v1.blood` | pending |
 | `types/wlr_linux_drm_syncobj_v1.c` | `types/wlr_linux_drm_syncobj_v1.blood` | pending |
-| `types/wlr_output_layer.c` | `types/wlr_output_layer.blood` | pending |
+| `types/wlr_output_layer.c` | `types/wlr_output_layer.blood` | converted (sub-agent): output layers commit/reorder/damage/feedback records |
 | `types/wlr_output_layout.c` | `types/wlr_output_layout.blood` | converted: reconfigure auto-placement, contains/intersects/output_at/coords/closest_point/get_box/center/adjacent/farthest |
 | `types/wlr_output_management_v1.c` | `types/wlr_output_management_v1.blood` | pending |
 | `types/wlr_output_power_management_v1.c` | `types/wlr_output_power_management_v1.blood` | converted: per-output power objects, mode send on create/commit, set_mode validation + events, failed on destroy |
 | `types/wlr_output_swapchain_manager.c` | `types/wlr_output_swapchain_manager.blood` | pending |
-| `types/wlr_pointer.c` | `types/wlr_pointer.blood` | pending |
+| `types/wlr_pointer.c` | `types/wlr_pointer.blood` | converted (sub-agent): pointer device records, button set dedupe (util/set), finish releases |
 | `types/wlr_pointer_constraints_v1.c` | `types/wlr_pointer_constraints_v1.blood` | converted: locked/confined constraints, synced region+cursor-hint state, effective-region intersect, already-constrained rejection |
 | `types/wlr_pointer_gestures_v1.c` | `types/wlr_pointer_gestures_v1.blood` | converted (sub-agent): swipe/pinch/hold gesture state machines with frame batching |
 | `types/wlr_pointer_warp_v1.c` | `types/wlr_pointer_warp_v1.blood` | pending |
 | `types/wlr_presentation_time.c` | `types/wlr_presentation_time.blood` | converted: feedback pending->current sync on commit, sampled/queued-on-output, presented matching by commit_seq, discarded paths |
 | `types/wlr_primary_selection.c` | `types/wlr_primary_selection.blood` | converted: primary source + per-seat primary selection with serial validation |
 | `types/wlr_primary_selection_v1.c` | `types/wlr_primary_selection_v1.blood` | converted (sub-agent): device-per-seat offers/selection on core primary selection |
-| `types/wlr_region.c` | `types/wlr_region.blood` | pending |
+| `types/wlr_region.c` | `types/wlr_region.blood` | converted (sub-agent): wl_region objects on util/region algebra |
 | `types/wlr_relative_pointer_v1.c` | `types/wlr_relative_pointer_v1.blood` | converted: per-pointer relative objects, pointer destroy cleanup, wl_fixed motion forwarding |
 | `types/wlr_screencopy_v1.c` | `types/wlr_screencopy_v1.blood` | converted (sub-agent): capture frames, damage tracking, shm copy path, ready/failed flow |
 | `types/wlr_security_context_v1.c` | `types/wlr_security_context_v1.blood` | converted (sub-agent): listener fd validation records, set-once fields, commit/nested errors |
 | `types/wlr_server_decoration.c` | `types/wlr_server_decoration.blood` | pending |
 | `types/wlr_session_lock_v1.c` | `types/wlr_session_lock_v1.blood` | converted (sub-agent): lock lifecycle and ordering errors, locked surfaces, ack serials |
-| `types/wlr_shm.c` | `types/wlr_shm.blood` | pending |
+| `types/wlr_shm.c` | `types/wlr_shm.blood` | converted (sub-agent): shm pools/buffers with format/stride/fd validation, resize, release records |
 | `types/wlr_single_pixel_buffer_v1.c` | `types/wlr_single_pixel_buffer_v1.blood` | converted (core): 1x1 ARGB buffer create/try_from; manager global binding pending protocol layer |
 | `types/wlr_subcompositor.c` | `types/wlr_subcompositor.blood` | converted: subsurface placement ordering, sync/desync cache locking, parent-commit unlock/add/map gating, inert destroy |
-| `types/wlr_switch.c` | `types/wlr_switch.blood` | pending |
+| `types/wlr_switch.c` | `types/wlr_switch.blood` | converted (sub-agent): switch device toggle records |
 | `types/wlr_tablet_pad.c` | `types/wlr_tablet_pad.blood` | converted (sub-agent): pad/group device state |
 | `types/wlr_tablet_tool.c` | `types/wlr_tablet_tool.blood` | converted (sub-agent): tablet tool device state + axis/type records |
 | `types/wlr_tearing_control_v1.c` | `types/wlr_tearing_control_v1.blood` | pending |
 | `types/wlr_text_input_v3.c` | `types/wlr_text_input_v3.blood` | converted (sub-agent): pending/current text input state, event queues, feature bits |
-| `types/wlr_touch.c` | `types/wlr_touch.blood` | pending |
+| `types/wlr_touch.c` | `types/wlr_touch.blood` | converted (sub-agent): touch device points, down/up/motion/cancel records |
 | `types/wlr_transient_seat_v1.c` | `types/wlr_transient_seat_v1.blood` | converted (sub-agent): transient seat create/ready/deny/destroy lifecycle |
 | `types/wlr_viewporter.c` | `types/wlr_viewporter.blood` | converted: viewport source/destination validation + client-commit bounds checks on pending surface state |
 | `types/wlr_virtual_keyboard_v1.c` | `types/wlr_virtual_keyboard_v1.blood` | converted (core): keymap gating/validation, key+modifier forwarding (keysym translation pending seat/xkbcommon layer) |

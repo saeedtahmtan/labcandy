@@ -1,0 +1,20 @@
+/// Converted from wlroots `backend/libinput/touch.c`:
+/// touch point translation (slot, surface coords as given
+/// by libinput; seat maps against output transform).
+namespace wlood.backend.libinput.touch
+
+/// (slot, x, y) for down/motion events.
+pub fn translate_point(ev: u64) -> (i32, f64, f64) needs { wlood.util.libinput.Libinput } {
+    (wlood.util.libinput.Libinput.touch_get_slot(ev), wlood.util.libinput.Libinput.touch_get_x(ev), wlood.util.libinput.Libinput.touch_get_y(ev))
+}
+
+/// Slot validity mirroring wlroots touch slot assignment
+/// bounds (libinput slots are non-negative ids).
+pub fn valid_slot(slot: i32) -> bool {
+    slot >= 0 && slot < 16
+}
+
+test "libinput touch: slot validity" {
+    assert valid_slot(0) && valid_slot(15)
+    assert !valid_slot(-1) && !valid_slot(16)
+}

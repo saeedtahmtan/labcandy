@@ -1,0 +1,168 @@
+/// Converted from wlroots `types/scene/drag_icon.c`: a scene
+/// tree per drag icon holding the icon surface's subsurface
+/// tree; on surface commit the surface tree is offset by the
+/// surface's accumulated dx/dy; destroying the drag icon
+/// destroys the scene tree, and destroying the tree frees the
+/// binding.
+///
+/// Adaptations (no wl_signal / pointers in Blood):
+/// - `wlr_drag_icon` becomes `DragIconInfo` carrying only ids
+///   (drag id, icon wl_surface id); the data-device drag state
+///   itself lives in `wlood.types.data_device.wlr_drag` and is
+///   not depended on here.
+/// - Signals become explicit calls: `on_surface_commit`
+///   (with the surface's dx/dy), `on_icon_destroy` (drag icon
+///   destroyed -> scene tree destroyed), `on_tree_destroy`
+///   (tree freed -> binding dropped).
+/// - The icon surface tree is built with
+///   `wlood.types.scene.subsurface_tree.create_tree`, exactly
+///   as C uses `wlr_scene_subsurface_tree_create`.
+namespace wlood.types.scene.drag_icon
+
+pub struct DragIconInfo {
+    pub drag_id: u64,
+    pub surface_id: u64,
+}
+
+pub struct SceneDragIcon {
+    pub tree: u64,
+    pub surface_tree: u64,
+    pub drag_id: u64,
+    pub surface_id: u64,
+    pub alive: bool,
+}
+
+pub struct DragIcons {
+    pub icons: Vec<SceneDragIcon>,
+}
+
+pub fn new_icons() -> DragIcons {
+    DragIcons { icons: std.Vec.new() }
+}
+
+fn live_idx(store: DragIcons, idx: u64) -> bool {
+    idx < store.icons.len() && store.icons[idx].alive
+}
+
+/// wlr_scene_drag_icon_create. On subsurface-tree failure the
+/// icon tree is destroyed again (returns false, no binding kept).
+pub fn create(mut scene: wlood.types.scene.wlr_scene.Scene, mut surf_store: wlood.types.scene.surface.SurfaceStore, mut trees: wlood.types.scene.subsurface_tree.SubsurfaceTrees, mut store: DragIcons, parent: u64, icon: DragIconInfo, surf: wlood.types.wlr_compositor.Surface, surfaces: [wlood.types.wlr_compositor.Surface], subs: [wlood.types.scene.subsurface_tree.SubsurfaceInfo]) -> (bool, u64) {
+    let tree = wlood.types.scene.wlr_scene.add_tree(mut scene, parent, 0, 0)
+    let (ok, surf_tree) = wlood.types.scene.subsurface_tree.create_tree(mut scene, mut surf_store, mut trees, tree, -1, wlood.types.wlr_compositor.clone_surface(surf), surfaces, subs)
+    if !ok {
+        wlood.types.scene.wlr_scene.destroy_node(mut scene, tree)
+        return (false, 0)
+    }
+    let idx = store.icons.len()
+    store.icons.push(SceneDragIcon { tree, surface_tree: surf_tree, drag_id: icon.drag_id, surface_id: icon.surface_id, alive: true })
+    (true, idx)
+}
+
+/// drag_icon_handle_surface_commit: shift the surface tree by
+/// the surface's current dx/dy (accumulated since last commit).
+pub fn on_surface_commit(mut scene: wlood.types.scene.wlr_scene.Scene, surf_store: wlood.types.scene.surface.SurfaceStore, store: DragIcons, trees: wlood.types.scene.subsurface_tree.SubsurfaceTrees, idx: u64, dx: i64, dy: i64) {
+    if !live_idx(store, idx) {
+        return
+    }
+    let node = trees.trees[store.icons[idx].surface_tree].tree_node
+    // tree nodes have no damage rect of their own in the scene
+    // implementation; touch the surface buffer node so both the
+    // old and new footprints are damaged (C propagates damage
+    // from the moved tree to its buffer children)
+    let entry = trees.trees[store.icons[idx].surface_tree].scene_surface
+    let buf_node = surf_store.items[entry].node
+    wlood.types.scene.wlr_scene.touch_node(mut scene, buf_node)
+    let nx = scene.nodes[node].x + dx
+    let ny = scene.nodes[node].y + dy
+    wlood.types.scene.wlr_scene.set_position(mut scene, node, nx, ny)
+    wlood.types.scene.wlr_scene.touch_node(mut scene, buf_node)
+}
+
+/// drag_icon_handle_destroy: the drag icon went away, so the
+/// scene tree is destroyed (which frees the binding).
+pub fn on_icon_destroy(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: DragIcons, idx: u64) {
+    if !live_idx(store, idx) {
+        return
+    }
+    let tree = store.icons[idx].tree
+    wlood.types.scene.wlr_scene.destroy_node(mut scene, tree)
+    store.icons[idx].alive = false
+}
+
+/// drag_icon_handle_tree_destroy: binding freed.
+pub fn on_tree_destroy(mut store: DragIcons, idx: u64) {
+    if idx < store.icons.len() {
+        store.icons[idx].alive = false
+    }
+}
+
+/// Destroy via the scene tree (compositor-initiated).
+pub fn destroy_tree(mut scene: wlood.types.scene.wlr_scene.Scene, mut store: DragIcons, idx: u64) {
+    if !live_idx(store, idx) {
+        return
+    }
+    let tree = store.icons[idx].tree
+    wlood.types.scene.wlr_scene.destroy_node(mut scene, tree)
+    store.icons[idx].alive = false
+}
+
+pub fn tree_of(store: DragIcons, idx: u64) -> u64 {
+    if live_idx(store, idx) {
+        return store.icons[idx].tree
+    }
+    0
+}
+
+pub fn is_alive(store: DragIcons, idx: u64) -> bool {
+    live_idx(store, idx)
+}
+
+fn mk_surf(id: u64, texel: u32, w: i64, h: i64) -> wlood.types.wlr_compositor.Surface needs { std.os.Libc } {
+    let s = wlood.types.wlr_compositor.new_surface(id)
+    let data: Vec<u8> = std.Vec.new()
+    let npix = (w * h).to_u64()
+    let i = 0u64
+    while i < npix {
+        std.Vec.push_byte(mut data, texel.to_u8())
+        std.Vec.push_byte(mut data, (texel >> 8).to_u8())
+        std.Vec.push_byte(mut data, (texel >> 16).to_u8())
+        std.Vec.push_byte(mut data, (texel >> 24).to_u8())
+        i = i + 1
+    }
+    let buf = wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.Shm, w, h, wlood.render.drm_fourcc.ARGB8888, w * 4, move data)
+    wlood.types.wlr_compositor.attach_buffer(mut s, move buf)
+    let (ok, _, _, _) = wlood.types.wlr_compositor.commit(mut s)
+    assert ok
+    s
+}
+
+test "drag icon: tree built under parent, commit shifts by dx/dy, destroy cascades" {
+    provide { std.os.Libc } {
+        let scene = wlood.types.scene.wlr_scene.create_scene(0xff000000u32)
+        let surf_store = wlood.types.scene.surface.new_store()
+        let trees = wlood.types.scene.subsurface_tree.new_trees()
+        let store = new_icons()
+        let surf = mk_surf(5, 0xff00ff00u32, 10, 10)
+        let surfaces: Vec<wlood.types.wlr_compositor.Surface> = std.Vec.new()
+        surfaces.push(wlood.types.wlr_compositor.clone_surface(surf))
+        let subs: Vec<wlood.types.scene.subsurface_tree.SubsurfaceInfo> = std.Vec.new()
+        let (ok, idx) = create(mut scene, mut surf_store, mut trees, mut store, scene.root, DragIconInfo { drag_id: 3, surface_id: 5 }, surf, surfaces.view_of(), subs.view_of())
+        assert ok && is_alive(store, idx)
+        let tree = tree_of(store, idx)
+        assert scene.nodes[tree].parent == scene.root.to_i64()
+        let f = wlood.types.scene.wlr_scene.new_frame(40, 40, 0xff000000u32)
+        let _ = wlood.types.scene.wlr_scene.render(mut scene, mut f)
+        assert f.pixels[(2u64 * 40 + 2)] == 0xff00ff00u32
+        // surface commit with dx=5, dy=7 shifts the surface tree
+        on_surface_commit(mut scene, surf_store, store, trees, idx, 5, 7)
+        let _ = wlood.types.scene.wlr_scene.render(mut scene, mut f)
+        assert f.pixels[(8u64 * 40 + 6)] == 0xff00ff00u32
+        assert f.pixels[(2u64 * 40 + 2)] == 0xff000000u32
+        // drag icon destroyed -> scene tree destroyed, binding dead
+        on_icon_destroy(mut scene, mut store, idx)
+        assert !is_alive(store, idx)
+        assert scene.nodes[tree].destroyed
+        let _ = wlood.types.scene.wlr_scene.render(mut scene, mut f)
+        assert f.pixels[(8u64 * 40 + 6)] == 0xff000000u32
+    }
+}

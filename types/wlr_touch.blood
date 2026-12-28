@@ -1,0 +1,239 @@
+/// Converted from wlroots `types/wlr_touch.c` (+
+/// `include/wlr/types/wlr_touch.h`): the touch device
+/// abstraction used by backends — base input device, output
+/// name, physical size, and the down/up/motion/cancel/frame
+/// event records. wl_signal emissions become returned event
+/// records here (callers dispatch them).
+///
+/// Adaptations (no C pointers / wl_signal in Blood):
+/// - `struct wlr_touch*` -> the `Touch` record carrying a
+///   `wlood.types.wlr_input_device.InputDevice` base (by
+///   value, not container_of); `from_input_device` checks the
+///   base kind and returns ok=false instead of asserting.
+/// - `wlr_touch_impl` vtable -> `impl_id` u64.
+/// - `events.*` signals -> the `*Event` records below plus
+///   `notify_*` helpers that maintain the active point
+///   (slot) list and return the event for dispatch. Point
+///   tracking mirrors the C backend contract: down adds a
+///   point, motion updates it, up/cancel removes it.
+/// - `output_name` NULL -> "".
+namespace wlood.types.wlr_touch
+
+@derive(Copy)
+pub struct DownEvent {
+    pub touch_id_device: u64,
+    pub time_msec: u32,
+    pub touch_id: i32,
+    /// 0..1 fractions of the touch surface.
+    pub x: f64,
+    pub y: f64,
+}
+
+@derive(Copy)
+pub struct UpEvent {
+    pub touch_id_device: u64,
+    pub time_msec: u32,
+    pub touch_id: i32,
+}
+
+@derive(Copy)
+pub struct MotionEvent {
+    pub touch_id_device: u64,
+    pub time_msec: u32,
+    pub touch_id: i32,
+    pub x: f64,
+    pub y: f64,
+}
+
+@derive(Copy)
+pub struct CancelEvent {
+    pub touch_id_device: u64,
+    pub time_msec: u32,
+    pub touch_id: i32,
+}
+
+/// One active contact point (slot).
+@derive(Copy)
+pub struct Point {
+    pub touch_id: i32,
+    pub x: f64,
+    pub y: f64,
+}
+
+pub struct Touch {
+    pub base: wlood.types.wlr_input_device.InputDevice,
+    pub impl_id: u64,
+    pub output_name: str,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    /// Active contact points, in down order.
+    pub points: Vec<Point>,
+    pub data_id: u64,
+}
+
+pub fn clone_touch(t: Touch) -> Touch {
+    Touch {
+        base: wlood.types.wlr_input_device.InputDevice {
+            id: t.base.id, kind: t.base.kind, name: t.base.name.clone(),
+            vendor: t.base.vendor, product: t.base.product,
+            data_id: t.base.data_id, finished: t.base.finished, impl_id: t.base.impl_id,
+        },
+        impl_id: t.impl_id, output_name: t.output_name.clone(),
+        width_mm: t.width_mm, height_mm: t.height_mm,
+        points: t.points.clone(), data_id: t.data_id,
+    }
+}
+
+/// wlr_touch_init.
+pub fn init_touch(id: u64, impl_id: u64, name: str) -> Touch {
+    Touch {
+        base: wlood.types.wlr_input_device.init_device(id, wlood.types.wlr_input_device.DeviceKind.Touch, name.clone()),
+        impl_id, output_name: "".clone(), width_mm: 0.0, height_mm: 0.0,
+        points: std.Vec.new(), data_id: 0,
+    }
+}
+
+/// wlr_touch_init with a physical size in mm.
+pub fn init_touch_sized(id: u64, impl_id: u64, name: str, width_mm: f64, height_mm: f64) -> Touch {
+    let t = init_touch(id, impl_id, name.clone())
+    t.width_mm = width_mm
+    t.height_mm = height_mm
+    t
+}
+
+/// wlr_touch_from_input_device: ok=false when the base
+/// device is not a touch device (C asserts).
+pub fn from_input_device(dev: wlood.types.wlr_input_device.InputDevice) -> bool {
+    dev.kind is .Touch
+}
+
+fn find_point(t: Touch, touch_id: i32) -> i64 {
+    let i = 0u64
+    while i < t.points.len() {
+        if t.points[i].touch_id == touch_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// events.down: register (or update) a contact point.
+pub fn notify_down(mut t: Touch, ev: DownEvent) -> DownEvent {
+    let idx = find_point(t, ev.touch_id)
+    if idx >= 0 {
+        let u = idx.to_u64()
+        t.points[u].x = ev.x
+        t.points[u].y = ev.y
+    } else {
+        t.points.push(Point { touch_id: ev.touch_id, x: ev.x, y: ev.y })
+    }
+    DownEvent {
+        touch_id_device: t.base.id, time_msec: ev.time_msec,
+        touch_id: ev.touch_id, x: ev.x, y: ev.y,
+    }
+}
+
+/// events.motion: update a known point; unknown ids are
+/// still reported (backend contract) but not registered.
+pub fn notify_motion(mut t: Touch, ev: MotionEvent) -> MotionEvent {
+    let idx = find_point(t, ev.touch_id)
+    if idx >= 0 {
+        let u = idx.to_u64()
+        t.points[u].x = ev.x
+        t.points[u].y = ev.y
+    }
+    MotionEvent {
+        touch_id_device: t.base.id, time_msec: ev.time_msec,
+        touch_id: ev.touch_id, x: ev.x, y: ev.y,
+    }
+}
+
+fn remove_point(mut t: Touch, touch_id: i32) {
+    let idx = find_point(t, touch_id)
+    if idx < 0 {
+        return
+    }
+    let u = idx.to_u64()
+    let n = t.points.len()
+    let i = u
+    while i + 1 < n {
+        t.points[i] = t.points[i + 1]
+        i = i + 1
+    }
+    let _gone = t.points.pop() ?? Point { touch_id: 0, x: 0.0, y: 0.0 }
+}
+
+/// events.up: drop the contact point.
+pub fn notify_up(mut t: Touch, ev: UpEvent) -> UpEvent {
+    remove_point(mut t, ev.touch_id)
+    UpEvent { touch_id_device: t.base.id, time_msec: ev.time_msec, touch_id: ev.touch_id }
+}
+
+/// events.cancel: drop the contact point (gesture cancelled).
+pub fn notify_cancel(mut t: Touch, ev: CancelEvent) -> CancelEvent {
+    remove_point(mut t, ev.touch_id)
+    CancelEvent { touch_id_device: t.base.id, time_msec: ev.time_msec, touch_id: ev.touch_id }
+}
+
+/// events.frame: no payload (wl_touch.frame); restamps nothing,
+/// returned for parity with the C signal.
+pub fn notify_frame(t: Touch) -> u64 {
+    t.base.id
+}
+
+/// wlr_touch_finish: finish the base device, free the output
+/// name, forget all points. Returns the cancelled ids so the
+/// caller can synthesize cancel events for live points.
+pub fn finish(mut t: Touch) -> Vec<i32> {
+    let ids: Vec<i32> = std.Vec.new()
+    for pt in t.points.view_of() {
+        ids.push(pt.touch_id)
+    }
+    t.points = std.Vec.new()
+    t.output_name = "".clone()
+    let _done = wlood.types.wlr_input_device.finish(mut t.base)
+    ids
+}
+
+pub fn point_count(t: Touch) -> u64 {
+    t.points.len()
+}
+
+pub fn get_point(t: Touch, touch_id: i32) -> (bool, Point) {
+    let idx = find_point(t, touch_id)
+    if idx < 0 {
+        return (false, Point { touch_id: 0, x: 0.0, y: 0.0 })
+    }
+    let p = t.points[idx.to_u64()]
+    (true, p)
+}
+
+test "touch: init, points lifecycle, finish cancels live points" {
+    let t = init_touch_sized(3, 0, "ts", 90.0, 160.0)
+    assert (t.base.kind is .Touch) && t.width_mm == 90.0
+    assert from_input_device(t.base)
+    let ptr = wlood.types.wlr_input_device.init_device(4, wlood.types.wlr_input_device.DeviceKind.Pointer, "p")
+    assert !from_input_device(ptr)
+    let _d1 = notify_down(mut t, DownEvent { touch_id_device: 3, time_msec: 1, touch_id: 0, x: 0.1, y: 0.2 })
+    let _d2 = notify_down(mut t, DownEvent { touch_id_device: 3, time_msec: 2, touch_id: 1, x: 0.5, y: 0.5 })
+    assert point_count(t) == 2
+    let _m = notify_motion(mut t, MotionEvent { touch_id_device: 3, time_msec: 3, touch_id: 0, x: 0.3, y: 0.4 })
+    let (ok, pt) = get_point(t, 0)
+    assert ok && pt.x == 0.3 && pt.y == 0.4
+    // re-down of the same id updates in place
+    let _d3 = notify_down(mut t, DownEvent { touch_id_device: 3, time_msec: 4, touch_id: 0, x: 0.9, y: 0.9 })
+    assert point_count(t) == 2
+    let (_ok2, pt2) = get_point(t, 0)
+    assert pt2.x == 0.9
+    let _u = notify_up(mut t, UpEvent { touch_id_device: 3, time_msec: 5, touch_id: 0 })
+    assert point_count(t) == 1
+    let (ok3, _p3) = get_point(t, 0)
+    assert !ok3
+    let _c = notify_cancel(mut t, CancelEvent { touch_id_device: 3, time_msec: 6, touch_id: 99 })
+    assert point_count(t) == 1
+    assert notify_frame(t) == 3
+    let cancelled = finish(mut t)
+    assert cancelled.len() == 1 && cancelled[0] == 1
+    assert t.base.finished && point_count(t) == 0
+}

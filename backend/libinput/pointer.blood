@@ -1,0 +1,33 @@
+/// Converted from wlroots `backend/libinput/pointer.c`:
+/// pointer motion (relative + absolute), button, axis
+/// translation. Axis enum values mirror libinput:
+/// vertical=0, horizontal=1. Button state: released=0,
+/// pressed=1 (libinput_pointer_button_state).
+namespace wlood.backend.libinput.pointer
+
+pub const AXIS_VERTICAL: u32 = 0
+pub const AXIS_HORIZONTAL: u32 = 1
+
+pub const BUTTON_RELEASED: u32 = 0
+pub const BUTTON_PRESSED: u32 = 1
+
+pub fn translate_motion(ev: u64) -> (f64, f64) needs { wlood.util.libinput.Libinput } {
+    (wlood.util.libinput.Libinput.pointer_get_dx(ev), wlood.util.libinput.Libinput.pointer_get_dy(ev))
+}
+
+pub fn translate_absolute(ev: u64) -> (f64, f64) needs { wlood.util.libinput.Libinput } {
+    (wlood.util.libinput.Libinput.pointer_get_absolute_x(ev), wlood.util.libinput.Libinput.pointer_get_absolute_y(ev))
+}
+
+pub fn translate_button(ev: u64) -> (u32, u32) needs { wlood.util.libinput.Libinput } {
+    (wlood.util.libinput.Libinput.pointer_get_button(ev), wlood.util.libinput.Libinput.pointer_get_button_state(ev))
+}
+
+pub fn translate_axis(ev: u64) -> (u32, f64) needs { wlood.util.libinput.Libinput } {
+    (wlood.util.libinput.Libinput.pointer_get_axis(ev), wlood.util.libinput.Libinput.pointer_get_axis_value(ev))
+}
+
+test "libinput pointer: axis/button constants" {
+    assert AXIS_VERTICAL == 0 && AXIS_HORIZONTAL == 1
+    assert BUTTON_PRESSED == 1 && BUTTON_RELEASED == 0
+}

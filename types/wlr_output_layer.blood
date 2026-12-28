@@ -1,0 +1,407 @@
+/// Converted from wlroots `types/wlr_output_layer.c`
+/// (+ `include/wlr/types/wlr_output_layer.h` state/feedback structs
+/// and the layer commit ordering in `types/output/output.c`):
+/// output layer objects created against an output, destroyed
+/// with their link removed, plus the layer-state commit records
+/// a compositor supplies per output test/commit.
+///
+/// Adaptations (no wl_list / wl_signal / addons in Blood):
+/// - Layers live in an `OutputLayers` manager keyed by output
+///   name; creation inserts at the head of that output's list
+///   (C `wl_list_insert(&output->layers, ...)`), and a commit
+///   reorders layers to the supplied state order (C: remove +
+///   insert at tail, in state order).
+/// - `events.feedback` becomes explicit listener tokens plus
+///   returned `FeedbackEvent` records; destroying a layer with
+///   feedback listeners still attached fails (the C assert)
+///   instead of aborting.
+/// - `wlr_output_layer_state` becomes `LayerState` (buffer by id
+///   + owned copy, src/dst boxes, optional damage, `accepted`
+///   filled in by test/commit). The C struct has no transform
+///   or opacity field — output transform belongs to the output
+///   state — so `transform` here is an output-transform snapshot
+///   carried for backend convenience and is NOT part of the C
+///   layer state; nothing in the commit path consumes it.
+/// - Damage accumulation is modelled explicitly: a buffer
+///   change damages the whole new buffer when no damage region
+///   is supplied, otherwise the supplied region plus (on a
+///   same-buffer commit) the accumulated region since the last
+///   commit. This mirrors how compositors build layer damage
+///   in buffer-local coordinates; the C file only stores boxes.
+namespace wlood.types.wlr_output_layer
+
+pub struct OutputLayer {
+    pub id: u64,
+    pub output_name: str,
+    pub has_buffer: bool,
+    pub buffer: wlood.types.buffer.buffer.Buffer,
+    pub src_box: wlood.util.box.FBox,
+    pub dst_box: wlood.util.box.Box,
+    pub damage_since_commit: wlood.util.region.Region,
+    pub has_damage_since_commit: bool,
+    pub accepted: bool,
+    pub destroyed: bool,
+    pub feedback_listeners: Vec<u64>,
+    pub data: u64,
+}
+
+/// `struct wlr_output_layer_state`.
+pub struct LayerState {
+    pub layer_id: u64,
+    pub has_buffer: bool,
+    pub buffer: wlood.types.buffer.buffer.Buffer,
+    pub src_box: wlood.util.box.FBox,
+    pub dst_box: wlood.util.box.Box,
+    /// NULL damage in C = damage the whole buffer.
+    pub has_damage: bool,
+    pub damage: wlood.util.region.Region,
+    pub accepted: bool,
+    pub transform: i64,
+}
+
+pub fn empty_buffer() -> wlood.types.buffer.buffer.Buffer {
+    wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.Shm, 0, 0, 0, 0, std.Vec.new())
+}
+
+pub fn default_layer_state(layer_id: u64) -> LayerState {
+    LayerState {
+        layer_id, has_buffer: false, buffer: empty_buffer(),
+        src_box: wlood.util.box.FBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+        dst_box: wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 },
+        has_damage: false, damage: wlood.util.region.new_region(),
+        accepted: false, transform: 0,
+    }
+}
+
+/// `struct wlr_output_layer_feedback_event`.
+pub struct FeedbackEvent {
+    pub layer_id: u64,
+    pub target_device: u64,
+    pub has_formats: bool,
+    pub formats: wlood.render.drm_format_set.DrmFormatSet,
+}
+
+/// One applied layer state, returned by a test/commit.
+pub struct CommitRecord {
+    pub layer_id: u64,
+    pub has_buffer: bool,
+    pub buffer_id: u64,
+    pub src_box: wlood.util.box.FBox,
+    pub dst_box: wlood.util.box.Box,
+    pub damage: wlood.util.region.Region,
+    pub accepted: bool,
+    pub transform: i64,
+}
+
+pub struct OutputLayers {
+    pub layers: Vec<OutputLayer>,
+    pub next_id: u64,
+    pub next_listener: u64,
+}
+
+pub fn new_layers() -> OutputLayers {
+    OutputLayers { layers: std.Vec.new(), next_id: 1, next_listener: 1 }
+}
+
+fn empty_format_set() -> wlood.render.drm_format_set.DrmFormatSet {
+    wlood.render.drm_format_set.new_set()
+}
+
+fn find_index(mgr: OutputLayers, layer_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.layers.len() {
+        if mgr.layers[i].id == layer_id && !mgr.layers[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// Layer ids for one output, in current list order.
+pub fn layer_ids_for_output(mgr: OutputLayers, output_name: str) -> Vec<u64> {
+    let out: Vec<u64> = std.Vec.new()
+    for l in mgr.layers.view_of() {
+        if !l.destroyed && l.output_name == output_name {
+            out.push(l.id)
+        }
+    }
+    out
+}
+
+fn count_for_output(mgr: OutputLayers, output_name: str) -> u64 {
+    let n = 0u64
+    for l in mgr.layers.view_of() {
+        if !l.destroyed && l.output_name == output_name {
+            n = n + 1
+        }
+    }
+    n
+}
+
+
+pub fn clone_layer(l: OutputLayer) -> OutputLayer {
+    OutputLayer {
+        id: l.id, output_name: l.output_name.clone(), has_buffer: l.has_buffer,
+        buffer: wlood.types.wlr_compositor.clone_buffer(l.buffer),
+        src_box: l.src_box, dst_box: l.dst_box,
+        damage_since_commit: wlood.util.region.Region { rects: l.damage_since_commit.rects.clone() },
+        has_damage_since_commit: l.has_damage_since_commit, accepted: l.accepted,
+        destroyed: l.destroyed, feedback_listeners: l.feedback_listeners.clone(), data: l.data,
+    }
+}
+
+/// Insert at the front of the output's list (C wl_list_insert
+/// at head). Returns the new layer id (0 on failure, never in
+/// practice here — allocation cannot fail in this model).
+pub fn create_layer(mut mgr: OutputLayers, output_name: str) -> u64 {
+    let id = mgr.next_id
+    mgr.next_id = mgr.next_id + 1
+    let layer = OutputLayer {
+        id, output_name: output_name.clone(), has_buffer: false, buffer: empty_buffer(),
+        src_box: wlood.util.box.FBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+        dst_box: wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 },
+        damage_since_commit: wlood.util.region.new_region(), has_damage_since_commit: false,
+        accepted: false, destroyed: false,
+        feedback_listeners: std.Vec.new(), data: 0,
+    }
+    // head insertion within this output's subsequence: rebuild
+    // with the new layer just before the first live layer of
+    // this output (or at the end when there is none)
+    let at = mgr.layers.len()
+    let i = 0u64
+    while i < mgr.layers.len() {
+        if mgr.layers[i].output_name == output_name && !mgr.layers[i].destroyed {
+            at = i
+            break
+        }
+        i = i + 1
+    }
+    let rebuilt: Vec<OutputLayer> = std.Vec.new()
+    let j = 0u64
+    while j < mgr.layers.len() {
+        if j == at {
+            rebuilt.push(clone_layer(layer))
+        }
+        rebuilt.push(clone_layer(mgr.layers[j]))
+        j = j + 1
+    }
+    if at >= mgr.layers.len() {
+        rebuilt.push(layer)
+    }
+    mgr.layers = rebuilt
+    id
+}
+
+/// wlr_output_layer_destroy: refuses (false) while feedback
+/// listeners remain (C assert), else unlinks and destroys.
+pub fn destroy_layer(mut mgr: OutputLayers, layer_id: u64) -> bool {
+    let idx = find_index(mgr, layer_id)
+    if idx < 0 {
+        return false
+    }
+    let i = idx.to_u64()
+    if mgr.layers[i].feedback_listeners.len() > 0 {
+        return false
+    }
+    mgr.layers[i].destroyed = true
+    mgr.layers[i].has_buffer = false
+    mgr.layers[i].buffer = empty_buffer()
+    mgr.layers[i].damage_since_commit = wlood.util.region.new_region()
+    mgr.layers[i].has_damage_since_commit = false
+    true
+}
+
+pub fn add_feedback_listener(mut mgr: OutputLayers, layer_id: u64) -> u64 {
+    let idx = find_index(mgr, layer_id)
+    if idx < 0 {
+        return 0
+    }
+    let token = mgr.next_listener
+    mgr.next_listener = mgr.next_listener + 1
+    mgr.layers[idx.to_u64()].feedback_listeners.push(token)
+    token
+}
+
+pub fn remove_feedback_listener(mut mgr: OutputLayers, layer_id: u64, token: u64) -> bool {
+    let idx = find_index(mgr, layer_id)
+    if idx < 0 {
+        return false
+    }
+    let i = idx.to_u64()
+    let kept: Vec<u64> = std.Vec.new()
+    let found = false
+    for t in mgr.layers[i].feedback_listeners.view_of() {
+        if t == token {
+            found = true
+        } else {
+            kept.push(t)
+        }
+    }
+    mgr.layers[i].feedback_listeners = kept
+    found
+}
+
+/// Accumulate this state's damage into the layer and return
+/// the effective buffer-local damage for the commit record.
+fn accumulate_damage(mut mgr: OutputLayers, idx: u64, st: LayerState) -> wlood.util.region.Region {
+    let layer = mgr.layers[idx]
+    let buffer_changed = layer.has_buffer != st.has_buffer || (st.has_buffer && layer.buffer.id != st.buffer.id)
+    let eff = wlood.util.region.new_region()
+    if buffer_changed {
+        if !st.has_damage {
+            if st.has_buffer {
+                eff = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 0, y0: 0, x1: st.buffer.width, y1: st.buffer.height })
+            }
+        } else {
+            eff = wlood.util.region.normalize(st.damage.rects.clone())
+        }
+    } else {
+        if st.has_damage {
+            eff = wlood.util.region.normalize(st.damage.rects.clone())
+        }
+        if layer.has_damage_since_commit {
+            eff = wlood.util.region.union(eff, wlood.util.region.Region { rects: layer.damage_since_commit.rects.clone() })
+        }
+    }
+    mgr.layers[idx].damage_since_commit = wlood.util.region.Region { rects: eff.rects.clone() }
+    mgr.layers[idx].has_damage_since_commit = eff.rects.len() > 0
+    eff
+}
+
+/// wlr_output_test_state/commit_state layer handling: all of
+/// the output's layers must be specified exactly once (C logs
+/// and fails otherwise). On success layers are reordered to
+/// state order, src/dst boxes stored, damage accumulated, and
+/// `accepted` taken from `accepted_flags` (backend verdict,
+/// parallel to states; missing entries = rejected). Committed
+/// damage is consumed: the next commit starts accumulating
+/// from the region returned here until the following commit.
+pub fn commit_layer_states(mut mgr: OutputLayers, output_name: str, states: [LayerState], accepted_flags: [bool]) -> (bool, Vec<CommitRecord>) {
+    let records: Vec<CommitRecord> = std.Vec.new()
+    if states.len() != count_for_output(mgr, output_name) {
+        return (false, records)
+    }
+    // every state must name a live layer of this output, once
+    let s = 0u64
+    while s < states.len() {
+        let li = find_index(mgr, states[s].layer_id)
+        if li < 0 || mgr.layers[li.to_u64()].output_name != output_name {
+            return (false, records)
+        }
+        let dup = 0u64
+        while dup < s {
+            if states[dup].layer_id == states[s].layer_id {
+                return (false, records)
+            }
+            dup = dup + 1
+        }
+        s = s + 1
+    }
+    // reorder: this output's layers in state order, other
+    // outputs keep their relative positions after them is not
+    // modelled — the list is rebuilt as [states..., rest...].
+    let reordered: Vec<OutputLayer> = std.Vec.new()
+    let t = 0u64
+    while t < states.len() {
+        let li = find_index(mgr, states[t].layer_id).to_u64()
+        reordered.push(clone_layer(mgr.layers[li]))
+        t = t + 1
+    }
+    let rest = 0u64
+    while rest < mgr.layers.len() {
+        if mgr.layers[rest].output_name != output_name || mgr.layers[rest].destroyed {
+            reordered.push(clone_layer(mgr.layers[rest]))
+        }
+        rest = rest + 1
+    }
+    mgr.layers = reordered
+    let t2 = 0u64
+    while t2 < states.len() {
+        let st = states[t2]
+        let idx = t2
+        let accepted = if accepted_flags.len() > idx { accepted_flags[idx] } else { false }
+        let eff = accumulate_damage(mut mgr, idx, st)
+        mgr.layers[idx].has_buffer = st.has_buffer
+        mgr.layers[idx].buffer = if st.has_buffer { wlood.types.wlr_compositor.clone_buffer(st.buffer) } else { empty_buffer() }
+        mgr.layers[idx].src_box = st.src_box
+        mgr.layers[idx].dst_box = st.dst_box
+        mgr.layers[idx].accepted = accepted
+        records.push(CommitRecord {
+            layer_id: st.layer_id, has_buffer: st.has_buffer,
+            buffer_id: if st.has_buffer { st.buffer.id } else { 0 },
+            src_box: st.src_box, dst_box: st.dst_box,
+            damage: wlood.util.region.Region { rects: eff.rects.clone() },
+            accepted, transform: st.transform,
+        })
+        // consume damage for the next commit round
+        mgr.layers[idx].damage_since_commit = wlood.util.region.new_region()
+        mgr.layers[idx].has_damage_since_commit = false
+        t2 = t2 + 1
+    }
+    (true, records)
+}
+
+/// Emit feedback (only meaningful with listeners attached;
+/// the record is returned either way for the caller/backend).
+pub fn emit_feedback(mgr: OutputLayers, layer_id: u64, target_device: u64, has_formats: bool, move formats: wlood.render.drm_format_set.DrmFormatSet) -> (bool, FeedbackEvent) {
+    let idx = find_index(mgr, layer_id)
+    if idx < 0 {
+        return (false, FeedbackEvent { layer_id, target_device: 0, has_formats: false, formats: empty_format_set() })
+    }
+    let has_listeners = mgr.layers[idx.to_u64()].feedback_listeners.len() > 0
+    (has_listeners, FeedbackEvent { layer_id, target_device, has_formats, formats })
+}
+
+/// Accumulated (not yet committed) damage for a layer.
+pub fn pending_damage(mgr: OutputLayers, layer_id: u64) -> wlood.util.region.Region {
+    let idx = find_index(mgr, layer_id)
+    if idx < 0 {
+        return wlood.util.region.new_region()
+    }
+    wlood.util.region.Region { rects: mgr.layers[idx.to_u64()].damage_since_commit.rects.clone() }
+}
+
+test "output layer: create head-insert, commit reorders, damage on buffer change" {
+    let mgr = new_layers()
+    let a = create_layer(mut mgr, "DP-1")
+    let b = create_layer(mut mgr, "DP-1")
+    assert a != b && a != 0
+    // head insertion: newest first
+    let ids = layer_ids_for_output(mgr, "DP-1")
+    assert ids[0] == b && ids[1] == a
+    // incomplete state (one of two layers) is rejected
+    let only: Vec<LayerState> = std.Vec.new()
+    only.push(default_layer_state(a))
+    let flags1: Vec<bool> = std.Vec.new()
+    flags1.push(true)
+    let (ok0, _) = commit_layer_states(mut mgr, "DP-1", only.view_of(), flags1.view_of())
+    assert !ok0
+    // commit in a,b order with a buffer on a, no damage -> whole buffer
+    let buf = wlood.types.buffer.buffer.init_buffer(7, wlood.types.buffer.buffer.BufferKind.Shm, 100, 50, wlood.render.drm_fourcc.XRGB8888, 400, std.Vec.new())
+    let sa = default_layer_state(a)
+    sa.has_buffer = true
+    sa.buffer = buf
+    sa.dst_box = wlood.util.box.Box { x: 0, y: 0, width: 1920, height: 1080 }
+    let sb = default_layer_state(b)
+    let states: Vec<LayerState> = std.Vec.new()
+    states.push(sa)
+    states.push(sb)
+    let flags: Vec<bool> = std.Vec.new()
+    flags.push(true)
+    flags.push(false)
+    let (ok, records) = commit_layer_states(mut mgr, "DP-1", states.view_of(), flags.view_of())
+    assert ok && records.len() == 2
+    assert records[0].layer_id == a && records[0].accepted && records[0].buffer_id == 7
+    let ext = wlood.util.region.extents(records[0].damage)
+    assert ext.x1 == 100 && ext.y1 == 50
+    let ids2 = layer_ids_for_output(mgr, "DP-1")
+    assert ids2[0] == a && ids2[1] == b
+    // feedback listener blocks destroy until removed
+    let tok = add_feedback_listener(mut mgr, a)
+    assert tok != 0
+    assert !destroy_layer(mut mgr, a)
+    assert remove_feedback_listener(mut mgr, a, tok)
+    assert destroy_layer(mut mgr, a)
+    assert layer_ids_for_output(mgr, "DP-1").len() == 1
+}

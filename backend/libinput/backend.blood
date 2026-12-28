@@ -1,0 +1,232 @@
+/// Converted from wlroots `backend/libinput/backend.c` and
+/// `backend/libinput/events.c` (core): libinput context from
+/// session (udev context when available), device add/remove
+/// tracking, dispatch loop routing events by type to the
+/// per-device-kind translators. Events become records for
+/// the seat layer (seat modules consume them directly).
+namespace wlood.backend.libinput.backend
+
+/// libinput device capability values.
+pub const CAP_KEYBOARD: i32 = 0
+pub const CAP_POINTER: i32 = 1
+pub const CAP_TOUCH: i32 = 2
+pub const CAP_TABLET_TOOL: i32 = 3
+pub const CAP_TABLET_PAD: i32 = 4
+pub const CAP_SWITCH: i32 = 5
+
+/// libinput_event_type values (subset used here).
+pub const EV_DEVICE_ADDED: i32 = 0
+pub const EV_DEVICE_REMOVED: i32 = 1
+pub const EV_KEYBOARD_KEY: i32 = 2
+pub const EV_POINTER_BUTTON: i32 = 3
+pub const EV_POINTER_AXIS: i32 = 4
+pub const EV_POINTER_MOTION: i32 = 5
+pub const EV_POINTER_MOTION_ABSOLUTE: i32 = 6
+pub const EV_TOUCH_DOWN: i32 = 7
+pub const EV_TOUCH_UP: i32 = 8
+pub const EV_TOUCH_MOTION: i32 = 9
+pub const EV_TOUCH_FRAME: i32 = 10
+pub const EV_TOUCH_CANCEL: i32 = 11
+pub const EV_TABLET_TOOL_AXIS: i32 = 12
+pub const EV_TABLET_TOOL_PROXIMITY_IN: i32 = 13
+pub const EV_TABLET_TOOL_PROXIMITY_OUT: i32 = 14
+pub const EV_TABLET_TOOL_TIP: i32 = 15
+pub const EV_TABLET_TOOL_BUTTON: i32 = 16
+pub const EV_TABLET_PAD_BUTTON: i32 = 17
+pub const EV_TABLET_PAD_STRIP: i32 = 18
+pub const EV_TABLET_PAD_RING: i32 = 19
+pub const EV_SWITCH_TOGGLE: i32 = 20
+
+pub struct LibinputDevice {
+    pub id: u64,
+    pub handle: u64,
+    pub name: str,
+    pub has_keyboard: bool,
+    pub has_pointer: bool,
+    pub has_touch: bool,
+    pub has_tablet_tool: bool,
+    pub has_tablet_pad: bool,
+    pub has_switch: bool,
+}
+
+pub struct LibinputBackend {
+    pub ctx: u64,
+    pub fd: i32,
+    pub devices: Vec<LibinputDevice>,
+    pub next_device_id: u64,
+    pub started: bool,
+}
+
+/// Normalized input record emitted by dispatch (seat layer
+/// consumes these; fields unused per-kind stay zero).
+pub struct LibinputEvent {
+    pub kind: i32,
+    pub device_id: u64,
+    pub time_ms: u32,
+    pub dx: f64,
+    pub dy: f64,
+    pub abs_x: f64,
+    pub abs_y: f64,
+    pub button: u32,
+    pub button_state: u32,
+    pub axis: u32,
+    pub axis_value: f64,
+    pub keycode: u32,
+    pub key_state: u32,
+    pub slot: i32,
+    pub pressure: f64,
+    pub distance: f64,
+    pub tilt_x: f64,
+    pub tilt_y: f64,
+    pub rotation: f64,
+    pub slider: f64,
+    pub switch_state: u32,
+}
+
+pub fn blank_event(kind: i32, device_id: u64) -> LibinputEvent {
+    LibinputEvent {
+        kind, device_id, time_ms: 0, dx: 0.0, dy: 0.0, abs_x: 0.0, abs_y: 0.0,
+        button: 0, button_state: 0, axis: 0, axis_value: 0.0,
+        keycode: 0, key_state: 0, slot: 0,
+        pressure: 0.0, distance: 0.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, slider: 0.0,
+        switch_state: 0,
+    }
+}
+
+/// wlr_libinput_backend_create (udev context preferred).
+pub fn create_backend(use_udev: bool) -> (bool, LibinputBackend) needs { wlood.util.libinput.Libinput } {
+    let empty = LibinputBackend { ctx: 0, fd: -1, devices: std.Vec.new(), next_device_id: 1, started: false }
+    let ctx = if use_udev {
+        wlood.util.libinput.Libinput.udev_create_context()
+    } else {
+        wlood.util.libinput.Libinput.create_context()
+    }
+    if ctx == 0 {
+        return (false, empty)
+    }
+    let fd = wlood.util.libinput.Libinput.get_fd(ctx)
+    (true, LibinputBackend { ctx, fd, devices: std.Vec.new(), next_device_id: 1, started: false })
+}
+
+pub fn backend_fd(b: LibinputBackend) -> i32 {
+    b.fd
+}
+
+pub fn destroy_backend(mut b: LibinputBackend) needs { wlood.util.libinput.Libinput } {
+    if b.ctx != 0 {
+        wlood.util.libinput.Libinput.unref(b.ctx)
+        b.ctx = 0
+    }
+    b.devices = std.Vec.new()
+    b.started = false
+}
+
+fn device_name(handle: u64) -> str needs { wlood.util.libinput.Libinput } {
+    let buf = std.buf.filled(256, 0u8)
+    let n = wlood.util.libinput.Libinput.device_get_name(handle, mut std.buf.view_of_mut(mut buf))
+    if n <= 0 {
+        return "".clone()
+    }
+    let bv = std.buf.view_of(buf)
+    let out: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i < n.to_u64() && bv[i] != 0 {
+        std.Vec.push_byte(mut out, bv[i])
+        i = i + 1
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch { _ => "".clone() }
+}
+
+fn add_device(mut b: LibinputBackend, handle: u64) -> u64 needs { wlood.util.libinput.Libinput } {
+    let id = b.next_device_id
+    b.next_device_id = id + 1
+    b.devices.push(LibinputDevice {
+        id, handle, name: device_name(handle),
+        has_keyboard: wlood.util.libinput.Libinput.device_has_capability(handle, CAP_KEYBOARD) != 0,
+        has_pointer: wlood.util.libinput.Libinput.device_has_capability(handle, CAP_POINTER) != 0,
+        has_touch: wlood.util.libinput.Libinput.device_has_capability(handle, CAP_TOUCH) != 0,
+        has_tablet_tool: wlood.util.libinput.Libinput.device_has_capability(handle, CAP_TABLET_TOOL) != 0,
+        has_tablet_pad: wlood.util.libinput.Libinput.device_has_capability(handle, CAP_TABLET_PAD) != 0,
+        has_switch: wlood.util.libinput.Libinput.device_has_capability(handle, CAP_SWITCH) != 0,
+    })
+    id
+}
+
+fn find_device(b: LibinputBackend, handle: u64) -> i64 {
+    let i = 0u64
+    while i < b.devices.len() {
+        if b.devices[i].handle == handle {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn remove_device(mut b: LibinputBackend, handle: u64) {
+    let idx = find_device(b, handle)
+    if idx < 0 {
+        return
+    }
+    let i = idx.to_u64()
+    let last = b.devices.len() - 1
+    b.devices[i] = LibinputDevice {
+        id: b.devices[last].id, handle: b.devices[last].handle, name: b.devices[last].name.clone(),
+        has_keyboard: b.devices[last].has_keyboard, has_pointer: b.devices[last].has_pointer,
+        has_touch: b.devices[last].has_touch, has_tablet_tool: b.devices[last].has_tablet_tool,
+        has_tablet_pad: b.devices[last].has_tablet_pad, has_switch: b.devices[last].has_switch,
+    }
+    b.devices = b.devices.slice(0, last)
+}
+
+/// dispatch_events: libinput_dispatch + drain queue into
+/// normalized records (device add/remove update the table).
+pub fn dispatch_events(mut b: LibinputBackend) -> Vec<LibinputEvent> needs { wlood.util.libinput.Libinput } {
+    let out: Vec<LibinputEvent> = std.Vec.new()
+    if b.ctx == 0 {
+        return out
+    }
+    let _rc = wlood.util.libinput.Libinput.dispatch(b.ctx)
+    let guard = 0u64
+    while guard < 100000 {
+        let ev = wlood.util.libinput.Libinput.next_event(b.ctx)
+        if ev == 0 {
+            break
+        }
+        let typ = wlood.util.libinput.Libinput.event_type(ev)
+        let dev_handle = wlood.util.libinput.Libinput.event_get_device(ev)
+        if typ == EV_DEVICE_ADDED {
+            let id = add_device(mut b, dev_handle)
+            out.push(blank_event(typ, id))
+        } else if typ == EV_DEVICE_REMOVED {
+            let idx = find_device(b, dev_handle)
+            let id = if idx >= 0 { b.devices[idx.to_u64()].id } else { 0 }
+            remove_device(mut b, dev_handle)
+            out.push(blank_event(typ, id))
+        } else {
+            let idx = find_device(b, dev_handle)
+            let dev_id = if idx >= 0 { b.devices[idx.to_u64()].id } else { 0 }
+            let rec = wlood.backend.libinput.events.translate(ev, typ, dev_id)
+            out.push(rec)
+        }
+        wlood.util.libinput.Libinput.event_destroy(ev)
+        guard = guard + 1
+    }
+    out
+}
+
+test "libinput backend: create fails cleanly with invalid udev-less ctx gated" {
+    provide { wlood.util.libinput.Libinput } {
+        // No real devices in test env: context creation may
+        // succeed (libinput present) or fail; either way the
+        // backend struct is consistent and dispatch is empty-safe.
+        let (ok, b) = create_backend(false)
+        if ok {
+            assert b.fd >= 0
+            let events = dispatch_events(mut b)
+            assert events.len() == 0
+            destroy_backend(mut b)
+            assert b.ctx == 0
+        }
+    }
+}

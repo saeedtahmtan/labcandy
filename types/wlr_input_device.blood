@@ -1,0 +1,197 @@
+/// Converted from wlroots `types/wlr_input_device.c` (+
+/// `include/wlr/types/wlr_input_device.h`): the base input
+/// device struct shared by keyboard/pointer/touch/tablet/
+/// tablet-pad/switch devices, with its type enum and the
+/// destroy lifecycle (`wlr_input_device_init`/`finish`).
+///
+/// Adaptations (no C pointers / wl_signal in Blood):
+/// - `struct wlr_input_device*` -> u64 device ids; the device
+///   record itself is stored by the caller (see the `*_from_
+///   input_device` helpers in the pointer/touch/switch files,
+///   which check `kind` instead of asserting).
+/// - `char *name` (may be NULL) -> `str` ("" = unset, matching
+///   the `name: str` shape in other ported device files).
+/// - `events.destroy` signal -> `finished` flag plus the
+///   destroy event record returned discussion in `finish`:
+///   callers dispatch the destroy notification themselves.
+/// - `vendor`/`product` are not in this upstream header (they
+///   are carried by seat-side device records); they are kept
+///   on this canonical struct for seat compatibility (see
+///   seam note below), defaulting to 0.
+/// - `void *data` user pointer -> `data_id` u64 (0 = none).
+///
+/// Seat seam: `wlood/types/seat/wlr_seat.blood` was ported in
+/// parallel and defines its own minimal `InputDevice` record
+/// ({id, kind, name, vendor, product}). This file is the
+/// canonical device base; the seat layer should adapt by id
+/// (map its minimal record to/from this struct) rather than
+/// embedding it. Field shapes are deliberately compatible:
+/// `id`, `name`, `vendor`, `product` mean the same thing, and
+/// the kind enums map 1:1 for Keyboard/Pointer/Touch/Switch
+/// (seat's `Tablet` = this file's `TabletTool`, value 4).
+namespace wlood.types.wlr_input_device
+
+@derive(Copy)
+pub enum DeviceKind {
+    Keyboard,
+    Pointer,
+    Touch,
+    TabletTool,
+    TabletPad,
+    Switch,
+}
+
+/// wlr_input_device_type values in upstream order: the
+/// discriminants are the enum order (Keyboard=0 .. Switch=5)
+/// when assigned through `kind_value`; the explicit wire
+/// numbers used by the seat layer are below.
+pub const KIND_KEYBOARD: u64 = 1
+pub const KIND_POINTER: u64 = 2
+pub const KIND_TOUCH: u64 = 3
+pub const KIND_TABLET_TOOL: u64 = 4
+pub const KIND_TABLET_PAD: u64 = 5
+pub const KIND_SWITCH: u64 = 6
+
+pub const BUTTON_RELEASED: u32 = 0
+pub const BUTTON_PRESSED: u32 = 1
+
+pub struct InputDevice {
+    pub id: u64,
+    pub kind: DeviceKind,
+    /// "" when upstream `name` is NULL.
+    pub name: str,
+    pub vendor: u32,
+    pub product: u32,
+    /// `void *data` user pointer, by id; 0 = none.
+    pub data_id: u64,
+    /// destroy signal has been emitted (wlr_input_device_finish ran).
+    pub finished: bool,
+    /// impl vtable id for the owning device (0 = none/inline).
+    pub impl_id: u64,
+}
+
+/// wlr_input_device_init: zero the record, copy the name,
+/// init the destroy signal (here: `finished = false`).
+pub fn init_device(id: u64, kind: DeviceKind, name: str) -> InputDevice {
+    InputDevice {
+        id, kind, name: name.clone(), vendor: 0, product: 0,
+        data_id: 0, finished: false, impl_id: 0,
+    }
+}
+
+/// Convenience constructor with vendor/product (seat shape).
+pub fn init_device_vp(id: u64, kind: DeviceKind, name: str, vendor: u32, product: u32) -> InputDevice {
+    let dev = init_device(id, kind, name.clone())
+    dev.vendor = vendor
+    dev.product = product
+    dev
+}
+
+/// wlr_input_device_finish: emit destroy, free the name.
+/// Returns true if this call performed the finish (a second
+/// finish is a no-op returning false, where C would double-emit
+/// into an empty listener list).
+pub fn finish(mut dev: InputDevice) -> bool {
+    if dev.finished {
+        return false
+    }
+    dev.finished = true
+    dev.name = "".clone()
+    true
+}
+
+pub fn is_finished(dev: InputDevice) -> bool {
+    dev.finished
+}
+
+pub fn set_data(mut dev: InputDevice, data_id: u64) {
+    dev.data_id = data_id
+}
+
+pub fn set_impl(mut dev: InputDevice, impl_id: u64) {
+    dev.impl_id = impl_id
+}
+
+pub fn set_vendor(mut dev: InputDevice, vendor: u32, product: u32) {
+    dev.vendor = vendor
+    dev.product = product
+}
+
+/// Wire/seat kind number for a DeviceKind (1..6 as above).
+pub fn kind_value(kind: DeviceKind) -> u64 {
+    match kind {
+        DeviceKind.Keyboard => KIND_KEYBOARD,
+        DeviceKind.Pointer => KIND_POINTER,
+        DeviceKind.Touch => KIND_TOUCH,
+        DeviceKind.TabletTool => KIND_TABLET_TOOL,
+        DeviceKind.TabletPad => KIND_TABLET_PAD,
+        DeviceKind.Switch => KIND_SWITCH,
+    }
+}
+
+/// Inverse of kind_value; unknown values map to Keyboard with
+/// `ok=false` (C would be an out-of-range enum).
+pub fn kind_from_value(v: u64) -> (bool, DeviceKind) {
+    if v == KIND_POINTER {
+        return (true, DeviceKind.Pointer)
+    }
+    if v == KIND_TOUCH {
+        return (true, DeviceKind.Touch)
+    }
+    if v == KIND_TABLET_TOOL {
+        return (true, DeviceKind.TabletTool)
+    }
+    if v == KIND_TABLET_PAD {
+        return (true, DeviceKind.TabletPad)
+    }
+    if v == KIND_SWITCH {
+        return (true, DeviceKind.Switch)
+    }
+    if v == KIND_KEYBOARD {
+        return (true, DeviceKind.Keyboard)
+    }
+    (false, DeviceKind.Keyboard)
+}
+
+pub fn is_keyboard(kind: DeviceKind) -> bool {
+    kind is .Keyboard
+}
+
+pub fn is_pointer(kind: DeviceKind) -> bool {
+    kind is .Pointer
+}
+
+pub fn is_touch(kind: DeviceKind) -> bool {
+    kind is .Touch
+}
+
+pub fn is_tablet_tool(kind: DeviceKind) -> bool {
+    kind is .TabletTool
+}
+
+pub fn is_tablet_pad(kind: DeviceKind) -> bool {
+    kind is .TabletPad
+}
+
+pub fn is_switch(kind: DeviceKind) -> bool {
+    kind is .Switch
+}
+
+test "input_device: init/finish lifecycle and kind values" {
+    let dev = init_device(7, DeviceKind.Pointer, "test-ptr")
+    assert dev.id == 7 && dev.name == "test-ptr" && !dev.finished
+    assert dev.vendor == 0 && dev.product == 0 && dev.data_id == 0
+    assert kind_value(DeviceKind.Keyboard) == 1
+    assert kind_value(DeviceKind.Switch) == 6
+    let (ok, k) = kind_from_value(3)
+    assert ok && (k is .Touch)
+    let (ok2, _k2) = kind_from_value(99)
+    assert !ok2
+    let mut_dev = init_device(8, DeviceKind.Touch, "")
+    assert finish(mut mut_dev)
+    assert mut_dev.finished && mut_dev.name == ""
+    assert !finish(mut mut_dev)
+    assert is_finished(mut_dev)
+    set_data(mut mut_dev, 42)
+    assert mut_dev.data_id == 42
+}

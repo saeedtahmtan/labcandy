@@ -1,0 +1,85 @@
+/// Converted from wlroots `backend/libinput/events.c` routing:
+/// dispatch by libinput event type to the per-kind translators
+/// (pointer/keyboard/touch/switch/tablet_tool/tablet_pad).
+namespace wlood.backend.libinput.events
+
+pub fn translate(ev: u64, typ: i32, device_id: u64) -> wlood.backend.libinput.backend.LibinputEvent needs { wlood.util.libinput.Libinput } {
+    let rec = wlood.backend.libinput.backend.blank_event(typ, device_id)
+    rec.time_ms = wlood.util.libinput.Libinput.event_time_msec(ev)
+    match typ {
+        wlood.backend.libinput.backend.EV_KEYBOARD_KEY => {
+            let (keycode, state) = wlood.backend.libinput.keyboard.translate(ev)
+            rec.keycode = keycode
+            rec.key_state = state
+        }
+        wlood.backend.libinput.backend.EV_POINTER_MOTION => {
+            let (dx, dy) = wlood.backend.libinput.pointer.translate_motion(ev)
+            rec.dx = dx
+            rec.dy = dy
+        }
+        wlood.backend.libinput.backend.EV_POINTER_MOTION_ABSOLUTE => {
+            let (x, y) = wlood.backend.libinput.pointer.translate_absolute(ev)
+            rec.abs_x = x
+            rec.abs_y = y
+        }
+        wlood.backend.libinput.backend.EV_POINTER_BUTTON => {
+            let (button, state) = wlood.backend.libinput.pointer.translate_button(ev)
+            rec.button = button
+            rec.button_state = state
+        }
+        wlood.backend.libinput.backend.EV_POINTER_AXIS => {
+            let (axis, value) = wlood.backend.libinput.pointer.translate_axis(ev)
+            rec.axis = axis
+            rec.axis_value = value
+        }
+        wlood.backend.libinput.backend.EV_TOUCH_DOWN => {
+            let (slot, x, y) = wlood.backend.libinput.touch.translate_point(ev)
+            rec.slot = slot
+            rec.abs_x = x
+            rec.abs_y = y
+        }
+        wlood.backend.libinput.backend.EV_TOUCH_MOTION => {
+            let (slot, x, y) = wlood.backend.libinput.touch.translate_point(ev)
+            rec.slot = slot
+            rec.abs_x = x
+            rec.abs_y = y
+        }
+        wlood.backend.libinput.backend.EV_TOUCH_UP => {
+            rec.slot = wlood.util.libinput.Libinput.touch_get_slot(ev)
+        }
+        wlood.backend.libinput.backend.EV_TABLET_TOOL_AXIS => {
+            let t = wlood.backend.libinput.tablet_tool.translate_axis(ev)
+            rec.abs_x = t.0
+            rec.abs_y = t.1
+            rec.dx = t.2
+            rec.dy = t.3
+            rec.pressure = t.4
+            rec.distance = t.5
+            rec.tilt_x = t.6
+            rec.tilt_y = t.7
+            rec.rotation = t.8
+            rec.slider = t.9
+        }
+        wlood.backend.libinput.backend.EV_TABLET_TOOL_TIP => {
+            let (state, pressure, distance) = wlood.backend.libinput.tablet_tool.translate_tip(ev)
+            rec.button_state = state
+            rec.pressure = pressure
+            rec.distance = distance
+        }
+        wlood.backend.libinput.backend.EV_TABLET_TOOL_BUTTON => {
+            let (button, state) = wlood.backend.libinput.tablet_tool.translate_button(ev)
+            rec.button = button
+            rec.button_state = state
+        }
+        wlood.backend.libinput.backend.EV_TABLET_PAD_BUTTON => {
+            let (button, state) = wlood.backend.libinput.tablet_pad.translate_button(ev)
+            rec.button = button
+            rec.button_state = state
+        }
+        wlood.backend.libinput.backend.EV_SWITCH_TOGGLE => {
+            rec.switch_state = wlood.backend.libinput.switch.translate(ev)
+        }
+        _ => {}
+    }
+    rec
+}

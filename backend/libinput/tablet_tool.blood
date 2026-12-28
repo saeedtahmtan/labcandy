@@ -1,0 +1,37 @@
+/// Converted from wlroots `backend/libinput/tablet_tool.c`:
+/// tablet tool axis/tip/button translation. Axis presence
+/// flags mirror libinput (x/y always on axis events here;
+/// pressure/distance/tilt/rotation/slider read via getters).
+namespace wlood.backend.libinput.tablet_tool
+
+/// (x, y, dx, dy, pressure, distance, tilt_x, tilt_y, rotation, slider)
+pub fn translate_axis(ev: u64) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) needs { wlood.util.libinput.Libinput } {
+    (
+        wlood.util.libinput.Libinput.tablet_tool_get_x(ev),
+        wlood.util.libinput.Libinput.tablet_tool_get_y(ev),
+        wlood.util.libinput.Libinput.tablet_tool_get_dx(ev),
+        wlood.util.libinput.Libinput.tablet_tool_get_dy(ev),
+        wlood.util.libinput.Libinput.tablet_tool_get_pressure(ev),
+        wlood.util.libinput.Libinput.tablet_tool_get_distance(ev),
+        wlood.util.libinput.Libinput.tablet_tool_get_tilt_x(ev),
+        wlood.util.libinput.Libinput.tablet_tool_get_tilt_y(ev),
+        wlood.util.libinput.Libinput.tablet_tool_get_rotation(ev),
+        wlood.util.libinput.Libinput.tablet_tool_get_slider(ev),
+    )
+}
+
+/// (tip_state, pressure, distance); state pressed=1.
+pub fn translate_tip(ev: u64) -> (u32, f64, f64) needs { wlood.util.libinput.Libinput } {
+    (wlood.util.libinput.Libinput.tablet_tool_get_button_state(ev), wlood.util.libinput.Libinput.tablet_tool_get_pressure(ev), wlood.util.libinput.Libinput.tablet_tool_get_distance(ev))
+}
+
+pub fn translate_button(ev: u64) -> (u32, u32) needs { wlood.util.libinput.Libinput } {
+    (wlood.util.libinput.Libinput.tablet_tool_get_button(ev), wlood.util.libinput.Libinput.tablet_tool_get_button_state(ev))
+}
+
+test "libinput tablet tool: getters are total (zero on missing device)" {
+    provide { wlood.util.libinput.Libinput } {
+        let (x, y, dx, dy, p, d, tx, ty, r, s) = translate_axis(0)
+        assert x == 0.0 && y == 0.0 && dx == 0.0 && dy == 0.0 && p == 0.0 && d == 0.0 && tx == 0.0 && ty == 0.0 && r == 0.0 && s == 0.0
+    }
+}

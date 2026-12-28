@@ -1,0 +1,372 @@
+/// Converted from wlroots `render/pass.c` (+ `include/wlr/render/pass.h`
+/// and the `wlr_renderer_begin_buffer_pass` dispatch in
+/// `render/wlr_renderer.c`): the `wlr_render_pass` interface core —
+/// pass options structs with src/dst box getters, alpha getter,
+/// rect-box getter, `add_texture`/`add_rect` validation, submit
+/// dispatch by impl kind, and begin-buffer-pass helpers.
+///
+/// Adaptations (no C impl vtables / opaque pointers in Blood):
+/// - The impl vtable becomes `ImplKind` (Pixman/Gles2/Vulkan,
+///   mirroring `wlood.render.wlr_renderer.RendererKind` /
+///   `wlood.render.wlr_texture.ImplKind`). Pixman is implemented
+///   by forwarding to `wlood.render.pixman.pass`; GLES2/Vulkan
+///   passes are record-only (calls counted, submit reports
+///   success) until their renderer files land — stated honestly,
+///   no pixels are produced for those kinds.
+/// - NULL-able pointers (`alpha`, `clip`, `color_transform`,
+///   `primaries`, `luminance_multiplier`, timelines) become
+///   `has_*` presence flags plus value fields. NULL alpha reads
+///   as 1.0 (C `get_alpha`). A NULL clip becomes an empty region
+///   for the pixman pass, which treats empty as unclipped; an
+///   explicitly empty clip region therefore cannot clip
+///   everything in the pixman backend (documented limitation).
+/// - C `assert`s (src box inside texture, rect box non-negative,
+///   impl submit/add non-null) become returned `bool`s: invalid
+///   options are rejected and not dispatched.
+/// - `wlr_buffer_pass_options.timer` / syncobj timelines are
+///   recorded as ids/points. Color-transform presence is
+///   recorded; the pixman backend has no output color transform
+///   (`output_color_transform == false`) so it is not applied.
+/// - Filter enum values follow the C header (BILINEAR=0,
+///   NEAREST=1) and are translated to the pixman pass's internal
+///   constants (which are numbered the other way round).
+namespace wlood.render.pass
+
+pub const BLEND_PREMULTIPLIED: i64 = 0
+pub const BLEND_NONE: i64 = 1
+
+pub const FILTER_BILINEAR: i64 = 0
+pub const FILTER_NEAREST: i64 = 1
+
+@derive(Copy)
+pub enum ImplKind {
+    Pixman,
+    Gles2,
+    Vulkan,
+}
+
+@derive(Copy)
+pub struct RenderColor {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// `struct wlr_render_texture_options`.
+pub struct TextureOptions {
+    pub texture: wlood.render.wlr_texture.Texture,
+    pub src_box: wlood.util.box.FBox,
+    pub dst_box: wlood.util.box.Box,
+    pub has_alpha: bool,
+    pub alpha: f64,
+    pub has_clip: bool,
+    pub clip: wlood.util.region.Region,
+    pub transform: i64,
+    pub filter_mode: i64,
+    pub blend_mode: i64,
+    pub transfer_function: i64,
+    pub has_primaries: bool,
+    pub primaries: wlood.render.color.Primaries,
+    pub color_encoding: i64,
+    pub color_range: i64,
+    pub has_luminance_multiplier: bool,
+    pub luminance_multiplier: f64,
+    pub wait_timeline_id: u64,
+    pub wait_point: u64,
+}
+
+/// `struct wlr_render_rect_options`.
+pub struct RectOptions {
+    pub box: wlood.util.box.Box,
+    pub color: RenderColor,
+    pub has_clip: bool,
+    pub clip: wlood.util.region.Region,
+    pub blend_mode: i64,
+}
+
+/// `struct wlr_buffer_pass_options`.
+pub struct BufferPassOptions {
+    pub has_timer: bool,
+    pub timer_id: u64,
+    pub has_color_transform: bool,
+    pub signal_timeline_id: u64,
+    pub signal_point: u64,
+}
+
+pub fn default_buffer_pass_options() -> BufferPassOptions {
+    BufferPassOptions { has_timer: false, timer_id: 0, has_color_transform: false, signal_timeline_id: 0, signal_point: 0 }
+}
+
+pub fn default_texture_options(move tex: wlood.render.wlr_texture.Texture) -> TextureOptions {
+    TextureOptions {
+        texture: tex,
+        src_box: wlood.util.box.FBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+        dst_box: wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 },
+        has_alpha: false, alpha: 1.0,
+        has_clip: false, clip: wlood.util.region.new_region(),
+        transform: 0, filter_mode: FILTER_BILINEAR, blend_mode: BLEND_PREMULTIPLIED,
+        transfer_function: wlood.render.color.TF_SRGB,
+        has_primaries: false, primaries: wlood.render.color.primaries_srgb(),
+        color_encoding: 0, color_range: 0,
+        has_luminance_multiplier: false, luminance_multiplier: 1.0,
+        wait_timeline_id: 0, wait_point: 0,
+    }
+}
+
+pub fn default_rect_options(color: RenderColor) -> RectOptions {
+    RectOptions {
+        box: wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 },
+        color,
+        has_clip: false, clip: wlood.util.region.new_region(),
+        blend_mode: BLEND_PREMULTIPLIED,
+    }
+}
+
+/// wlr_render_texture_options_get_src_box: empty -> full texture.
+pub fn texture_get_src_box(opts: TextureOptions) -> wlood.util.box.FBox {
+    if wlood.util.box.f_is_empty(opts.src_box) {
+        return wlood.util.box.FBox { x: 0.0, y: 0.0, width: opts.texture.width.to_f64(), height: opts.texture.height.to_f64() }
+    }
+    opts.src_box
+}
+
+/// wlr_render_texture_options_get_dst_box: empty dimensions
+/// default to the texture size (x/y are kept).
+pub fn texture_get_dst_box(opts: TextureOptions) -> wlood.util.box.Box {
+    let b = opts.dst_box
+    if wlood.util.box.is_empty(b) {
+        b.width = opts.texture.width
+        b.height = opts.texture.height
+    }
+    b
+}
+
+/// wlr_render_texture_options_get_alpha: NULL -> 1.
+pub fn texture_get_alpha(opts: TextureOptions) -> f64 {
+    if !opts.has_alpha {
+        return 1.0
+    }
+    opts.alpha
+}
+
+/// Effective alpha including the luminance multiplier (the
+/// multiplier is a separate C field; pixman has no luminance
+/// stage, so it folds into the mask alpha here).
+pub fn texture_effective_alpha(opts: TextureOptions) -> f64 {
+    let a = texture_get_alpha(opts)
+    if opts.has_luminance_multiplier {
+        return a * opts.luminance_multiplier
+    }
+    a
+}
+
+/// wlr_render_rect_options_get_box: empty box -> whole buffer.
+pub fn rect_get_box(opts: RectOptions, buffer_width: i64, buffer_height: i64) -> wlood.util.box.Box {
+    if wlood.util.box.is_empty(opts.box) {
+        return wlood.util.box.Box { x: 0, y: 0, width: buffer_width, height: buffer_height }
+    }
+    opts.box
+}
+
+/// The add_texture assert in C, as a predicate: a non-empty
+/// src box must lie inside the texture. Uses the same
+/// (already non-negative-checked) float extents.
+pub fn texture_src_box_valid(opts: TextureOptions) -> bool {
+    if wlood.util.box.f_is_empty(opts.src_box) {
+        return true
+    }
+    let b = opts.src_box
+    b.x >= 0.0 && b.y >= 0.0 && (b.x + b.width) <= opts.texture.width.to_f64() && (b.y + b.height) <= opts.texture.height.to_f64()
+}
+
+/// The add_rect assert in C, as a predicate.
+pub fn rect_box_valid(opts: RectOptions) -> bool {
+    opts.box.width >= 0 && opts.box.height >= 0
+}
+
+fn clip_for(opts_has_clip: bool, clip: wlood.util.region.Region) -> wlood.util.region.Region {
+    if !opts_has_clip {
+        return wlood.util.region.new_region()
+    }
+    wlood.util.region.normalize(clip.rects.clone())
+}
+
+fn pixman_filter(filter_mode: i64) -> i64 {
+    if filter_mode == FILTER_NEAREST {
+        wlood.render.pixman.pass.FILTER_NEAREST
+    } else {
+        wlood.render.pixman.pass.FILTER_BILINEAR
+    }
+}
+
+/// Active pass. Wraps the pixman pass for the Pixman kind;
+/// other kinds only record call counts (see header note).
+pub struct Pass {
+    pub kind: ImplKind,
+    pub pixman: wlood.render.pixman.pass.Pass,
+    pub buffer_id: u64,
+    pub has_color_transform: bool,
+    pub submitted: bool,
+    pub recorded_textures: u64,
+    pub recorded_rects: u64,
+}
+
+pub fn init_pass_pixman(move pixman_pass: wlood.render.pixman.pass.Pass, has_color_transform: bool) -> Pass {
+    let bid = pixman_pass.buffer_id
+    Pass { kind: ImplKind.Pixman, pixman: pixman_pass, buffer_id: bid, has_color_transform, submitted: false, recorded_textures: 0, recorded_rects: 0 }
+}
+
+/// wlr_render_pass_init for record-only kinds.
+pub fn init_pass_record(kind: ImplKind, buffer_id: u64) -> Pass {
+    Pass { kind, pixman: wlood.render.pixman.pass.Pass { buffer_id: 0, active: false }, buffer_id, has_color_transform: false, submitted: false, recorded_textures: 0, recorded_rects: 0 }
+}
+
+/// wlr_renderer_begin_buffer_pass dispatch: Pixman begins a
+/// real pixman pass over the target; GLES2/Vulkan record-only.
+pub fn begin_buffer_pass(renderer: wlood.render.wlr_renderer.Renderer, mut target: wlood.types.buffer.buffer.Buffer, opts: BufferPassOptions) -> (bool, Pass) {
+    match renderer.kind {
+        wlood.render.wlr_renderer.RendererKind.Pixman => {
+            let (ok, pp) = wlood.render.pixman.pass.begin_pass(mut target)
+            if !ok {
+                return (false, init_pass_record(ImplKind.Pixman, 0))
+            }
+            let p = init_pass_pixman(move pp, opts.has_color_transform)
+            (true, p)
+        }
+        wlood.render.wlr_renderer.RendererKind.Gles2 => (true, init_pass_record(ImplKind.Gles2, target.id)),
+        wlood.render.wlr_renderer.RendererKind.Vulkan => (true, init_pass_record(ImplKind.Vulkan, target.id)),
+    }
+}
+
+/// Convenience: begin with default buffer-pass options (NULL in C).
+pub fn begin_buffer_pass_default(renderer: wlood.render.wlr_renderer.Renderer, mut target: wlood.types.buffer.buffer.Buffer) -> (bool, Pass) {
+    begin_buffer_pass(renderer, mut target, default_buffer_pass_options())
+}
+
+/// wlr_render_pass_submit dispatch. Pixman submits for real;
+/// record-only kinds mark submitted and report success.
+pub fn submit(mut pass: Pass, mut target: wlood.types.buffer.buffer.Buffer) -> bool needs { std.os.Libc } {
+    if pass.submitted {
+        return false
+    }
+    pass.submitted = true
+    match pass.kind {
+        ImplKind.Pixman => {
+            wlood.render.pixman.pass.submit(pass.pixman, mut target)
+            true
+        }
+        _ => true,
+    }
+}
+
+/// wlr_render_pass_add_texture: validates the src box (C
+/// assert), resolves empty src/dst boxes via the getters,
+/// then dispatches. Returns false when rejected/submitted.
+pub fn add_texture(mut pass: Pass, mut target: wlood.types.buffer.buffer.Buffer, opts: TextureOptions) -> bool {
+    if pass.submitted || !texture_src_box_valid(opts) {
+        return false
+    }
+    pass.recorded_textures = pass.recorded_textures + 1
+    match pass.kind {
+        ImplKind.Pixman => {
+            let tex_opts = wlood.render.pixman.pass.TextureOptions {
+                src_box: texture_get_src_box(opts),
+                dst_box: texture_get_dst_box(opts),
+                transform: opts.transform,
+                blend_mode: opts.blend_mode,
+                filter_mode: pixman_filter(opts.filter_mode),
+                alpha: texture_effective_alpha(opts),
+                clip: clip_for(opts.has_clip, opts.clip),
+            }
+            wlood.render.pixman.pass.add_texture(pass.pixman, mut target, opts.texture, tex_opts)
+            true
+        }
+        _ => true,
+    }
+}
+
+/// wlr_render_pass_add_rect: validates box sign, resolves the
+/// empty-box default against the target buffer, dispatches.
+pub fn add_rect(mut pass: Pass, mut target: wlood.types.buffer.buffer.Buffer, opts: RectOptions) -> bool {
+    if pass.submitted || !rect_box_valid(opts) {
+        return false
+    }
+    pass.recorded_rects = pass.recorded_rects + 1
+    match pass.kind {
+        ImplKind.Pixman => {
+            let b = rect_get_box(opts, target.width, target.height)
+            if b.width <= 0 || b.height <= 0 {
+                return true
+            }
+            let col = opts.color
+            let rect_opts = wlood.render.pixman.pass.RectOptions {
+                box: b, r: col.r, g: col.g, b: col.b, a: col.a,
+                blend_mode: opts.blend_mode,
+                clip: clip_for(opts.has_clip, opts.clip),
+            }
+            wlood.render.pixman.pass.add_rect(pass.pixman, mut target, rect_opts)
+            true
+        }
+        _ => true,
+    }
+}
+
+test "pass: getters default src/dst boxes and alpha, validation" {
+    let texels: Vec<u32> = std.Vec.new()
+    for i in 0..16 {
+        texels.push(0xff000000u32 | i.to_u32())
+    }
+    let (ok, tex) = wlood.render.wlr_texture.from_pixels(wlood.render.wlr_texture.ImplKind.Pixman, wlood.render.drm_fourcc.ARGB8888, 16, 4, 4, move texels)
+    assert ok
+    let opts = default_texture_options(move tex)
+    let src = texture_get_src_box(opts)
+    assert src.width == 4.0 && src.height == 4.0 && src.x == 0.0
+    let dst = texture_get_dst_box(opts)
+    assert dst.width == 4 && dst.height == 4
+    assert texture_get_alpha(opts) == 1.0
+    assert texture_src_box_valid(opts)
+    let opts2 = opts
+    opts2.has_alpha = true
+    opts2.alpha = 0.25
+    assert texture_get_alpha(opts2) == 0.25
+    opts2.src_box = wlood.util.box.FBox { x: 3.0, y: 0.0, width: 2.0, height: 1.0 }
+    assert !texture_src_box_valid(opts2)
+    let ropts = default_rect_options(RenderColor { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
+    let rb = rect_get_box(ropts, 800, 600)
+    assert rb.x == 0 && rb.width == 800 && rb.height == 600
+    assert rect_box_valid(ropts)
+    let ropts2 = ropts
+    ropts2.box = wlood.util.box.Box { x: 0, y: 0, width: -1, height: 4 }
+    assert !rect_box_valid(ropts2)
+}
+
+test "pass: pixman begin/add/submit paints, gles record-only counts" {
+    provide { std.os.Libc } {
+        let texels: Vec<u32> = std.Vec.new()
+        for i in 0..4 {
+            texels.push(0xff000000u32 | (i.to_u32() << 16))
+        }
+        let (ok, tex) = wlood.render.wlr_texture.from_pixels(wlood.render.wlr_texture.ImplKind.Pixman, wlood.render.drm_fourcc.ARGB8888, 8, 2, 2, move texels)
+        assert ok
+        let target = wlood.types.buffer.buffer.init_buffer(9, wlood.types.buffer.buffer.BufferKind.Shm, 4, 4, wlood.render.drm_fourcc.ARGB8888, 16, wlood.util.mem.filled_vec(64, 0))
+        let renderer = wlood.render.wlr_renderer.create_pixman()
+        let (bok, pass) = begin_buffer_pass_default(renderer, mut target)
+        assert bok
+        let opts = default_texture_options(move tex)
+        opts.dst_box = wlood.util.box.Box { x: 0, y: 0, width: 2, height: 2 }
+        opts.blend_mode = BLEND_NONE
+        opts.filter_mode = FILTER_NEAREST
+        assert add_texture(mut pass, mut target, opts)
+        assert pass.recorded_textures == 1
+        assert submit(mut pass, mut target)
+        assert !submit(mut pass, mut target)
+        assert target.data[6] == 1
+        // record-only kind: counted, no target access needed
+        let (bok2, gpass) = begin_buffer_pass(wlood.render.wlr_renderer.Renderer { kind: wlood.render.wlr_renderer.RendererKind.Gles2, buffer_caps: 0, output_color_transform: false, drm_formats: wlood.render.drm_format_set.new_set() }, mut target, default_buffer_pass_options())
+        assert bok2
+        assert add_rect(mut gpass, mut target, default_rect_options(RenderColor { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }))
+        assert gpass.recorded_rects == 1
+        assert submit(mut gpass, mut target)
+    }
+}
