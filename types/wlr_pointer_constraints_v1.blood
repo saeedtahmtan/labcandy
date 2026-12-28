@@ -116,7 +116,7 @@ pub fn create_constraint(mut mgr: PointerConstraintsManager, surface_id: u64, se
     let current = new_cstate()
     if has_region {
         current.reg = wlood.util.region.Region { rects: reg_param.rects.clone() }
-        pending.reg = reg_param
+        pending.reg = wlood.util.region.Region { rects: reg_param.rects.clone() }
     }
     let idx = mgr.constraints.len()
     mgr.constraints.push(Constraint {
