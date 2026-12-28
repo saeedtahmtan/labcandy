@@ -226,6 +226,7 @@ pub struct Conn {
 /// clients render into the one shared frame.
 fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> needs { std.sys.Host, wlood.fdpass.FdPass, wlood.fdpass.DrmPrim, std.Unsafe, std.os.Libc, std.os.FdAtSys, std.sys.Clock } {
     let lraw = listener.borrow().raw_fd()
+    let hraw = nested.fd.borrow().raw_fd()
     let font_setting = wlood.config.load_font_setting()
     let font = wlood.font.load_with_setting(font_setting)
     let frame = wlood.scene.new(wlood.server.OUTPUT_W, wlood.server.OUTPUT_H)
@@ -482,13 +483,14 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
         } else if damages.len() > 0 {
             // Throttled: damage stays pending (shown rects not yet
             // marked) and is presented on a later iteration.
-            let _nap2 = std.os.term_poll(lraw, 1, 4)
+            let _nap2 = std.os.term_poll(hraw, 1, 4)
         }
         if !work_done && damages.len() == 0 {
-            // Idle: nap briefly instead of spinning. The listener
-            // poll above is non-blocking while clients are active,
-            // so wakeups stay prompt when events actually arrive.
-            let _nap = std.os.term_poll(lraw, 1, 8)
+            // Idle: nap briefly instead of spinning, polling the
+            // HOST fd so pointer motion wakes us instantly (the
+            // listener poll above is non-blocking while clients
+            // are active; new-client accepts lag at most one nap).
+            let _nap = std.os.term_poll(hraw, 1, 8)
         }
         if conns.len() > 1000000 {
             break conns

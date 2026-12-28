@@ -365,7 +365,7 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
     n.ptr = if seat_name != 0 { ptr } else { 0 }
     n.kb = if seat_name != 0 { kb } else { 0 }
     if seat_name != 0 && n.ptr != 0 {
-        // Dedicated cursor surface+buffer on the host (256x256),
+        // Dedicated cursor surface+buffer on the host (24x24),
         // used to show the client's cursor (or a default arrow).
         let csurf = alloc_id(mut n)
         let act = begin_req(mut n, compositor, 0)
@@ -374,7 +374,7 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         flush(mut n)
         let cpath = "${runtime}/wlood-cursor"
         let cfile = std.sys.Fs.open(cpath, std.sys.OpenHow.ReadWriteCreateTrunc)?
-        let csize = 32u64 * 32u64 * 4u64
+        let csize = 24u64 * 24u64 * 4u64
         try { std.sys.Fs.truncate(cfile, csize)? } catch { std.sys.IoError { .. } => {} }
         let cmap = try { std.sys.mmap_shm_rw_fd(cfile)? } catch { std.sys.IoError { .. } => std.SharedReadWriteMap.empty() }
         let cpool = alloc_id(mut n)
@@ -389,9 +389,9 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         let atc2 = begin_req(mut n, cpool, 0)
         wlood.wire.put_u32(mut n.out, cbuf)
         wlood.wire.put_i32(mut n.out, 0)
-        wlood.wire.put_i32(mut n.out, 32)
-        wlood.wire.put_i32(mut n.out, 32)
-        wlood.wire.put_i32(mut n.out, 128)
+        wlood.wire.put_i32(mut n.out, 24)
+        wlood.wire.put_i32(mut n.out, 24)
+        wlood.wire.put_i32(mut n.out, 96)
         wlood.wire.put_u32(mut n.out, 0) // ARGB8888
         finish_req(mut n, atc2, cpool, 0)
         flush(mut n)
@@ -400,8 +400,8 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         try { std.SharedReadWriteMap.close(move old_cmap)? } catch { std.os.Errno { .. } => {} }
         n.cursor_surface = csurf
         n.cursor_buffer = cbuf
-        n.cursor_w = 32
-        n.cursor_h = 32
+        n.cursor_w = 24
+        n.cursor_h = 24
     }
     n.connected = true
     if seat_name != 0 {
@@ -423,11 +423,23 @@ pub fn set_host_cursor(mut n: Nested, move pixels: Vec<u32>, w: u32, h: u32, hot
     if has && (w == 0 || h == 0 || w > 256 || h > 256) {
         return
     }
-    // The host scales the cursor surface to its native cursor
-    // size; a 256x256 buffer turns a 32px cursor into a 4px line.
-    // Recreate the buffer at the cursor's exact size on change.
-    let dw = if has { w } else { 16u32 }
-    let dh = if has { h } else { 16u32 }
+    // labwc loads cursors at a fixed size (24px default,
+    // XCURSOR_SIZE). The host rescales cursor surfaces to its own
+    // native size, so arbitrary client sizes distort (a large
+    // buffer with a small glyph arrives as a thin line): normalize
+    // every cursor into a fixed 24x24 box, aspect preserved,
+    // hotspot scaled along.
+    let box_px = 24i64
+    let tw = w.to_i64()
+    let th = h.to_i64()
+    let sw = if !has { 16 } else if tw >= th { box_px } else { let v = tw * box_px / th; if v < 1 { 1 } else { v } }
+    let sh = if !has { 16 } else if th >= tw { box_px } else { let v = th * box_px / tw; if v < 1 { 1 } else { v } }
+    let ox = (box_px - sw) / 2
+    let oy = (box_px - sh) / 2
+    let shx = if has { ox + hot_x.to_i64() * sw / tw } else { 0 }
+    let shy = if has { oy + hot_y.to_i64() * sh / th } else { 0 }
+    let dw = 24u32
+    let dh = 24u32
     if dw != n.cursor_w || dh != n.cursor_h {
         let recreated = false
         try {
@@ -476,37 +488,35 @@ pub fn set_host_cursor(mut n: Nested, move pixels: Vec<u32>, w: u32, h: u32, hot
                 let _ok = pin.store_u32_le(i * 4, 0)
             }
             if has {
-                for row in 0..h.to_u64() {
-                    for col in 0..w.to_u64() {
-                        let px = pixels[row * w.to_u64() + col]
-                        let _ok = pin.store_u32_le(row * stride + col * 4, px)
+                // Nearest-neighbor scale into the 24x24 box.
+                for row in 0..sh.to_u64() {
+                    let srow = (row.to_i64() * th / sh).to_u64()
+                    for col in 0..sw.to_u64() {
+                        let scol = (col.to_i64() * tw / sw).to_u64()
+                        let px = pixels[srow * tw.to_u64() + scol]
+                        let _ok = pin.store_u32_le((oy.to_u64() + row) * stride + (ox.to_u64() + col) * 4, px)
                     }
                 }
             } else {
                 // Default arrow (16x16, white fill, black edge).
                 let rows = [0x8000u16, 0xc000, 0xa000, 0x9000, 0x8800, 0x8400, 0x8200, 0x8100, 0x8080, 0x8100, 0x8400, 0x8c00, 0x8000, 0x8800, 0x8000, 0x8000]
                 for rowi in 0..16i64 {
+                    let mask = rows[rowi.to_u64()].to_i32()
+                    let lastc = 0i64
+                    for c2 in 0..16i64 {
+                        if (mask >> (15 - c2).to_i32()) & 1 == 1 {
+                            lastc = c2
+                        }
+                    }
                     for coli in 0..16i64 {
-                        let mask = rows[rowi.to_u64()].to_i32()
                         let bit = (mask >> (15 - coli).to_i32()) & 1
-                        if bit == 0 {
+                        if coli > lastc {
                             continue
                         }
-                        let edge = coli == 0 || rowi == 0 || coli == 15 || rowi == 15
-                        if coli > 0 && ((mask >> (15 - (coli - 1)).to_i32()) & 1) == 0 {
-                            edge = true
-                        }
-                        if coli < 15 && ((mask >> (15 - (coli + 1)).to_i32()) & 1) == 0 {
-                            edge = true
-                        }
-                        if rowi > 0 && ((rows[(rowi - 1).to_u64()].to_i32() >> (15 - coli).to_i32()) & 1) == 0 {
-                            edge = true
-                        }
-                        if rowi < 15 && ((rows[(rowi + 1).to_u64()].to_i32() >> (15 - coli).to_i32()) & 1) == 0 {
-                            edge = true
-                        }
+                        let _ = bit
+                        let edge = coli == 0 || coli == lastc || rowi == 0
                         let px = if edge { 0xff000000u32 } else { 0xffffffffu32 }
-                        let _ok = pin.store_u32_le(rowi.to_u64() * stride + coli.to_u64() * 4, px)
+                        let _ok = pin.store_u32_le((oy + rowi).to_u64() * stride + (ox + coli).to_u64() * 4, px)
                     }
                 }
             }
@@ -526,8 +536,8 @@ pub fn set_host_cursor(mut n: Nested, move pixels: Vec<u32>, w: u32, h: u32, hot
     let at3 = begin_req(mut n, n.ptr, 0) // wl_pointer.set_cursor
     wlood.wire.put_u32(mut n.out, n.last_serial)
     wlood.wire.put_u32(mut n.out, n.cursor_surface)
-    wlood.wire.put_i32(mut n.out, if has { hot_x } else { 0 })
-    wlood.wire.put_i32(mut n.out, if has { hot_y } else { 0 })
+    wlood.wire.put_i32(mut n.out, shx.to_i32())
+    wlood.wire.put_i32(mut n.out, shy.to_i32())
     finish_req(mut n, at3, n.ptr, 0)
     flush(mut n)
 }
