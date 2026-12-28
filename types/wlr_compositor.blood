@@ -406,7 +406,7 @@ pub fn clone_buffer(b: wlood.types.buffer.buffer.Buffer) -> wlood.types.buffer.b
         n_locks: b.n_locks, dropped: b.dropped, accessing: b.accessing,
         destroyed: b.destroyed, destroy_listeners: b.destroy_listeners.clone(),
         release_listeners: b.release_listeners.clone(),
-        addons: wlood.util.addon.new_set(), shm_fd: b.shm_fd,
+        addons: wlood.util.addon.new_set(), shm_fd: b.shm_fd, dmabuf: wlood.types.buffer.buffer.clone_dmabuf(b.dmabuf),
     }
 }
 

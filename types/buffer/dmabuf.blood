@@ -1,0 +1,34 @@
+/// Converted from wlroots `types/buffer/dmabuf.c`:
+/// dmabuf-backed wlr_buffer. get_dmabuf fails with zero planes
+/// (C check); drop copies attrs when locked (Blood: attrs are
+/// owned by the buffer, so drop always succeeds and the copy
+/// is the stored value already).
+namespace wlood.types.buffer.dmabuf
+
+pub fn create(id: u64, attrs: wlood.types.buffer.buffer.DmabufAttrs) -> wlood.types.buffer.buffer.Buffer {
+    let stride = if attrs.planes.len() > 0 { attrs.planes[0].stride.to_i64() } else { 0 }
+    let b = wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.Dmabuf, attrs.width, attrs.height, attrs.format, stride, std.Vec.new())
+    b.dmabuf = wlood.types.buffer.buffer.clone_dmabuf(attrs)
+    b
+}
+
+/// dmabuf_buffer_drop.
+pub fn drop_dmabuf(mut b: wlood.types.buffer.buffer.Buffer) -> bool needs { std.os.Libc } {
+    wlood.types.buffer.buffer.drop_buffer(mut b)
+    true
+}
+
+test "dmabuf buffer: get_dmabuf gates on planes" {
+    let attrs = wlood.types.buffer.buffer.DmabufAttrs {
+        width: 64, height: 64, format: wlood.render.drm_fourcc.XRGB8888, modifier: 0,
+        planes: std.Vec.new(),
+    }
+    attrs.planes.push(wlood.types.buffer.buffer.DmabufPlane { fd: 3, offset: 0, stride: 256 })
+    let b = create(1, attrs)
+    let (ok, got) = wlood.types.buffer.buffer.get_dmabuf(b)
+    assert ok && got.planes.len() == 1 && got.planes[0].fd == 3
+    assert wlood.types.buffer.buffer.get_drm_format(b) == wlood.render.drm_fourcc.XRGB8888
+    let empty = wlood.types.buffer.buffer.init_buffer(2, wlood.types.buffer.buffer.BufferKind.Dmabuf, 4, 4, 0, 0, std.Vec.new())
+    let (ok2, _) = wlood.types.buffer.buffer.get_dmabuf(empty)
+    assert !ok2
+}

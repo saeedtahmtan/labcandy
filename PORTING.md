@@ -93,7 +93,7 @@ glue modules are marked `extra`.
 | `tinywl/tinywl.c` | `tinywl/tinywl.blood` | pending |
 | `types/buffer/buffer.c` | `types/buffer/buffer.blood` | converted: lock/drop/destroy deferral, data-ptr gating, release/destroy listener tokens, is_opaque, get_shm/dmabuf/format |
 | `types/buffer/client.c` | `types/buffer/client.blood` | pending |
-| `types/buffer/dmabuf.c` | `types/buffer/dmabuf.blood` | pending |
+| `types/buffer/dmabuf.c` | `types/buffer/dmabuf.blood` | converted: dmabuf buffer create/drop, get_dmabuf plane gating |
 | `types/buffer/readonly_data.c` | `types/buffer/readonly_data.blood` | converted: readonly data buffer (owned copy; drop always ok) |
 | `types/buffer/resource.c` | `types/buffer/resource.blood` | pending |
 | `types/data_device/wlr_data_device.c` | `types/data_device/wlr_data_device.blood` | pending |
@@ -174,7 +174,7 @@ glue modules are marked `extra`.
 | `types/wlr_server_decoration.c` | `types/wlr_server_decoration.blood` | pending |
 | `types/wlr_session_lock_v1.c` | `types/wlr_session_lock_v1.blood` | pending |
 | `types/wlr_shm.c` | `types/wlr_shm.blood` | pending |
-| `types/wlr_single_pixel_buffer_v1.c` | `types/wlr_single_pixel_buffer_v1.blood` | pending |
+| `types/wlr_single_pixel_buffer_v1.c` | `types/wlr_single_pixel_buffer_v1.blood` | converted (core): 1x1 ARGB buffer create/try_from; manager global binding pending protocol layer |
 | `types/wlr_subcompositor.c` | `types/wlr_subcompositor.blood` | converted: subsurface placement ordering, sync/desync cache locking, parent-commit unlock/add/map gating, inert destroy |
 | `types/wlr_switch.c` | `types/wlr_switch.blood` | pending |
 | `types/wlr_tablet_pad.c` | `types/wlr_tablet_pad.blood` | pending |

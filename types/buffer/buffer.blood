@@ -26,6 +26,33 @@ pub struct ShmAttrs {
     pub offset: i64,
 }
 
+@derive(Copy)
+pub struct DmabufPlane {
+    pub fd: i32,
+    pub offset: u64,
+    pub stride: u64,
+}
+
+pub struct DmabufAttrs {
+    pub width: i64,
+    pub height: i64,
+    pub format: u32,
+    pub modifier: u64,
+    pub planes: Vec<DmabufPlane>,
+}
+
+pub fn empty_dmabuf() -> DmabufAttrs {
+    DmabufAttrs { width: 0, height: 0, format: 0, modifier: 0, planes: std.Vec.new() }
+}
+
+pub fn clone_dmabuf(a: DmabufAttrs) -> DmabufAttrs {
+    let planes: Vec<DmabufPlane> = std.Vec.new()
+    for p in a.planes.view_of() {
+        planes.push(DmabufPlane { fd: p.fd, offset: p.offset, stride: p.stride })
+    }
+    DmabufAttrs { width: a.width, height: a.height, format: a.format, modifier: a.modifier, planes }
+}
+
 pub struct Buffer {
     pub id: u64,
     pub kind: BufferKind,
@@ -45,6 +72,7 @@ pub struct Buffer {
     pub addons: wlood.util.addon.AddonSet,
     /// shm allocator fd (its own file; closed on destroy).
     pub shm_fd: i32,
+    pub dmabuf: DmabufAttrs,
 }
 
 pub fn init_buffer(id: u64, kind: BufferKind, width: i64, height: i64, drm_format: u32, stride: i64, move data: Vec<u8>) -> Buffer {
@@ -52,7 +80,7 @@ pub fn init_buffer(id: u64, kind: BufferKind, width: i64, height: i64, drm_forma
         id, kind, width, height, drm_format, stride, data,
         n_locks: 0, dropped: false, accessing: false, destroyed: false,
         destroy_listeners: std.Vec.new(), release_listeners: std.Vec.new(),
-        addons: wlood.util.addon.new_set(), shm_fd: -1,
+        addons: wlood.util.addon.new_set(), shm_fd: -1, dmabuf: empty_dmabuf(),
     }
 }
 
@@ -121,12 +149,12 @@ pub fn get_shm(b: Buffer) -> (bool, ShmAttrs) {
     (false, ShmAttrs { format: 0, width: 0, height: 0, stride: 0, offset: 0 })
 }
 
-/// wlr_buffer_get_dmabuf: only Dmabuf-kind buffers (dmabuf.c port).
-pub fn get_dmabuf(b: Buffer) -> (bool, ShmAttrs) {
-    if b.kind is .Dmabuf {
-        return (true, ShmAttrs { format: b.drm_format, width: b.width, height: b.height, stride: b.stride, offset: 0 })
+/// wlr_buffer_get_dmabuf: only Dmabuf-kind buffers with planes.
+pub fn get_dmabuf(b: Buffer) -> (bool, DmabufAttrs) {
+    if b.kind is .Dmabuf && b.dmabuf.planes.len() > 0 {
+        return (true, clone_dmabuf(b.dmabuf))
     }
-    (false, ShmAttrs { format: 0, width: 0, height: 0, stride: 0, offset: 0 })
+    (false, empty_dmabuf())
 }
 
 /// wlr_buffer_begin_data_ptr_access: returns (ok, format, stride).

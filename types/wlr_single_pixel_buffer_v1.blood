@@ -1,0 +1,62 @@
+/// Converted from wlroots `types/wlr_single_pixel_buffer_v1.c`
+/// (buffer core): 1x1 ARGB8888 solid-color buffer with data-
+/// ptr access returning the cached color. The manager global
+/// binding lands with the protocol layer; create_u32_rgba_
+/// buffer here is the request handler body minus the resource.
+namespace wlood.types.wlr_single_pixel_buffer_v1
+
+pub struct SinglePixelBuffer {
+    pub color: u32,
+    pub id: u64,
+}
+
+pub struct Manager {
+    pub next_id: u64,
+    pub destroyed: bool,
+}
+
+pub fn new_manager() -> Manager {
+    Manager { next_id: 1, destroyed: false }
+}
+
+/// manager_handle_create_u32_rgba_buffer body: 1x1 buffer whose
+/// data-ptr access yields the color word (little-endian bytes
+/// B,G,R,A in memory, matching ARGB8888 fourcc layout).
+pub fn create_u32_rgba_buffer(mut mgr: Manager, r: u32, g: u32, b: u32, a: u32) -> wlood.types.buffer.buffer.Buffer {
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    let color = (a & 0xff) << 24 | (r & 0xff) << 16 | (g & 0xff) << 8 | (b & 0xff)
+    let data: Vec<u8> = std.Vec.new()
+    std.Vec.push_byte(mut data, color.to_u8())
+    std.Vec.push_byte(mut data, (color >> 8).to_u8())
+    std.Vec.push_byte(mut data, (color >> 16).to_u8())
+    std.Vec.push_byte(mut data, (color >> 24).to_u8())
+    let buf = wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.ReadonlyData, 1, 1, wlood.render.drm_fourcc.ARGB8888, 4, move data)
+    buf.id = id
+    buf
+}
+
+/// wlr_single_pixel_buffer_v1_try_from_buffer: a 1x1 ARGB8888
+/// buffer whose single texel is the color. Our buffers carry
+/// data inline, so the check is dims+format (wlroots checks
+/// the impl pointer for its dedicated buffer type; any 1x1
+/// ARGB buffer behaves identically through data-ptr access).
+pub fn try_from_buffer(b: wlood.types.buffer.buffer.Buffer) -> (bool, u32) {
+    if b.width == 1 && b.height == 1 && b.drm_format == wlood.render.drm_fourcc.ARGB8888 && b.data.len() >= 4 {
+        let color = b.data[0].to_u32() | b.data[1].to_u32() << 8 | b.data[2].to_u32() << 16 | b.data[3].to_u32() << 24
+        return (true, color)
+    }
+    (false, 0)
+}
+
+test "single pixel: create color, try_from round-trip, opaque" {
+    let mgr = new_manager()
+    let b = create_u32_rgba_buffer(mut mgr, 0x11, 0x22, 0x33, 0xff)
+    assert b.width == 1 && b.height == 1
+    let (ok, color) = try_from_buffer(b)
+    assert ok && color == 0xff112233u32
+    assert wlood.types.buffer.buffer.is_opaque(b)
+    let big = wlood.types.buffer.buffer.init_buffer(9, wlood.types.buffer.buffer.BufferKind.ReadonlyData, 4, 4, wlood.render.drm_fourcc.ARGB8888, 16, wlood.util.mem.filled_vec(64, 0xff))
+    let (ok2, _) = try_from_buffer(big)
+    assert !ok2
+}
