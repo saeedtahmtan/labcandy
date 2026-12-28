@@ -46,6 +46,9 @@ pub struct Nested {
     pub kb: u32
     pub ptr: u32
     pub events: Vec<InputEvent>
+    pub keymap_format: u32
+    pub keymap_data: Vec<u8>
+    pub keymap_gen: u32
 }
 
 fn alloc_id(mut n: Nested) -> u32 {
@@ -186,6 +189,9 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         comp_version: 0,
         connected: false,
         next_id: 4,
+        keymap_format: 0,
+        keymap_data: std.Vec.new(),
+        keymap_gen: 0,
         seat: 0,
         kb: 0,
         ptr: 0,
@@ -384,7 +390,7 @@ pub fn present(mut n: Nested, frame: wlood.scene.Frame) needs { wlood.fdpass.FdP
 /// pointer/keyboard objects are queued; xdg_surface.configure is
 /// acked; everything else (buffer.release, frame, toplevel, ...) is
 /// ignored.
-pub fn poll_events(mut n: Nested) needs { wlood.fdpass.FdPass, std.os.Libc } {
+pub fn poll_events(mut n: Nested) needs { wlood.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.os.FdAtSys } {
     if !n.connected {
         return
     }
@@ -406,6 +412,13 @@ pub fn poll_events(mut n: Nested) needs { wlood.fdpass.FdPass, std.os.Libc } {
         }
         let view = std.buf.view_of(buf)
         let total = count.to_u64()
+        let chunk_fds = std.Vec.new()
+        let nfds = nfds_out.view_of()[0].to_u64()
+        let fd_view = std.buf.view_of(fd_buf)
+        for fi in 0..nfds {
+            chunk_fds.push(fd_view[fi])
+        }
+        let fd_pos = 0u64
         let at = 0u64
         while at + 8 <= total {
             let h = wlood.wire.decode_header(view, at)
@@ -435,7 +448,8 @@ pub fn poll_events(mut n: Nested) needs { wlood.fdpass.FdPass, std.os.Libc } {
                         let y = wlood.wire.read_fixed(mut r) ?? 0
                         std.Vec.push(mut n.events, InputEvent { kind: 3, x, y, button: 0, state: 0, time, key: 0, surface: n.surface })
                     } else if hh.opcode == 3 {
-                        // button(time, button, state)
+                        // button(serial, time, button, state)
+                        let _serial = wlood.wire.read_u32(mut r) ?? 0
                         let time = wlood.wire.read_u32(mut r) ?? 0
                         let button = wlood.wire.read_u32(mut r) ?? 0
                         let state = wlood.wire.read_u32(mut r) ?? 0
@@ -450,7 +464,29 @@ pub fn poll_events(mut n: Nested) needs { wlood.fdpass.FdPass, std.os.Libc } {
                     // opcode > 4 (frame, axis_source/stop/discrete/...): ignore.
                 } else if n.kb != 0 && hh.object == n.kb {
                     // wl_keyboard events.
-                    if hh.opcode == 1 {
+                    if hh.opcode == 0 {
+                        // keymap(format, fd, size): capture for relay to our clients.
+                        let fmt = wlood.wire.read_u32(mut r) ?? 0
+                        let _fd_placeholder = wlood.wire.read_i32(mut r) ?? 0
+                        let ksize = wlood.wire.read_u32(mut r) ?? 0
+                        if fd_pos < chunk_fds.len() && ksize > 0 && ksize < 1048576 {
+                            let rawfd = chunk_fds[fd_pos]
+                            fd_pos = fd_pos + 1
+                            let rawbuf = std.buf.filled(ksize.to_u64(), 0u8)
+                            let got = std.os.FdAtSys.pread(rawfd, mut std.buf.view_of_mut(mut rawbuf), 0) ?? 0
+                            let data = std.Vec.with_capacity_u8(ksize.to_u64())
+                            let rv = std.buf.view_of(rawbuf)
+                            for i in 0..got.to_u64() {
+                                std.Vec.push_byte(mut data, rv[i])
+                            }
+                            if got > 0 {
+                                n.keymap_format = fmt
+                                n.keymap_data = data
+                                n.keymap_gen = n.keymap_gen + 1
+                            }
+                            std.os.close_quiet(std.os.from_raw(rawfd))
+                        }
+                    } else if hh.opcode == 1 {
                         // enter(serial, surface, keys array)
                         let _serial = wlood.wire.read_u32(mut r) ?? 0
                         let surf = wlood.wire.read_u32(mut r) ?? 0
@@ -461,13 +497,15 @@ pub fn poll_events(mut n: Nested) needs { wlood.fdpass.FdPass, std.os.Libc } {
                         let surf = wlood.wire.read_u32(mut r) ?? 0
                         std.Vec.push(mut n.events, InputEvent { kind: 7, x: 0, y: 0, button: 0, state: 0, time: 0, key: 0, surface: surf })
                     } else if hh.opcode == 3 {
-                        // key(time, key, state)
+                        // key(serial, time, key, state)
+                        let _serial = wlood.wire.read_u32(mut r) ?? 0
                         let time = wlood.wire.read_u32(mut r) ?? 0
                         let key = wlood.wire.read_u32(mut r) ?? 0
                         let state = wlood.wire.read_u32(mut r) ?? 0
                         std.Vec.push(mut n.events, InputEvent { kind: 8, x: 0, y: 0, button: 0, state, time, key, surface: n.surface })
                     } else if hh.opcode == 4 {
-                        // modifiers(depressed, latched, locked, group)
+                        // modifiers(serial, depressed, latched, locked, group)
+                        let _serial = wlood.wire.read_u32(mut r) ?? 0
                         let depressed = wlood.wire.read_u32(mut r) ?? 0
                         let latched = wlood.wire.read_u32(mut r) ?? 0
                         let locked = wlood.wire.read_u32(mut r) ?? 0

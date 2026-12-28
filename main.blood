@@ -164,6 +164,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 width: wlood.server.OUTPUT_W, height: wlood.server.OUTPUT_H,
                 surface: 0, buffer: 0, xdg_surface: 0, toplevel: 0, comp_version: 0, connected: false, next_id: 10,
                 seat: 0, kb: 0, ptr: 0, events: std.Vec.new(),
+                keymap_format: 0, keymap_data: std.Vec.new(), keymap_gen: 0,
             }
         }
         defer wlood.nested.close(move nested)
@@ -194,33 +195,53 @@ fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { s
     let frame = wlood.scene.new(wlood.server.OUTPUT_W, wlood.server.OUTPUT_H)
     let buf = std.buf.filled(262144, 0u8)
     let fd_buf = std.buf.filled(28, 0i32)
+    // Persistent receive buffer: a message may be split across recv
+    // chunks; partial bytes (and their descriptors) carry over.
+    let pending = std.Vec.new()
+    let pending_fds = std.Vec.new()
     loop {
         // Wait briefly for client input so host events stay serviced.
         let ready = std.os.term_poll(raw, 1, 32)
-        let nfds_out = std.buf.filled(1, 0u32)
-        let fd_pos = 0u64
-        let have_fds = 0u32
         if ready > 0 {
+            let nfds_out = std.buf.filled(1, 0u32)
             let n = wlood.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
             if n <= 0 {
                 break
             }
             let count = n.to_u64()
-            let fds = std.buf.view_of(fd_buf)
-            have_fds = nfds_out.view_of()[0]
+            let fresh = std.buf.view_of(buf)
+            for i in 0..count {
+                std.Vec.push_byte(mut pending, fresh[i])
+            }
+            let nfds = nfds_out.view_of()[0].to_u64()
+            let fresh_fds = std.buf.view_of(fd_buf)
+            for i in 0..nfds {
+                pending_fds.push(fresh_fds[i])
+            }
+            // Dispatch every complete message now buffered.
+            let fd_pos = 0u64
             let at = 0u64
-            let view = std.buf.view_of(buf)
-            while at + 8 <= count {
-                let header = wlood.wire.decode_header(view, at)
+            let view_all = pending.view_of()
+            while at + 8 <= view_all.len() {
+                let header = wlood.wire.decode_header(view_all, at)
                 if header is .Some(h) {
-                    if h.size.to_u64() < 8 || at + h.size.to_u64() > count {
+                    if h.size.to_u64() < 8 || at + h.size.to_u64() > view_all.len() {
                         break // incomplete message: wait for more bytes
                     }
-                    wlood.server.dispatch(mut client, h, view[at + 8 .. at + h.size.to_u64()], fds[0..have_fds.to_u64()], mut fd_pos)?
+                    wlood.server.dispatch(mut client, h, view_all[at + 8 .. at + h.size.to_u64()], pending_fds.view_of(), mut fd_pos)?
                     at = at + h.size.to_u64()
                 } else {
                     break
                 }
+            }
+            // Drop consumed bytes/fds, keep the partial tail + its fds.
+            if at > 0 {
+                let rest = pending.slice(at, pending.len())
+                pending = rest
+            }
+            if fd_pos > 0 {
+                let rest_fds = pending_fds.slice(fd_pos, pending_fds.len())
+                pending_fds = rest_fds
             }
         }
         // Forward nested host input (pointer/keyboard) to the
@@ -228,6 +249,11 @@ fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { s
         // their descriptors — in a single sendmsg.
         wlood.nested.poll_events(mut nested)
         let queued = std.mem.replace(mut nested.events, std.Vec.new())
+        if nested.keymap_gen != client.kb_keymap_gen {
+            client.kb_keymap_format = nested.keymap_format
+            client.kb_keymap = nested.keymap_data.clone()
+            client.kb_keymap_gen = nested.keymap_gen
+        }
         for ev in move queued {
             wlood.server.dispatch_input(mut client, ev)
         }
@@ -240,14 +266,6 @@ fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { s
             client.dirty = false
             wlood.server.render(mut client, mut frame)?
             wlood.nested.present(mut nested, frame)
-        }
-        if have_fds > 0 {
-            // Descriptors not consumed by a request this round would
-            // leak; close the leftovers.
-            let fds = std.buf.view_of(fd_buf)
-            for i in fd_pos..have_fds.to_u64() {
-                std.os.close(std.os.from_raw(fds[i]))?
-            }
         }
     }
     // Client disconnected (or crashed): clear its pixels so the

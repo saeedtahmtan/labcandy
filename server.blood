@@ -124,6 +124,9 @@ pub struct Client {
     pub held_fds: Vec<std.os.Fd>
     pub sel_source: u32
     pub sel_mimes: Vec<Vec<u8>>
+    pub kb_keymap_format: u32
+    pub kb_keymap: Vec<u8>
+    pub kb_keymap_gen: u32
 }
 
 pub fn new_client() -> Client needs { std.os.Libc } {
@@ -142,6 +145,9 @@ pub fn new_client() -> Client needs { std.os.Libc } {
         held_fds: std.Vec.new(),
         sel_source: 0,
         sel_mimes: std.Vec.new(),
+        kb_keymap_format: 0,
+        kb_keymap: std.Vec.new(),
+        kb_keymap_gen: 0,
     }
     push_object(mut c, 1, Obj.Display)
     c
@@ -901,23 +907,43 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     let id = wlood.wire.read_u32(mut r)?
                     push_object(mut c, id, Obj.Pointer { surface: 0, cursor_buffer: 0, hot_x: 0, hot_y: 0 })
                 }
-                1 => { // get_keyboard: new id; send keymap (format none, empty fd)
+                1 => { // get_keyboard: new id; send keymap + repeat_info
                     let id = wlood.wire.read_u32(mut r)?
                     push_object(mut c, id, Obj.Keyboard)
-                    try {
-                        // Read fd queued in out_fds (sent with the keymap
-                        // below) and kept open in held_fds until the
-                        // caller flushes after dispatch.
-                        let f = std.sys.Fs.open("/dev/null", std.sys.OpenHow.Read)?
-                        let raw = f.borrow().raw_fd()
-                        std.Vec.push(mut c.held_fds, f)
-                        std.Vec.push(mut c.out_fds, raw)
-                        let at = emit_begin(mut c, id, 0) // wl_keyboard.keymap
-                        wlood.wire.put_u32(mut c.out, 0)
-                        wlood.wire.put_i32(mut c.out, raw)
-                        wlood.wire.put_u32(mut c.out, 0)
-                        emit_end(mut c, at, id, 0)
-                    } catch { std.sys.IoError { .. } => {} }
+                    if c.kb_keymap.len() > 0 {
+                        // Relay the host backend keymap (xkb_v1 text) like wlroots.
+                        let raw = try {
+                            let f = std.sys.Fs.open("/tmp/wlood-keymap", std.sys.OpenHow.ReadWriteCreateTrunc)?
+                            let _w = try { std.sys.Fs.write_at(f, 0, c.kb_keymap.view_of())? } catch { std.sys.IoError { .. } => 0u64 }
+                            let r0 = f.borrow().raw_fd()
+                            std.Vec.push(mut c.held_fds, f)
+                            r0
+                        } catch { std.sys.IoError { .. } => -1 }
+                        if raw >= 0 {
+                            std.Vec.push(mut c.out_fds, raw)
+                            let at = emit_begin(mut c, id, 0) // wl_keyboard.keymap
+                            wlood.wire.put_u32(mut c.out, c.kb_keymap_format)
+                            wlood.wire.put_i32(mut c.out, raw)
+                            wlood.wire.put_u32(mut c.out, c.kb_keymap.len().to_u32())
+                            emit_end(mut c, at, id, 0)
+                        }
+                    } else {
+                        try {
+                            let f = std.sys.Fs.open("/dev/null", std.sys.OpenHow.Read)?
+                            let raw = f.borrow().raw_fd()
+                            std.Vec.push(mut c.held_fds, f)
+                            std.Vec.push(mut c.out_fds, raw)
+                            let at = emit_begin(mut c, id, 0) // wl_keyboard.keymap (no_keymap)
+                            wlood.wire.put_u32(mut c.out, 0)
+                            wlood.wire.put_i32(mut c.out, raw)
+                            wlood.wire.put_u32(mut c.out, 0)
+                            emit_end(mut c, at, id, 0)
+                        } catch { std.sys.IoError { .. } => {} }
+                    }
+                    let atr = emit_begin(mut c, id, 5) // wl_keyboard.repeat_info
+                    wlood.wire.put_i32(mut c.out, 25)
+                    wlood.wire.put_i32(mut c.out, 600)
+                    emit_end(mut c, atr, id, 5)
                 }
                 2 => { // get_touch (new id arg) / release since v5 (no args)
                     if r.pos + 4 <= r.bytes.len() {
@@ -1852,9 +1878,10 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             emit_end(mut c, at, ptr_obj, 1)
         }
     } else if ev.kind == 4 {
-        // pointer button
+        // pointer button(serial, time, button, state)
         if ptr_obj != 0 {
             let at = emit_begin(mut c, ptr_obj, 2)
+            wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, ev.time)
             wlood.wire.put_u32(mut c.out, ev.button)
             wlood.wire.put_u32(mut c.out, ev.state)
@@ -1884,6 +1911,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
         }
         if kb_obj != 0 && c.kb_surface != 0 {
             let at = emit_begin(mut c, kb_obj, 2)
+            wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, ev.time)
             wlood.wire.put_u32(mut c.out, ev.key)
             wlood.wire.put_u32(mut c.out, ev.state)
@@ -1893,6 +1921,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
         // keyboard modifiers (depressed in state, latched in x, locked in y, group in button)
         if kb_obj != 0 && c.kb_surface != 0 {
             let at = emit_begin(mut c, kb_obj, 3)
+            wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, ev.state)
             wlood.wire.put_u32(mut c.out, ev.x.to_u32())
             wlood.wire.put_u32(mut c.out, ev.y.to_u32())
