@@ -1,0 +1,55 @@
+/// Converted from wlroots `backend/headless/backend.c`:
+/// headless backend create (caps DATA_PTR|DMABUF|SHM, timeline
+/// feature), start emits new_output per output, add_output
+/// names HEADLESS-N with a custom mode, emits immediately
+/// when already started.
+namespace wlood.backend.headless.backend
+
+pub fn create() -> wlood.backend.backend.Backend {
+    wlood.backend.backend.init_backend(
+        wlood.backend.backend.BackendKind.Headless,
+        wlood.backend.backend.BUFFER_CAP_DATA_PTR | wlood.backend.backend.BUFFER_CAP_DMABUF | wlood.backend.backend.BUFFER_CAP_SHM,
+        true,
+    )
+}
+
+pub fn is_headless(b: wlood.backend.backend.Backend) -> bool {
+    wlood.backend.backend.is_headless(b)
+}
+
+/// wlr_headless_add_output: returns output index, or -1.
+/// The returned bool is the new_output emission (started).
+pub fn add_output(mut b: wlood.backend.backend.Backend, width: i64, height: i64) -> (u64, bool) {
+    b.next_output_num = b.next_output_num + 1
+    let n = b.next_output_num
+    let o = wlood.types.output.output.new_output("HEADLESS-${n}")
+    wlood.types.output.output.set_description(mut o, "Headless output ${n}")
+    wlood.types.output.output.set_custom_mode(mut o, width, height, 0)
+    wlood.backend.headless.output.update_refresh(mut o, 0)
+    wlood.backend.backend.add_output(mut b, move o)
+}
+
+/// backend_start: emit new_output for all outputs.
+pub fn start(mut b: wlood.backend.backend.Backend) -> Vec<u64> {
+    wlood.backend.backend.start(mut b)
+}
+
+pub fn destroy_backend(mut b: wlood.backend.backend.Backend) {
+    wlood.backend.backend.destroy_backend(mut b)
+}
+
+test "headless backend: create caps, add/start output naming" {
+    let b = create()
+    assert is_headless(b)
+    assert b.buffer_caps == 7 && b.timeline
+    let (idx, emitted) = add_output(mut b, 800, 600)
+    assert idx == 0 && !emitted
+    assert b.outputs[0].name == "HEADLESS-1"
+    assert b.outputs[0].current_mode == 0
+    let fired = start(mut b)
+    assert fired.len() == 1
+    let (idx2, emitted2) = add_output(mut b, 1024, 768)
+    assert idx2 == 1 && emitted2 && b.outputs[1].name == "HEADLESS-2"
+    destroy_backend(mut b)
+    assert b.destroyed && b.outputs.len() == 0
+}

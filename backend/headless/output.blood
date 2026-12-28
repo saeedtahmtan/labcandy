@@ -1,0 +1,68 @@
+/// Converted from wlroots `backend/headless/output.c`:
+/// headless output test/commit (supported state mask, custom
+/// mode refresh -> frame delay, deferred present + frame
+/// timer modeled as frame_pending), cursor ops always succeed.
+namespace wlood.backend.headless.output
+
+/// WLR_OUTPUT_STATE_* bit values (wlr_output.h).
+pub const STATE_BUFFER: u64 = 1 << 0
+pub const STATE_DAMAGE: u64 = 1 << 1
+pub const STATE_MODE: u64 = 1 << 2
+pub const STATE_ENABLED: u64 = 1 << 3
+pub const STATE_SCALE: u64 = 1 << 4
+pub const STATE_TRANSFORM: u64 = 1 << 5
+
+pub const STATE_BACKEND_OPTIONAL: u64 = 1 << 15
+
+/// SUPPORTED_OUTPUT_STATE in headless/output.c.
+pub const SUPPORTED: u64 = STATE_BACKEND_OPTIONAL | STATE_BUFFER | STATE_MODE | STATE_ENABLED
+
+pub const DEFAULT_REFRESH_MHZ: i64 = 60000
+
+pub fn update_refresh(mut o: wlood.types.output.output.Output, refresh_mhz: i64) {
+    let r = if refresh_mhz <= 0 { DEFAULT_REFRESH_MHZ } else { refresh_mhz }
+    o.frame_delay_us = (1000 * 1000000) / r
+    // frame_delay in C is microseconds: 1e6 / (refresh_mhz/1000)
+    o.frame_delay_us = 1000000000 / r
+}
+
+/// output_test: reject unsupported committed fields.
+pub fn test_state(committed: u64) -> bool {
+    (committed & ~SUPPORTED) == 0
+}
+
+/// output_commit core: mode refresh update + enabled present
+/// deferral (frame_pending) + commit_seq advance.
+pub fn commit(mut o: wlood.types.output.output.Output, committed: u64, custom_refresh_mhz: i64) -> bool {
+    if !test_state(committed) {
+        return false
+    }
+    if (committed & STATE_MODE) != 0 {
+        update_refresh(mut o, custom_refresh_mhz)
+    }
+    if o.enabled {
+        o.commit_seq = o.commit_seq + 1
+        o.frame_pending = true
+    }
+    true
+}
+
+pub fn set_cursor() -> bool {
+    true
+}
+
+pub fn move_cursor() -> bool {
+    true
+}
+
+test "headless output: state mask, refresh delay, commit schedules frame" {
+    assert test_state(STATE_MODE | STATE_BUFFER)
+    assert !test_state(STATE_SCALE)
+    let o = wlood.types.output.output.new_output("HEADLESS-1")
+    update_refresh(mut o, 60000)
+    assert o.frame_delay_us == 16666
+    update_refresh(mut o, 0)
+    assert o.frame_delay_us == 16666
+    assert commit(mut o, STATE_MODE, 120000)
+    assert o.frame_delay_us == 8333 && o.frame_pending && o.commit_seq == 1
+}

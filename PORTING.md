@@ -8,7 +8,7 @@ glue modules are marked `extra`.
 
 | wlroots | Blood (wlood) | Status |
 |---|---|---|
-| `backend/backend.c` | `backend/backend.blood` | pending |
+| `backend/backend.c` | `backend/backend.blood` | converted: backend kinds/caps/features, start/destroy dispatch, drm-fd, output ownership |
 | `backend/drm/atomic.c` | `backend/drm/atomic.blood` | pending |
 | `backend/drm/backend.c` | `backend/drm/backend.blood` | pending |
 | `backend/drm/drm.c` | `backend/drm/drm.blood` | pending |
@@ -19,8 +19,8 @@ glue modules are marked `extra`.
 | `backend/drm/properties.c` | `backend/drm/properties.blood` | pending |
 | `backend/drm/renderer.c` | `backend/drm/renderer.blood` | pending |
 | `backend/drm/util.c` | `backend/drm/util.blood` | pending |
-| `backend/headless/backend.c` | `backend/headless/backend.blood` | pending |
-| `backend/headless/output.c` | `backend/headless/output.blood` | pending |
+| `backend/headless/backend.c` | `backend/headless/backend.blood` | converted: create (caps+timeline), start new_output emission, add_output HEADLESS-N |
+| `backend/headless/output.c` | `backend/headless/output.blood` | converted: supported-state mask, test/commit, refresh->frame delay, deferred present/frame_pending |
 | `backend/libinput/backend.c` | `backend/libinput/backend.blood` | pending |
 | `backend/libinput/events.c` | `backend/libinput/events.blood` | pending |
 | `backend/libinput/keyboard.c` | `backend/libinput/keyboard.blood` | pending |
@@ -29,7 +29,7 @@ glue modules are marked `extra`.
 | `backend/libinput/tablet_pad.c` | `backend/libinput/tablet_pad.blood` | pending |
 | `backend/libinput/tablet_tool.c` | `backend/libinput/tablet_tool.blood` | pending |
 | `backend/libinput/touch.c` | `backend/libinput/touch.blood` | pending |
-| `backend/multi/backend.c` | `backend/multi/backend.blood` | pending |
+| `backend/multi/backend.c` | `backend/multi/backend.blood` | converted: sub-backend fan-out, caps intersection + timeline feature refresh, drm-fd passthrough, add/remove |
 | `backend/session/session.c` | `backend/session/session.blood` | pending |
 | `backend/wayland/backend.c` | `backend/wayland/backend.blood` | pending |
 | `backend/wayland/output.c` | `backend/wayland/output.blood` | pending |
@@ -105,7 +105,7 @@ glue modules are marked `extra`.
 | `types/ext_image_capture_source_v1/output.c` | `types/ext_image_capture_source_v1/output.blood` | pending |
 | `types/ext_image_capture_source_v1/scene.c` | `types/ext_image_capture_source_v1/scene.blood` | pending |
 | `types/output/cursor.c` | `types/output/cursor.blood` | pending |
-| `types/output/output.c` | `types/output/output.blood` | pending |
+| `types/output/output.c` | `types/output/output.blood` | converted (core): modes/custom mode, enabled/scale/transform, commit_seq, frame scheduling flags (protocol emission pending wire layer) |
 | `types/output/render.c` | `types/output/render.blood` | pending |
 | `types/output/state.c` | `types/output/state.blood` | pending |
 | `types/output/swapchain.c` | `types/output/swapchain.blood` | pending |

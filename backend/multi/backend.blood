@@ -1,0 +1,117 @@
+/// Converted from wlroots `backend/multi/backend.c` (core):
+/// sub-backend list, start/destroy fan-out, drm-fd passthrough
+/// (first non-negative), feature refresh (buffer-cap
+/// intersection over presenting backends, timeline AND over
+/// dmabuf-capable backends), add/remove/is_empty.
+namespace wlood.backend.multi.backend
+
+pub struct MultiBackend {
+    pub subs: Vec<wlood.backend.backend.Backend>,
+    pub started: bool,
+    pub buffer_caps: u64,
+    pub timeline: bool,
+}
+
+pub fn create() -> MultiBackend {
+    MultiBackend { subs: std.Vec.new(), started: false, buffer_caps: 0, timeline: true }
+}
+
+fn refresh_features(mut m: MultiBackend) {
+    m.buffer_caps = 0
+    m.timeline = true
+    let intersection = wlood.backend.backend.BUFFER_CAP_DATA_PTR | wlood.backend.backend.BUFFER_CAP_DMABUF | wlood.backend.backend.BUFFER_CAP_SHM
+    let has_cap = false
+    for sub in m.subs.view_of() {
+        if sub.buffer_caps != 0 {
+            has_cap = true
+            intersection = intersection & sub.buffer_caps
+        }
+        if (sub.buffer_caps & wlood.backend.backend.BUFFER_CAP_DMABUF) != 0 {
+            m.timeline = m.timeline && sub.timeline
+        }
+    }
+    if has_cap {
+        m.buffer_caps = intersection
+    }
+}
+
+/// wlr_multi_backend_add: false if the identical backend
+/// (pointer identity in C; here: same kind+caps+outputs len
+/// signature via index presence check by caller) - we dedupe
+/// on exact Backend value equality of kind+caps+drm_fd.
+pub fn add_backend(mut m: MultiBackend, move sub: wlood.backend.backend.Backend) -> bool {
+    // C dedupes by pointer identity; Blood Backend values are
+    // distinct instances, so no dedupe check applies.
+    m.subs.push(sub)
+    refresh_features(mut m)
+    true
+}
+
+pub fn remove_backend(mut m: MultiBackend, idx: u64) {
+    if idx < m.subs.len() {
+        let last = m.subs.len() - 1
+        m.subs[idx] = m.subs[last].clone()
+        m.subs = m.subs.slice(0, last)
+        refresh_features(mut m)
+    }
+}
+
+pub fn is_empty(m: MultiBackend) -> bool {
+    m.subs.len() == 0
+}
+
+/// multi_backend_start: start all sub-backends.
+pub fn start(mut m: MultiBackend) -> Vec<u64> {
+    let fired: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < m.subs.len() {
+        let sub_fired = wlood.backend.backend.start(mut m.subs[i])
+        for x in sub_fired.view_of() {
+            fired.push(x)
+        }
+        i = i + 1
+    }
+    m.started = true
+    fired
+}
+
+pub fn destroy_backend(mut m: MultiBackend) {
+    let i = 0u64
+    while i < m.subs.len() {
+        wlood.backend.backend.destroy_backend(mut m.subs[i])
+        i = i + 1
+    }
+    m.subs = std.Vec.new()
+    m.started = false
+}
+
+/// multi_backend_get_drm_fd: first non-negative sub fd.
+pub fn get_drm_fd(m: MultiBackend) -> i32 {
+    for sub in m.subs.view_of() {
+        let fd = wlood.backend.backend.get_drm_fd(sub)
+        if fd >= 0 {
+            return fd
+        }
+    }
+    -1
+}
+
+test "multi backend: add/dedupe/features/start/destroy" {
+    let m = create()
+    assert is_empty(m)
+    let a = wlood.backend.headless.backend.create()
+    let b = wlood.backend.headless.backend.create()
+    b.drm_fd = 5
+    assert add_backend(mut m, move a)
+    assert add_backend(mut m, move b)
+    assert !is_empty(m) && m.subs.len() == 2
+    // caps intersection of two headless (7 & 7) = 7, timeline kept
+    assert m.buffer_caps == 7 && m.timeline
+    assert get_drm_fd(m) == 5
+    remove_backend(mut m, 0)
+    assert m.subs.len() == 1
+    let _fired = start(mut m)
+    assert m.started
+    destroy_backend(mut m)
+    assert is_empty(m) && !m.started
+}

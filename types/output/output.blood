@@ -1,0 +1,117 @@
+/// Converted from wlroots `types/output/output.c` (core state):
+/// output modes, current mode/custom mode, enabled/scale/
+/// transform, commit sequencing and frame scheduling flags.
+/// Protocol resource emission (wl_output global events) lands
+/// with the protocol layer; this module is the state machine
+/// those events are driven from, mirroring wlr_output fields.
+namespace wlood.types.output.output
+
+pub struct Mode {
+    pub width: i64,
+    pub height: i64,
+    pub refresh_mhz: i64,
+    pub picture_aspect: i64,
+    pub preferred: bool,
+}
+
+pub struct Output {
+    pub name: str,
+    pub description: str,
+    pub make: str,
+    pub model: str,
+    pub serial: str,
+    pub modes: Vec<Mode>,
+    pub current_mode: i64,
+    pub scale: f64,
+    pub transform: i64,
+    pub enabled: bool,
+    pub commit_seq: u64,
+    pub frame_pending: bool,
+    pub frame_delay_us: i64,
+    pub phys_width_mm: i64,
+    pub phys_height_mm: i64,
+    pub subpixel: i64,
+    pub destroyed: bool,
+}
+
+pub fn new_output(name: str) -> Output {
+    Output {
+        name: name.clone(), description: "".clone(), make: "".clone(), model: "".clone(), serial: "".clone(),
+        modes: std.Vec.new(), current_mode: -1, scale: 1.0, transform: 0,
+        enabled: true, commit_seq: 0, frame_pending: false, frame_delay_us: 16666,
+        phys_width_mm: 0, phys_height_mm: 0, subpixel: 0, destroyed: false,
+    }
+}
+
+pub fn set_name(mut o: Output, name: str) {
+    o.name = name.clone()
+}
+
+pub fn set_description(mut o: Output, description: str) {
+    o.description = description.clone()
+}
+
+/// Add a mode; returns its index. First mode becomes current
+/// only via set_mode (wlroots: modes added then chosen by state).
+pub fn add_mode(mut o: Output, width: i64, height: i64, refresh_mhz: i64, picture_aspect: i64, preferred: bool) -> i64 {
+    let idx = o.modes.len()
+    o.modes.push(Mode { width, height, refresh_mhz, picture_aspect, preferred })
+    idx.to_i64()
+}
+
+/// Custom mode (wlr_output_state_set_custom_mode): find or add
+/// an exact (w,h,refresh) mode and make it current.
+pub fn set_custom_mode(mut o: Output, width: i64, height: i64, refresh_mhz: i64) {
+    let i = 0u64
+    while i < o.modes.len() {
+        let m = o.modes[i]
+        if m.width == width && m.height == height && m.refresh_mhz == refresh_mhz {
+            o.current_mode = i.to_i64()
+            return
+        }
+        i = i + 1
+    }
+    let idx = add_mode(mut o, width, height, refresh_mhz, 0, false)
+    o.current_mode = idx
+}
+
+pub fn current_mode(o: Output) -> Mode {
+    if o.current_mode >= 0 && o.current_mode.to_u64() < o.modes.len() {
+        return o.modes[o.current_mode.to_u64()]
+    }
+    Mode { width: 0, height: 0, refresh_mhz: 60000, picture_aspect: 0, preferred: false }
+}
+
+pub fn set_enabled(mut o: Output, enabled: bool) {
+    o.enabled = enabled
+}
+
+/// wlr_output_send_frame: consume a pending frame (event loop
+/// timer fired). Returns whether a frame was pending.
+pub fn send_frame(mut o: Output) -> bool {
+    if !o.frame_pending {
+        return false
+    }
+    o.frame_pending = false
+    true
+}
+
+/// Schedule next frame after a present (commit_seq advance is
+/// done by the backend impl commit, as in wlroots).
+pub fn schedule_frame(mut o: Output) {
+    o.frame_pending = true
+}
+
+test "output: modes, custom mode reuse, frame pending" {
+    let o = new_output("HEADLESS-1")
+    set_custom_mode(mut o, 1920, 1080, 60000)
+    assert o.current_mode == 0
+    set_custom_mode(mut o, 1920, 1080, 60000)
+    assert o.modes.len() == 1
+    set_custom_mode(mut o, 1280, 720, 60000)
+    assert o.modes.len() == 2 && current_mode(o).width == 1280
+    assert !send_frame(mut o)
+    schedule_frame(mut o)
+    assert send_frame(mut o)
+    assert !send_frame(mut o)
+}
