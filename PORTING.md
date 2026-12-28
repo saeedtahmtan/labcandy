@@ -14,7 +14,7 @@ glue modules are marked `extra`.
 | `backend/drm/drm.c` | `backend/drm/drm.blood` | converted (sub-agent): iface selection, plane assignment, connector/mode building, pageflip/cursor records (plane-assign bug fixed) |
 | `backend/drm/fb.c` | `backend/drm/fb.blood` | converted (sub-agent): fb registry/poison, AddFB2-modifier planning, opaque substitute validation |
 | `backend/drm/legacy.c` | `backend/drm/legacy.blood` | converted (sub-agent): legacy test rules, gamma ramp, commit-plan records, hardware wrappers via shim |
-| `backend/drm/libliftoff.c` | `backend/drm/libliftoff.blood` | pending |
+| `backend/drm/libliftoff.c` | `backend/drm/libliftoff.blood` | converted (sub-agent): layer property programming records + commit via atomic shim |
 | `backend/drm/monitor.c` | `backend/drm/monitor.blood` | converted (sub-agent): add-card pipeline records (open-KMS/create/multi-add/start) |
 | `backend/drm/properties.c` | `backend/drm/properties.blood` | converted (sub-agent): property tables + scan-fill + enum/range lookups (range-mask test fixed) |
 | `backend/drm/renderer.c` | `backend/drm/renderer.blood` | converted (sub-agent): mgpu renderer init validation, blit sequencing, plane format picking |
@@ -153,8 +153,8 @@ glue modules are marked `extra`.
 | `types/wlr_keyboard_group.c` | `types/wlr_keyboard_group.blood` | converted: device grouping, key dedupe counting, modifiers/keymap/repeat sync, enter/leave refresh |
 | `types/wlr_keyboard_shortcuts_inhibit_v1.c` | `types/wlr_keyboard_shortcuts_inhibit_v1.blood` | converted: focus-gated inhibitor create, focus-loss deactivation, destroy |
 | `types/wlr_layer_shell_v1.c` | `types/wlr_layer_shell_v1.blood` | converted (sub-agent): layer state, ack serials, arrange math (exclusive zones, margins, anchors) from scene layer_shell |
-| `types/wlr_linux_dmabuf_v1.c` | `types/wlr_linux_dmabuf_v1.blood` | pending |
-| `types/wlr_linux_drm_syncobj_v1.c` | `types/wlr_linux_drm_syncobj_v1.blood` | pending |
+| `types/wlr_linux_dmabuf_v1.c` | `types/wlr_linux_dmabuf_v1.blood` | converted: buffer params validation (planes/modifier/bounds), dmabuf buffer creation, feedback compile (union table + tranche indices) |
+| `types/wlr_linux_drm_syncobj_v1.c` | `types/wlr_linux_drm_syncobj_v1.blood` | converted: per-surface acquire/release point synced state, client-commit validation (NO_BUFFER/NO_ACQUIRE/NO_RELEASE/CONFLICTING), commit locking |
 | `types/wlr_output_layer.c` | `types/wlr_output_layer.blood` | converted (sub-agent): output layers commit/reorder/damage/feedback records |
 | `types/wlr_output_layout.c` | `types/wlr_output_layout.blood` | converted: reconfigure auto-placement, contains/intersects/output_at/coords/closest_point/get_box/center/adjacent/farthest |
 | `types/wlr_output_management_v1.c` | `types/wlr_output_management_v1.blood` | pending |

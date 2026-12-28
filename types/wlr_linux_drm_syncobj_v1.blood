@@ -1,0 +1,183 @@
+/// Converted from wlroots `types/wlr_linux_drm_syncobj_v1.c`:
+/// per-surface syncobj state (acquire/release timeline+point
+/// synced from pending on buffer commits), client-commit
+/// validation (NO_BUFFER / NO_ACQUIRE_POINT /
+/// NO_RELEASE_POINT / CONFLICTING_POINTS), surface commit
+/// locking on acquire timeline, release merger arming.
+/// Timeline objects are manager-registry indices into
+/// wlood.render.drm_syncobj timelines (caller owns manager).
+namespace wlood.types.wlr_linux_drm_syncobj_v1
+
+pub const ERR_NO_SURFACE: i64 = 0
+pub const ERR_NO_BUFFER: i64 = 1
+pub const ERR_NO_ACQUIRE_POINT: i64 = 2
+pub const ERR_NO_RELEASE_POINT: i64 = 3
+pub const ERR_CONFLICTING_POINTS: i64 = 4
+
+pub struct PointState {
+    pub acquire_timeline: i64,
+    pub acquire_point: u64,
+    pub release_timeline: i64,
+    pub release_point: u64,
+    pub committed: bool,
+}
+
+pub struct SyncobjSurface {
+    pub surface_id: u64,
+    pub pending: PointState,
+    pub current: PointState,
+    /// Pending surface commit seq locked on acquire timeline
+    /// (-1 = none locked; mirrors cached_seq in C).
+    pub locked_seq: i64,
+    pub inert: bool,
+}
+
+pub struct SyncobjManager {
+    pub surfaces: Vec<SyncobjSurface>,
+    pub next_seq: u32,
+}
+
+pub fn new_manager() -> SyncobjManager {
+    SyncobjManager { surfaces: std.Vec.new(), next_seq: 1 }
+}
+
+fn empty_points() -> PointState {
+    PointState { acquire_timeline: -1, acquire_point: 0, release_timeline: -1, release_point: 0, committed: false }
+}
+
+pub fn find(mgr: SyncobjManager, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.surfaces.len() {
+        if mgr.surfaces[i].surface_id == surface_id && !mgr.surfaces[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// manager_handle_get_surface (duplicate -> false).
+pub fn get_surface(mut mgr: SyncobjManager, surface_id: u64) -> (bool, u64) {
+    if find(mgr, surface_id) >= 0 {
+        return (false, 0)
+    }
+    let at = mgr.surfaces.len()
+    mgr.surfaces.push(SyncobjSurface {
+        surface_id, pending: empty_points(), current: empty_points(),
+        locked_seq: -1, inert: false,
+    })
+    (true, at)
+}
+
+/// surface_handle_set_acquire_point (hi/lo u64 split).
+pub fn set_acquire_point(mut mgr: SyncobjManager, idx: u64, timeline_idx: i64, point_hi: u32, point_lo: u32) -> bool {
+    if mgr.surfaces[idx].inert {
+        return false
+    }
+    mgr.surfaces[idx].pending.acquire_timeline = timeline_idx
+    mgr.surfaces[idx].pending.acquire_point = point_hi.to_u64() << 32 | point_lo.to_u64()
+    true
+}
+
+pub fn set_release_point(mut mgr: SyncobjManager, idx: u64, timeline_idx: i64, point_hi: u32, point_lo: u32) -> bool {
+    if mgr.surfaces[idx].inert {
+        return false
+    }
+    mgr.surfaces[idx].pending.release_timeline = timeline_idx
+    mgr.surfaces[idx].pending.release_point = point_hi.to_u64() << 32 | point_lo.to_u64()
+    true
+}
+
+/// surface_handle_client_commit validation. pending_buffer:
+/// whether the surface pending state has a buffer attached
+/// (WLR_SURFACE_STATE_BUFFER in pending.committed comes from
+/// the surface state; caller passes has_buffer + committed_buffer flag).
+/// Returns (ok, error_code).
+pub fn on_client_commit(mgr: SyncobjManager, idx: u64, pending_has_buffer: bool, pending_committed_buffer: bool) -> (bool, i64) {
+    let p = mgr.surfaces[idx].pending
+    if p.acquire_timeline >= 0 && !pending_has_buffer {
+        return (false, ERR_NO_BUFFER)
+    }
+    if p.release_timeline >= 0 && !pending_has_buffer {
+        return (false, ERR_NO_BUFFER)
+    }
+    if p.acquire_timeline < 0 && pending_has_buffer {
+        return (false, ERR_NO_ACQUIRE_POINT)
+    }
+    if p.release_timeline < 0 && pending_has_buffer {
+        return (false, ERR_NO_RELEASE_POINT)
+    }
+    if p.acquire_timeline >= 0 && p.release_timeline == p.acquire_timeline && p.acquire_point >= p.release_point {
+        return (false, ERR_CONFLICTING_POINTS)
+    }
+    let _ = pending_committed_buffer
+    (true, -1)
+}
+
+/// surface_synced_commit: move pending->current when the
+/// commit attached a buffer; arm release merger record.
+/// Returns true when a release merger should be armed
+/// (current.release_timeline set).
+pub fn on_synced_commit(mut mgr: SyncobjManager, idx: u64, attached_buffer: bool) -> bool {
+    if mgr.surfaces[idx].inert {
+        return false
+    }
+    if !attached_buffer {
+        return false
+    }
+    mgr.surfaces[idx].current = mgr.surfaces[idx].pending
+    mgr.surfaces[idx].pending = empty_points()
+    mgr.surfaces[idx].current.committed = true
+    let armed = mgr.surfaces[idx].current.release_timeline >= 0
+    mgr.surfaces[idx].current.committed = false
+    armed
+}
+
+/// lock_surface_commit outcome: locks pending seq when an
+/// acquire timeline is present (C locks cached surface state).
+pub fn lock_commit(mut mgr: SyncobjManager, idx: u64) -> bool {
+    if mgr.surfaces[idx].pending.acquire_timeline < 0 {
+        return true
+    }
+    if mgr.surfaces[idx].locked_seq >= 0 {
+        return true
+    }
+    mgr.surfaces[idx].locked_seq = mgr.next_seq.to_i64()
+    mgr.next_seq = mgr.next_seq + 1
+    true
+}
+
+pub fn surface_destroyed(mut mgr: SyncobjManager, surface_id: u64) {
+    let idx = find(mgr, surface_id)
+    if idx >= 0 {
+        mgr.surfaces[idx.to_u64()].inert = true
+        mgr.surfaces[idx.to_u64()].locked_seq = -1
+    }
+}
+
+test "syncobj surface: point validation matrix" {
+    let mgr = new_manager()
+    let (ok, idx) = get_surface(mut mgr, 1)
+    assert ok
+    let (ok2, _) = get_surface(mut mgr, 1)
+    assert !ok2
+    // no points + no buffer: fine
+    assert on_client_commit(mgr, idx, false, false).0
+    // acquire without buffer -> NO_BUFFER
+    set_acquire_point(mut mgr, idx, 0, 0, 5)
+    let (ok3, err3) = on_client_commit(mgr, idx, false, false)
+    assert !ok3 && err3 == ERR_NO_BUFFER
+    // buffer without release -> NO_RELEASE_POINT
+    let (ok4, err4) = on_client_commit(mgr, idx, true, true)
+    assert !ok4 && err4 == ERR_NO_RELEASE_POINT
+    set_release_point(mut mgr, idx, 0, 0, 3)
+    // acquire(5) >= release(3) same timeline -> CONFLICTING
+    let (ok5, err5) = on_client_commit(mgr, idx, true, true)
+    assert !ok5 && err5 == ERR_CONFLICTING_POINTS
+    set_release_point(mut mgr, idx, 0, 0, 9)
+    assert on_client_commit(mgr, idx, true, true).0
+    assert lock_commit(mut mgr, idx)
+    assert mgr.surfaces[idx].locked_seq >= 0
+    assert on_synced_commit(mut mgr, idx, true)
+    assert mgr.surfaces[idx].current.acquire_point == 5
+}

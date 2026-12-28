@@ -1,0 +1,257 @@
+/// Converted from wlroots `types/wlr_linux_dmabuf_v1.c`:
+/// zwp_linux_buffer_params_v1 plane accumulation + validation
+/// (already-used, plane idx/set, modifier consistency,
+/// incomplete/gap, dimensions, per-plane bounds via file
+/// sizes), dmabuf buffer creation with check callback, and
+/// feedback compilation (union format table + per-tranche
+/// indices) with main-device/tranche event records.
+/// File sizes are caller-supplied (lseek results, -1 = skip
+/// plane checks) mirroring the C lseek(SEEK_END) logic.
+namespace wlood.types.wlr_linux_dmabuf_v1
+
+pub const ERR_INVALID_FORMAT: i64 = 0
+pub const ERR_PLANE_IDX: i64 = 1
+pub const ERR_PLANE_SET: i64 = 2
+pub const ERR_INCOMPLETE: i64 = 3
+pub const ERR_INVALID_DIMENSIONS: i64 = 4
+pub const ERR_OUT_OF_BOUNDS: i64 = 5
+pub const ERR_ALREADY_USED: i64 = 6
+pub const ERR_INVALID_WL_BUFFER: i64 = 7
+
+pub const MAX_PLANES: u64 = 4
+
+pub struct Plane {
+    pub fd: i32,
+    pub offset: u64,
+    pub stride: u64,
+}
+
+pub struct BufferParams {
+    pub planes: Vec<Plane>,
+    pub has_plane: Vec<bool>,
+    pub modifier: u64,
+    pub has_modifier: bool,
+    pub used: bool,
+    pub inert: bool,
+}
+
+fn empty_buffer_for(id: u64) -> wlood.types.buffer.buffer.Buffer {
+    wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.Dmabuf, 0, 0, 0, 0, std.Vec.new())
+}
+
+fn fail_outcome(status: i64, code: i64, buffer_obj_id: u64) -> CreateOutcome {
+    CreateOutcome { status, error_code: code, created_event: false, buffer: empty_buffer_for(buffer_obj_id), attrs: wlood.types.buffer.buffer.empty_dmabuf() }
+}
+
+pub fn new_params() -> BufferParams {
+    let has: Vec<bool> = std.Vec.new()
+    let planes: Vec<Plane> = std.Vec.new()
+    let i = 0u64
+    while i < MAX_PLANES {
+        has.push(false)
+        planes.push(Plane { fd: -1, offset: 0, stride: 0 })
+        i = i + 1
+    }
+    BufferParams { planes, has_plane: has, modifier: 0, has_modifier: false, used: false, inert: false }
+}
+
+/// params_add. Returns error code or -1.
+pub fn params_add(mut p: BufferParams, fd: i32, plane_idx: u64, offset: u64, stride: u64, modifier_hi: u32, modifier_lo: u32) -> i64 {
+    if p.inert || p.used {
+        return ERR_ALREADY_USED
+    }
+    if plane_idx >= MAX_PLANES {
+        return ERR_PLANE_IDX
+    }
+    if p.has_plane[plane_idx] {
+        return ERR_PLANE_SET
+    }
+    let modifier = modifier_hi.to_u64() << 32 | modifier_lo.to_u64()
+    if p.has_modifier && modifier != p.modifier {
+        return ERR_INVALID_FORMAT
+    }
+    p.modifier = modifier
+    p.has_modifier = true
+    p.planes[plane_idx] = Plane { fd, offset, stride }
+    p.has_plane[plane_idx] = true
+    -1
+}
+
+pub struct CreateOutcome {
+    pub status: i64,
+    /// 0 ok, 1 failed-event (create), 2 protocol error (code in status)
+    pub error_code: i64,
+    pub created_event: bool,
+    pub buffer: wlood.types.buffer.buffer.Buffer,
+    pub attrs: wlood.types.buffer.buffer.DmabufAttrs,
+}
+
+/// params_create_common validation + buffer creation.
+/// file_sizes[i] = lseek(fd,0,SEEK_END) result or -1 to skip.
+/// check_ok models the check_dmabuf_callback result.
+pub fn create_common(mut p: BufferParams, buffer_id: u64, width: i64, height: i64, format: u32, flags: u32, file_sizes: [i64], check_ok: bool, buffer_obj_id: u64) -> CreateOutcome {
+    let empty_buf = wlood.types.buffer.buffer.init_buffer(buffer_obj_id, wlood.types.buffer.buffer.BufferKind.Dmabuf, 0, 0, 0, 0, std.Vec.new())
+    let fail_status = 0i64
+    let _ = fail_status
+    if p.inert || p.used {
+        return fail_outcome(2, ERR_ALREADY_USED, buffer_obj_id)
+    }
+    // params object becomes inert after create (freed in C)
+    p.used = true
+    let n_planes: u64 = 0
+    let i = 0u64
+    while i < MAX_PLANES {
+        if p.has_plane[i] {
+            n_planes = n_planes + 1
+        }
+        i = i + 1
+    }
+    if n_planes == 0 {
+        return fail_outcome(2, ERR_INCOMPLETE, buffer_obj_id)
+    }
+    if !p.has_plane[0] {
+        return fail_outcome(2, ERR_INCOMPLETE, buffer_obj_id)
+    }
+    if (p.has_plane[3] || p.has_plane[2]) && !(p.has_plane[2] && p.has_plane[1]) {
+        return fail_outcome(2, ERR_INCOMPLETE, buffer_obj_id)
+    }
+    if flags != 0 {
+        // unknown/unsupported flags: C errors INVALID_FORMAT for
+        // unknown bits at v1, then err_failed for nonzero known
+        return fail_outcome(1, ERR_INVALID_WL_BUFFER, buffer_obj_id)
+    }
+    if width < 1 || height < 1 {
+        return fail_outcome(2, ERR_INVALID_DIMENSIONS, buffer_obj_id)
+    }
+    let pi = 0u64
+    while pi < n_planes {
+        let pl = p.planes[pi]
+        if pl.offset + pl.stride > 4294967295u64 {
+            return fail_outcome(2, ERR_OUT_OF_BOUNDS, buffer_obj_id)
+        }
+        if pl.offset + pl.stride * height.to_u64() > 4294967295u64 {
+            return fail_outcome(2, ERR_OUT_OF_BOUNDS, buffer_obj_id)
+        }
+        let size = if pi < file_sizes.len() { file_sizes[pi] } else { -1 }
+        if size >= 0 {
+            if pl.offset > size.to_u64() {
+                return fail_outcome(2, ERR_OUT_OF_BOUNDS, buffer_obj_id)
+            }
+            if pl.offset + pl.stride > size.to_u64() || pl.stride == 0 {
+                return fail_outcome(2, ERR_OUT_OF_BOUNDS, buffer_obj_id)
+            }
+            if pi == 0 && pl.offset + pl.stride * height.to_u64() > size.to_u64() {
+                return fail_outcome(2, ERR_OUT_OF_BOUNDS, buffer_obj_id)
+            }
+        }
+        pi = pi + 1
+    }
+    if !check_ok {
+        return fail_outcome(1, ERR_INVALID_WL_BUFFER, buffer_obj_id)
+    }
+    let attrs = wlood.types.buffer.buffer.empty_dmabuf()
+    attrs.width = width
+    attrs.height = height
+    attrs.format = format
+    attrs.modifier = p.modifier
+    let j = 0u64
+    while j < n_planes {
+        attrs.planes.push(p.planes[j])
+        j = j + 1
+    }
+    let buf = wlood.types.buffer.dmabuf.create(buffer_obj_id, attrs)
+    buf.dmabuf = wlood.types.buffer.buffer.clone_dmabuf(attrs)
+    CreateOutcome { status: 0, error_code: -1, created_event: buffer_id == 0, buffer: buf, attrs }
+}
+
+// -- Feedback compilation (feedback_compile in C) --
+
+pub struct Tranche {
+    pub target_device: i64,
+    pub flags: u32,
+    pub formats: wlood.render.drm_format_set.DrmFormatSet,
+}
+
+pub struct TableEntry {
+    pub format: u32,
+    pub modifier: u64,
+}
+
+pub struct CompiledTranche {
+    pub target_device: i64,
+    pub flags: u32,
+    pub indices: Vec<u16>,
+}
+
+pub struct CompiledFeedback {
+    pub main_device: i64,
+    pub table: Vec<TableEntry>,
+    pub tranches: Vec<CompiledTranche>,
+}
+
+fn set_index(set: wlood.render.drm_format_set.DrmFormatSet, format: u32, modifier: u64) -> i64 {
+    let idx = 0i64
+    for f in set.formats.view_of() {
+        for m in f.modifiers.view_of() {
+            if f.format == format && m == modifier {
+                return idx
+            }
+            idx = idx + 1
+        }
+    }
+    -1
+}
+
+/// feedback_compile: union all tranche formats into one
+/// table, per-tranche u16 indices into it.
+pub fn compile_feedback(main_device: i64, tranches: [Tranche]) -> (bool, CompiledFeedback) {
+    let empty = CompiledFeedback { main_device, table: std.Vec.new(), tranches: std.Vec.new() }
+    if tranches.len() == 0 {
+        return (false, empty)
+    }
+    let all = wlood.render.drm_format_set.new_set()
+    for t in tranches {
+        all = wlood.render.drm_format_set.set_union(all, t.formats)
+    }
+    let table: Vec<TableEntry> = std.Vec.new()
+    for f in all.formats.view_of() {
+        for m in f.modifiers.view_of() {
+            table.push(TableEntry { format: f.format, modifier: m })
+        }
+    }
+    if table.len() == 0 {
+        return (false, empty)
+    }
+    let compiled_tranches: Vec<CompiledTranche> = std.Vec.new()
+    for t in tranches {
+        let indices: Vec<u16> = std.Vec.new()
+        for f in t.formats.formats.view_of() {
+            for m in f.modifiers.view_of() {
+                let ix = set_index(all, f.format, m)
+                if ix < 0 {
+                    return (false, empty)
+                }
+                indices.push(ix.to_u16())
+            }
+        }
+        compiled_tranches.push(CompiledTranche { target_device: t.target_device, flags: t.flags, indices })
+    }
+    (true, CompiledFeedback { main_device, table, tranches: compiled_tranches })
+}
+
+test "linux dmabuf: params validation and feedback compile" {
+    let p = new_params()
+    assert params_add(mut p, 10, 0, 0, 256, 0, 0) == -1
+    assert params_add(mut p, 11, 0, 0, 256, 0, 0) == ERR_PLANE_SET
+    assert params_add(mut p, 11, 4, 0, 256, 0, 0) == ERR_PLANE_IDX
+    assert params_add(mut p, 11, 1, 0, 256, 0, 7) == ERR_INVALID_FORMAT
+    let out = create_common(mut p, 0, 64, 64, wlood.render.drm_fourcc.XRGB8888, 0, [16384], true, 42)
+    assert out.status == 0 && out.created_event && out.attrs.planes.len() == 1
+    // feedback compile: union table + indices
+    let f1 = wlood.render.drm_format_set.format_init(wlood.render.drm_fourcc.XRGB8888)
+    wlood.render.drm_format_set.format_add(mut f1, 0)
+    let set1 = wlood.render.drm_format_set.DrmFormatSet { formats: std.Vec.new() }
+    set1.formats.push(f1)
+    let (ok, compiled) = compile_feedback(-1, [Tranche { target_device: -1, flags: 0, formats: set1.clone() }])
+    assert ok && compiled.table.len() == 1 && compiled.tranches[0].indices[0] == 0
+}
