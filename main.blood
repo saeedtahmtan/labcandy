@@ -406,24 +406,9 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 for r in wlood.server.damage_rects(mut conns[dmi].client) {
                     damages.push(r)
                 }
-                let has_ptr = wlood.server.has_ptr_surface(conns[dmi].client)
-                let px = conns[dmi].client.ptr_x
-                let py = conns[dmi].client.ptr_y
-                if has_ptr != conns[dmi].last_ptr_has || (has_ptr && (px != conns[dmi].last_ptr_x || py != conns[dmi].last_ptr_y)) {
-                    if conns[dmi].last_ptr_has {
-                        damages.push(wlood.server.WinRect { x0: conns[dmi].last_ptr_x - 40, y0: conns[dmi].last_ptr_y - 40, x1: conns[dmi].last_ptr_x + 40, y1: conns[dmi].last_ptr_y + 40 })
-                    }
-                    if has_ptr {
-                        damages.push(wlood.server.WinRect { x0: px - 40, y0: py - 40, x1: px + 40, y1: py + 40 })
-                    }
-                    // NOTE: last_ptr_* NOT advanced here. If this
-                    // frame's present is throttled, the damage is
-                    // dropped this iteration; advancing now would
-                    // lose the old-position rect forever and leave
-                    // a ghost arrow. It advances in the mark loop
-                    // after a successful present (mark_shown-style).
-                    let _ = has_ptr
-                }
+                // No pointer damage: no in-frame cursor is drawn
+                // (host cursor sprite only), so pointer motion does
+                // not change the framebuffer.
             }
             dmi = dmi + 1
         }

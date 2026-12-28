@@ -2623,24 +2623,11 @@ pub fn render_into(mut c: Client, mut frame: wlood.scene.Frame, font: wlood.font
             }
         }
     }
-    // Cursor on top, at the tracked pointer position.
-    if c.ptr_surface != 0 {
-        let cursor_buf = 0u32
-        let cursor_hot = (0i32, 0i32)
-        for entry in c.entries {
-            if entry.obj is .Pointer { cursor_surface: cs, hot_x: hx, hot_y: hy, surface: _ } {
-                cursor_buf = surface_buffer_of(c, cs)
-                cursor_hot = (hx, hy)
-            }
-        }
-        if cursor_buf != 0 && cursor_opaque_enough(mut c, cursor_buf) {
-            blit_buffer_at(mut c, mut frame, cursor_buf, c.ptr_x - cursor_hot.0.to_i64(), c.ptr_y - cursor_hot.1.to_i64(), 0.0)
-        } else {
-            // Client gave us no cursor: draw a visible arrow so
-            // the pointer (and any selection) is never invisible.
-            wlood.scene.draw_arrow(mut frame, c.ptr_x, c.ptr_y)
-        }
-    }
+    // No in-frame cursor: in nested mode the host cursor sprite
+    // (forwarded client cursor or our default/grab theme glyph)
+    // is what the user sees. Drawing one here too produced a
+    // double arrow at the pointer. A future DRM backend should
+    // draw the cursor in-frame instead of forwarding it.
 }
 
 fn buffer_of(c: Client, id: u32) -> Option<BufferState> {
