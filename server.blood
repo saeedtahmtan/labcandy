@@ -59,7 +59,7 @@ pub enum Obj {
     Shm
     Seat
     Output { version: u32 }
-    Pointer { surface: u32 }
+    Pointer { surface: u32, cursor_buffer: u32, hot_x: i32, hot_y: i32 }
     Keyboard
     Region
     Subcompositor
@@ -108,6 +108,8 @@ pub struct Client {
     pub dirty: bool
     pub placed_count: i64
     pub ptr_surface: u32
+    pub ptr_x: i64
+    pub ptr_y: i64
     pub kb_surface: u32
     pub next_synth: u32
     pub held_fds: Vec<std.os.Fd>
@@ -122,6 +124,8 @@ pub fn new_client() -> Client needs { std.os.Libc } {
         dirty: false,
         placed_count: 0,
         ptr_surface: 0,
+        ptr_x: -100,
+        ptr_y: -100,
         kb_surface: 0,
         next_synth: 0x40000000,
         held_fds: std.Vec.new(),
@@ -183,7 +187,7 @@ fn consume_old(move old: Obj) needs { std.os.Libc } {
         Obj.Shm => {},
         Obj.Seat => {},
         Obj.Output { version: _ } => {},
-        Obj.Pointer { surface: _ } => {},
+        Obj.Pointer { surface: _, cursor_buffer: _, hot_x: _, hot_y: _ } => {},
         Obj.Keyboard => {},
         Obj.Region => {},
         Obj.Subcompositor => {},
@@ -791,24 +795,25 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             match h.opcode {
                 0 => { // get_pointer: new id
                     let id = wlood.wire.read_u32(mut r)?
-                    push_object(mut c, id, Obj.Pointer { surface: 0 })
+                    push_object(mut c, id, Obj.Pointer { surface: 0, cursor_buffer: 0, hot_x: 0, hot_y: 0 })
                 }
                 1 => { // get_keyboard: new id; send keymap (format none, empty fd)
                     let id = wlood.wire.read_u32(mut r)?
                     push_object(mut c, id, Obj.Keyboard)
                     try {
-                        // Raw fd (O_RDONLY): queued in out_fds and handed
-                        // to the client by the caller after dispatch; the
-                        // caller never closes out_fds, so this one fd per
-                        // keyboard object is effectively leaked by design.
-                        let raw = std.os.FdAtSys.open("/dev/null", 0, 0)?
+                        // Read fd queued in out_fds (sent with the keymap
+                        // below) and kept open in held_fds until the
+                        // caller flushes after dispatch.
+                        let f = std.sys.Fs.open("/dev/null", std.sys.OpenHow.Read)?
+                        let raw = f.borrow().raw_fd()
+                        std.Vec.push(mut c.held_fds, f)
                         std.Vec.push(mut c.out_fds, raw)
                         let at = emit_begin(mut c, id, 0) // wl_keyboard.keymap
                         wlood.wire.put_u32(mut c.out, 0)
                         wlood.wire.put_i32(mut c.out, raw)
                         wlood.wire.put_u32(mut c.out, 0)
                         emit_end(mut c, at, id, 0)
-                    } catch { std.os.Errno { .. } => {} }
+                    } catch { std.sys.IoError { .. } => {} }
                 }
                 2 => { // get_touch (new id arg) / release since v5 (no args)
                     if r.pos + 4 <= r.bytes.len() {
@@ -824,13 +829,25 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             }
             put_back(mut c, h.object, Obj.Seat)
         }
-        Obj.Pointer { surface } => {
-            if h.opcode == 1 { // release (v3+)
-                send_delete_id(mut c, h.object)
-                put_back(mut c, h.object, Obj.Gone)
-                return
+        Obj.Pointer { surface, cursor_buffer, hot_x, hot_y } => {
+            match h.opcode {
+                0 => { // set_cursor: serial, surface, hotspot_x, hotspot_y
+                    let _serial = wlood.wire.read_u32(mut r) ?? 0
+                    let csurf = wlood.wire.read_u32(mut r) ?? 0
+                    let hx = wlood.wire.read_i32(mut r) ?? 0
+                    let hy = wlood.wire.read_i32(mut r) ?? 0
+                    let cbuf = if csurf != 0 { surface_buffer_of(c, csurf) } else { 0 }
+                    put_back(mut c, h.object, Obj.Pointer { surface, cursor_buffer: cbuf, hot_x: hx, hot_y: hy })
+                }
+                1 => { // release (v3+)
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                _ => {
+                    put_back(mut c, h.object, Obj.Pointer { surface, cursor_buffer, hot_x, hot_y })
+                }
             }
-            put_back(mut c, h.object, Obj.Pointer { surface })
         }
         Obj.Keyboard => {
             if h.opcode == 1 { // release (v3+)
@@ -1402,7 +1419,7 @@ const OUTPUT_H: u32 = 720
 
 fn find_ptr_obj(c: Client) -> u32 {
     for entry in c.entries {
-        if entry.obj is .Pointer { surface: _ } {
+        if entry.obj is .Pointer { surface: _, cursor_buffer: _, hot_x: _, hot_y: _ } {
             return entry.id
         }
     }
@@ -1468,6 +1485,50 @@ fn fx(px: i64) -> i32 {
     (px << 8).to_i32()
 }
 
+
+fn surface_buffer_of(c: Client, surface_id: u32) -> u32 {
+    for entry in c.entries {
+        if entry.id == surface_id {
+            if entry.obj is .Surface(s) {
+                return s.buffer
+            }
+        }
+    }
+    0
+}
+
+fn surface_pos_of(c: Client, surface_id: u32) -> (i64, i64) {
+    for entry in c.entries {
+        if entry.id == surface_id {
+            if entry.obj is .Surface(s) {
+                return effective_pos(c, s)
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// Blit one buffer at (x, y) by temporarily taking its pool out.
+fn blit_buffer_at(mut c: Client, mut frame: wlood.scene.Frame, buffer_id: u32, x: i64, y: i64, radius: f64) needs { std.os.Libc } {
+    let b = match buffer_of(c, buffer_id) {
+        .Some(b) => b,
+        .None => return,
+    }
+    if b.width <= 0 || b.height <= 0 {
+        return
+    }
+    let pool_obj = take_out(mut c, b.pool)
+    match move pool_obj {
+        .Pool(map) => {
+            wlood.scene.blit(mut frame, map, b.stride, b.width.to_u64(), b.height.to_u64(), x, y, radius)
+            put_back(mut c, b.pool, Obj.Pool(map))
+        }
+        other => {
+            consume_old(move other)
+        }
+    }
+}
+
 /// Forward one normalized nested-host input event (see
 /// wlood.nested.InputEvent kinds) to this client's seat objects.
 pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
@@ -1489,6 +1550,8 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
         }
         c.ptr_surface = surf
         c.kb_surface = surf
+        c.ptr_x = px
+        c.ptr_y = py
         if ptr_obj != 0 {
             let at = emit_begin(mut c, ptr_obj, 0)
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
@@ -1520,10 +1583,14 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
         }
         c.ptr_surface = 0
         c.kb_surface = 0
+        c.ptr_x = -100
+        c.ptr_y = -100
     } else if ev.kind == 3 {
         // pointer motion (surface-local fixed coords)
         if ptr_obj != 0 && c.ptr_surface != 0 {
-            let (_, sx, sy) = surface_at(c, (ev.x / 256).to_i64(), (ev.y / 256).to_i64())
+            c.ptr_x = (ev.x / 256).to_i64()
+            c.ptr_y = (ev.y / 256).to_i64()
+            let (sx, sy) = surface_pos_of(c, c.ptr_surface)
             let at = emit_begin(mut c, ptr_obj, 1)
             wlood.wire.put_u32(mut c.out, ev.time)
             wlood.wire.put_fixed(mut c.out, ev.x - fx(sx))
@@ -1607,6 +1674,20 @@ pub fn render(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc }
             other => {
                 consume_old(move other)
             }
+        }
+    }
+    // Cursor on top, at the tracked pointer position.
+    if c.ptr_surface != 0 {
+        let cursor_buf = 0u32
+        let cursor_hot = (0i32, 0i32)
+        for entry in c.entries {
+            if entry.obj is .Pointer { cursor_buffer: cb, hot_x: hx, hot_y: hy, surface: _ } {
+                cursor_buf = cb
+                cursor_hot = (hx, hy)
+            }
+        }
+        if cursor_buf != 0 {
+            blit_buffer_at(mut c, mut frame, cursor_buf, c.ptr_x - cursor_hot.0.to_i64(), c.ptr_y - cursor_hot.1.to_i64(), 0.0)
         }
     }
 }
