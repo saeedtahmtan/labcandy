@@ -1,0 +1,144 @@
+/// Converted from wlroots `render/gles2/pixel_format.c` (+ the
+/// `wlr_gles2_pixel_format` struct in `include/render/gles2.h`):
+/// DRM<->GL format table (little-endian DRM vs big-endian GL, so
+/// ARGB8888 pairs with GL_BGRA_EXT), reverse lookup by
+/// (gl_format, gl_type, alpha), extension-gated support checks,
+/// and the supported SHM format set. Values are the GLES2/GL_EXT
+/// constants from util/egl.blood.
+namespace wlood.render.gles2.pixel_format
+
+/// `struct wlr_gles2_pixel_format`. gl_internalformat 0 = use gl_format.
+@derive(Copy)
+pub struct GlesPixelFormat {
+    pub drm_format: u32,
+    pub gl_internalformat: i64,
+    pub gl_format: i64,
+    pub gl_type: i64,
+}
+
+/// Extension flags gating optional formats (renderer.c checks).
+@derive(Copy)
+pub struct ExtFlags {
+    pub ext_texture_type_2_10_10_10_rev: bool,
+    pub oes_texture_half_float_linear: bool,
+    pub ext_texture_norm16: bool,
+}
+
+pub fn no_exts() -> ExtFlags {
+    ExtFlags { ext_texture_type_2_10_10_10_rev: false, oes_texture_half_float_linear: false, ext_texture_norm16: false }
+}
+
+pub fn all_exts() -> ExtFlags {
+    ExtFlags { ext_texture_type_2_10_10_10_rev: true, oes_texture_half_float_linear: true, ext_texture_norm16: true }
+}
+
+/// The formats[] table (WLR_LITTLE_ENDIAN branch, host is LE).
+pub fn gles_pixel_formats() -> Vec<GlesPixelFormat> {
+    let t: Vec<GlesPixelFormat> = std.Vec.new()
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.ARGB8888, gl_internalformat: 0, gl_format: wlood.util.egl.GL_BGRA_EXT.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_BYTE.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.XRGB8888, gl_internalformat: 0, gl_format: wlood.util.egl.GL_BGRA_EXT.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_BYTE.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.XBGR8888, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_BYTE.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.ABGR8888, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_BYTE.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.BGR888, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGB.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_BYTE.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.RGBX4444, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_SHORT_4_4_4_4.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.RGBA4444, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_SHORT_4_4_4_4.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.RGBX5551, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_SHORT_5_5_5_1.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.RGBA5551, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_SHORT_5_5_5_1.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.RGB565, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGB.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_SHORT_5_6_5.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.XBGR2101010, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_INT_2_10_10_10_REV_EXT.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.ABGR2101010, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_INT_2_10_10_10_REV_EXT.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.BGR161616F, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGB.to_i64(), gl_type: wlood.util.egl.GL_HALF_FLOAT_OES.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.XBGR16161616F, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_HALF_FLOAT_OES.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.ABGR16161616F, gl_internalformat: 0, gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_HALF_FLOAT_OES.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.BGR161616, gl_internalformat: wlood.util.egl.GL_RGB16_EXT.to_i64(), gl_format: wlood.util.egl.GL_RGB.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_SHORT.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.XBGR16161616, gl_internalformat: wlood.util.egl.GL_RGBA16_EXT.to_i64(), gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_SHORT.to_i64() })
+    t.push(GlesPixelFormat { drm_format: wlood.render.drm_fourcc.ABGR16161616, gl_internalformat: wlood.util.egl.GL_RGBA16_EXT.to_i64(), gl_format: wlood.util.egl.GL_RGBA.to_i64(), gl_type: wlood.util.egl.GL_UNSIGNED_SHORT.to_i64() })
+    t
+}
+
+/// Effective GL internal format (C: internalformat ?: format).
+pub fn internal_format(f: GlesPixelFormat) -> i64 {
+    if f.gl_internalformat != 0 {
+        return f.gl_internalformat
+    }
+    f.gl_format
+}
+
+/// is_gles2_pixel_format_supported (extension gating only; BGRA8888
+/// ext is required at renderer creation, not per-format).
+pub fn is_supported(f: GlesPixelFormat, flags: ExtFlags) -> bool {
+    if f.gl_type == wlood.util.egl.GL_UNSIGNED_INT_2_10_10_10_REV_EXT.to_i64() && !flags.ext_texture_type_2_10_10_10_rev {
+        return false
+    }
+    if f.gl_type == wlood.util.egl.GL_HALF_FLOAT_OES.to_i64() && !flags.oes_texture_half_float_linear {
+        return false
+    }
+    if f.gl_type == wlood.util.egl.GL_UNSIGNED_SHORT.to_i64() && !flags.ext_texture_norm16 {
+        return false
+    }
+    true
+}
+
+/// get_gles2_format_from_drm: (found, format).
+pub fn from_drm(drm_format: u32) -> (bool, GlesPixelFormat) {
+    for f in gles_pixel_formats().view_of() {
+        if f.drm_format == drm_format {
+            return (true, f)
+        }
+    }
+    (false, GlesPixelFormat { drm_format: 0, gl_internalformat: 0, gl_format: 0, gl_type: 0 })
+}
+
+/// get_gles2_format_from_gl.
+pub fn from_gl(gl_format: i64, gl_type: i64, alpha: bool) -> (bool, GlesPixelFormat) {
+    for f in gles_pixel_formats().view_of() {
+        if f.gl_format != gl_format || f.gl_type != gl_type {
+            continue
+        }
+        if wlood.render.pixel_format.has_alpha(f.drm_format) != alpha {
+            continue
+        }
+        return (true, f)
+    }
+    (false, GlesPixelFormat { drm_format: 0, gl_internalformat: 0, gl_format: 0, gl_type: 0 })
+}
+
+/// get_gles2_shm_formats: supported formats with INVALID + LINEAR.
+pub fn shm_formats(flags: ExtFlags) -> wlood.render.drm_format_set.DrmFormatSet {
+    let set = wlood.render.drm_format_set.new_set()
+    for f in gles_pixel_formats().view_of() {
+        if !is_supported(f, flags) {
+            continue
+        }
+        wlood.render.drm_format_set.set_add(mut set, f.drm_format, wlood.render.wlr_renderer.FORMAT_MOD_INVALID)
+        wlood.render.drm_format_set.set_add(mut set, f.drm_format, wlood.render.wlr_renderer.FORMAT_MOD_LINEAR)
+    }
+    set
+}
+
+test "gles2 pixel_format: table, reverse lookup, ext gating, shm set" {
+    let (ok, f) = from_drm(wlood.render.drm_fourcc.ARGB8888)
+    assert ok && f.gl_format == wlood.util.egl.GL_BGRA_EXT.to_i64() && f.gl_type == wlood.util.egl.GL_UNSIGNED_BYTE.to_i64()
+    assert !from_drm(wlood.render.drm_fourcc.NV12).0
+    // RGBA/UNSIGNED_BYTE with alpha -> ABGR8888 (first alpha match in table order)
+    let (ok2, f2) = from_gl(wlood.util.egl.GL_RGBA.to_i64(), wlood.util.egl.GL_UNSIGNED_BYTE.to_i64(), true)
+    assert ok2 && f2.drm_format == wlood.render.drm_fourcc.ABGR8888
+    let (ok3, f3) = from_gl(wlood.util.egl.GL_RGBA.to_i64(), wlood.util.egl.GL_UNSIGNED_BYTE.to_i64(), false)
+    assert ok3 && f3.drm_format == wlood.render.drm_fourcc.XBGR8888
+    // extension gating
+    let (_, half) = from_drm(wlood.render.drm_fourcc.BGR161616F)
+    assert !is_supported(half, no_exts())
+    assert is_supported(half, all_exts())
+    let (_, u16f) = from_drm(wlood.render.drm_fourcc.ABGR16161616)
+    assert !is_supported(u16f, no_exts())
+    assert internal_format(u16f) == wlood.util.egl.GL_RGBA16_EXT.to_i64()
+    let (_, plain) = from_drm(wlood.render.drm_fourcc.XRGB8888)
+    assert is_supported(plain, no_exts()) && internal_format(plain) == plain.gl_format
+    // shm set: 8-byte formats excluded without exts, included with
+    let set = shm_formats(no_exts())
+    assert wlood.render.drm_format_set.set_has(set, wlood.render.drm_fourcc.ARGB8888, wlood.render.wlr_renderer.FORMAT_MOD_LINEAR)
+    assert !wlood.render.drm_format_set.set_has(set, wlood.render.drm_fourcc.BGR161616F, wlood.render.wlr_renderer.FORMAT_MOD_INVALID)
+    let set2 = shm_formats(all_exts())
+    assert wlood.render.drm_format_set.set_has(set2, wlood.render.drm_fourcc.BGR161616F, wlood.render.wlr_renderer.FORMAT_MOD_INVALID)
+    assert gles_pixel_formats().len() == 18
+}

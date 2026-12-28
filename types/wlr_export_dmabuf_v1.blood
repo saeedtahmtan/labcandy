@@ -1,0 +1,158 @@
+/// Converted from wlroots `types/wlr_export_dmabuf_v1.c`:
+/// capture_output frames lock attach-render (+ software
+/// cursors when overlay_cursor is false), complete on the
+/// next output commit carrying a dmabuf buffer with
+/// frame/object/ready events, cancel TEMPORARY otherwise.
+namespace wlood.types.wlr_export_dmabuf_v1
+
+pub const FLAGS_TRANSIENT: u32 = 1
+pub const CANCEL_TEMPORARY: i64 = 0
+pub const CANCEL_PERMANENT: i64 = 1
+
+pub struct PlaneEvent {
+    pub plane_id: u32,
+    pub fd: i32,
+    pub size: i64,
+    pub offset: u64,
+    pub stride: u64,
+    pub plane_index: u32,
+}
+
+pub struct FrameEvent {
+    pub kind: i64,
+    pub frame_idx: u64,
+    pub width: i64,
+    pub height: i64,
+    pub flags: u32,
+    pub format: u32,
+    pub modifier_hi: u32,
+    pub modifier_lo: u32,
+    pub n_planes: u32,
+    pub planes: Vec<PlaneEvent>,
+    pub tv_sec_hi: u32,
+    pub tv_sec_lo: u32,
+    pub tv_nsec: u32,
+    pub reason: i64,
+}
+
+pub struct Frame {
+    pub output_name: str,
+    pub overlay_cursor: bool,
+    pub cursor_locked: bool,
+    pub attach_locked: bool,
+    pub destroyed: bool,
+}
+
+pub struct ExportDmabufManager {
+    pub frames: Vec<Frame>,
+    pub events: Vec<FrameEvent>,
+}
+
+pub fn new_manager() -> ExportDmabufManager {
+    ExportDmabufManager { frames: std.Vec.new(), events: std.Vec.new() }
+}
+
+/// manager_handle_capture_output.
+pub fn capture_output(mut mgr: ExportDmabufManager, output_name: str, overlay_cursor: bool) -> u64 {
+    let at = mgr.frames.len()
+    mgr.frames.push(Frame {
+        output_name: output_name.clone(), overlay_cursor,
+        cursor_locked: !overlay_cursor, attach_locked: true, destroyed: false,
+    })
+    at
+}
+
+fn destroy_frame(mut mgr: ExportDmabufManager, idx: u64) {
+    if mgr.frames[idx].destroyed {
+        return
+    }
+    mgr.frames[idx].attach_locked = false
+    mgr.frames[idx].cursor_locked = false
+    mgr.frames[idx].destroyed = true
+}
+
+/// frame_output_handle_commit.
+pub fn on_output_commit(mut mgr: ExportDmabufManager, idx: u64, buffer: wlood.types.buffer.buffer.Buffer, when_sec: i64, when_nsec: u32) needs { wlood.util.drm.DrmShim } {
+    if mgr.frames[idx].destroyed {
+        return
+    }
+    let (has_dmabuf, attribs) = wlood.types.buffer.buffer.get_dmabuf(buffer)
+    if !has_dmabuf {
+        mgr.events.push(FrameEvent {
+            kind: 2, frame_idx: idx, width: 0, height: 0, flags: 0, format: 0,
+            modifier_hi: 0, modifier_lo: 0, n_planes: 0, planes: std.Vec.new(),
+            tv_sec_hi: 0, tv_sec_lo: 0, tv_nsec: 0, reason: CANCEL_TEMPORARY,
+        })
+        destroy_frame(mut mgr, idx)
+        return
+    }
+    let planes = planes_of(attribs)
+    let n_planes = planes.len()
+    mgr.events.push(FrameEvent {
+        kind: 1, frame_idx: idx, width: attribs.width, height: attribs.height,
+        flags: FLAGS_TRANSIENT, format: attribs.format,
+        modifier_hi: (attribs.modifier >> 32).to_u32(), modifier_lo: attribs.modifier.to_u32(),
+        n_planes: n_planes.to_u32(), planes,
+        tv_sec_hi: (when_sec >> 32).to_u32(), tv_sec_lo: (when_sec & 4294967295).to_u32(), tv_nsec: when_nsec,
+        reason: -1,
+    })
+    destroy_frame(mut mgr, idx)
+}
+
+fn planes_of(attribs: wlood.types.buffer.buffer.DmabufAttrs) -> Vec<PlaneEvent> needs { wlood.util.drm.DrmShim } {
+    let out: Vec<PlaneEvent> = std.Vec.new()
+    let i = 0u64
+    while i < attribs.planes.len() {
+        let p = attribs.planes[i]
+        // size via lseek-equivalent: stride * remaining height is
+        // not exact for all formats; wlroots lseeks SEEK_END on
+        // the plane fd. Blood: use procfs-free fallback of
+        // offset+stride*height bounded by file size query.
+        let size = plane_size(p.fd, p.offset, p.stride, attribs.height)
+        out.push(PlaneEvent { plane_id: i.to_u32(), fd: p.fd, size, offset: p.offset, stride: p.stride, plane_index: i.to_u32() })
+        i = i + 1
+    }
+    out
+}
+
+fn plane_size(fd: i32, offset: u64, stride: u64, height: i64) -> i64 needs { wlood.util.drm.DrmShim } {
+    let cur = wlood.util.drm.DrmShim.lseek(fd, 0, 2)
+    if cur >= 0 {
+        return cur
+    }
+    (offset + stride * height.to_u64()).to_i64()
+}
+
+pub fn on_output_destroyed(mut mgr: ExportDmabufManager, output_name: str) {
+    let i = 0u64
+    while i < mgr.frames.len() {
+        if mgr.frames[i].output_name == output_name {
+            destroy_frame(mut mgr, i)
+        }
+        i = i + 1
+    }
+}
+
+test "export dmabuf: frame ready flow and cancel on non-dmabuf" {
+    provide { std.os.Libc, wlood.util.drm.DrmShim } {
+        let mgr = new_manager()
+        let f = capture_output(mut mgr, "HDMI-A-1", false)
+        assert mgr.frames[f].cursor_locked && mgr.frames[f].attach_locked
+        let attrs = wlood.types.buffer.buffer.DmabufAttrs {
+            width: 64, height: 64, format: wlood.render.drm_fourcc.XRGB8888, modifier: 0,
+            planes: std.Vec.new(),
+        }
+        attrs.planes.push(wlood.types.buffer.buffer.DmabufPlane { fd: -1, offset: 0, stride: 256 })
+        let buf = wlood.types.buffer.buffer.init_buffer(1, wlood.types.buffer.buffer.BufferKind.Dmabuf, 64, 64, wlood.render.drm_fourcc.XRGB8888, 256, wlood.util.mem.filled_vec(16384, 0))
+        buf.dmabuf = attrs
+        on_output_commit(mut mgr, f, buf, 3661, 500)
+        assert mgr.events.len() == 1 && mgr.events[0].kind == 1
+        assert mgr.events[0].n_planes == 1 && mgr.events[0].tv_sec_lo == 3661
+        assert mgr.frames[f].destroyed && !mgr.frames[f].attach_locked
+        // non-dmabuf buffer cancels TEMPORARY
+        let f2 = capture_output(mut mgr, "DP-1", true)
+        let plain = wlood.types.buffer.buffer.init_buffer(2, wlood.types.buffer.buffer.BufferKind.Shm, 4, 4, wlood.render.drm_fourcc.ARGB8888, 16, wlood.util.mem.filled_vec(64, 0))
+        on_output_commit(mut mgr, f2, plain, 0, 0)
+        assert mgr.events.len() == 2 && mgr.events[1].kind == 2 && mgr.events[1].reason == CANCEL_TEMPORARY
+    }
+}

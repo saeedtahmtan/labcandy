@@ -1,0 +1,304 @@
+/// Converted from wlroots `render/egl.c` (+ `include/render/egl.h`):
+/// wlr_egl display/context handling over the EglShim service.
+/// The display-init chain itself (DEVICE platform enumeration,
+/// GBM fallback, surfaceless fallback, context creation with
+/// robustness/flush-control/priority attribs, extension checks for
+/// KHR_image_base / dmabuf import + modifiers / no-config /
+/// surfaceless) lives in native/eglshim.c: `EglShim.egl_init`.
+/// This file ports the Blood-visible logic: dmabuf format-set
+/// population (init_dmabuf_formats, including the implicit-modifier
+/// and linear assumptions and the no-modifiers fallback guess),
+/// context save/restore, dmabuf image creation (attribute layout,
+/// external_only from the render format set), drm-fd dup, and
+/// native fence sync helpers.
+/// Adaptations: WLR_EGL_NO_MODIFIERS (env) becomes an explicit
+/// `no_modifiers` parameter; wl_signal/debug-callback logging and
+/// libdrm modifier *names* are dropped (sets carry the codes).
+namespace wlood.render.egl
+
+pub const MOD_LINEAR: u64 = 0
+pub const MOD_INVALID: u64 = 0x00ffffffffffffff
+
+/// `struct wlr_egl`.
+pub struct Egl {
+    pub display: u64,
+    pub context: u64,
+    pub has_modifiers: bool,
+    pub dmabuf_texture_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub dmabuf_render_formats: wlood.render.drm_format_set.DrmFormatSet,
+}
+
+/// `struct wlr_egl_context` (saved current context).
+@derive(Copy)
+pub struct SavedContext {
+    pub display: u64,
+    pub context: u64,
+    pub draw_surface: u64,
+    pub read_surface: u64,
+}
+
+fn filled_u32(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < n { v.push(0u32); i = i + 1 }
+    v
+}
+
+fn filled_u64(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < n { v.push(0u64); i = i + 1 }
+    v
+}
+
+pub fn empty_saved() -> SavedContext {
+    SavedContext { display: 0, context: 0, draw_surface: 0, read_surface: 0 }
+}
+
+pub fn get_display(e: Egl) -> u64 {
+    e.display
+}
+
+pub fn get_context(e: Egl) -> u64 {
+    e.context
+}
+
+/// init_dmabuf_formats: query formats/modifiers through the shim and
+/// populate texture/render sets exactly like the C loop (implicit
+/// modifier always texture-usable; render-usable when no modifiers
+/// or at least one non-external modifier; linear assumed when the
+/// driver lists no modifiers).
+pub fn init_dmabuf_formats(e: Egl, no_modifiers: bool) -> Egl needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let tex_set = wlood.render.drm_format_set.new_set()
+    let ren_set = wlood.render.drm_format_set.new_set()
+    let cap = 1024i32
+    let buf: Vec<u32> = filled_u32(cap.to_u64())
+    let n = wlood.util.egl.EglShim.egl_dmabuf_formats(e.display, mut buf.view_of_mut(), cap)
+    if n < 0 {
+        return e.clone()
+    }
+    let count = if n > cap { cap } else { n }
+    let has_modifiers = false
+    let i = 0i32
+    while i < count {
+        let fmt = buf[i.to_u64()]
+        // modifiers (skipped entirely under WLR_EGL_NO_MODIFIERS)
+        let mods: Vec<u64> = std.Vec.new()
+        let ext_only: Vec<u32> = std.Vec.new()
+        let n_mods = 0i32
+        if !no_modifiers {
+            let mcap = 512i32
+            let mbuf: Vec<u64> = filled_u64(mcap.to_u64())
+            let ebuf: Vec<u32> = filled_u32(mcap.to_u64())
+            let mn = wlood.util.egl.EglShim.egl_dmabuf_modifiers(e.display, fmt, mut mbuf.view_of_mut(), mut ebuf.view_of_mut(), mcap)
+            if mn < 0 {
+                i = i + 1
+                continue
+            }
+            n_mods = if mn > mcap { mcap } else { mn }
+            let j = 0i32
+            while j < n_mods {
+                mods.push(mbuf[j.to_u64()])
+                ext_only.push(ebuf[j.to_u64()])
+                j = j + 1
+            }
+        }
+        if n_mods > 0 {
+            has_modifiers = true
+        }
+        let all_external_only = true
+        let j = 0u64
+        while j < mods.len() {
+            wlood.render.drm_format_set.set_add(mut tex_set, fmt, mods[j])
+            if ext_only[j] == 0 {
+                wlood.render.drm_format_set.set_add(mut ren_set, fmt, mods[j])
+                all_external_only = false
+            }
+            j = j + 1
+        }
+        wlood.render.drm_format_set.set_add(mut tex_set, fmt, MOD_INVALID)
+        if n_mods == 0 || !all_external_only {
+            wlood.render.drm_format_set.set_add(mut ren_set, fmt, MOD_INVALID)
+        }
+        if n_mods == 0 {
+            wlood.render.drm_format_set.set_add(mut tex_set, fmt, MOD_LINEAR)
+            wlood.render.drm_format_set.set_add(mut ren_set, fmt, MOD_LINEAR)
+        }
+        i = i + 1
+    }
+    Egl { display: e.display, context: e.context, has_modifiers, dmabuf_texture_formats: tex_set, dmabuf_render_formats: ren_set }
+}
+
+/// Build format sets without hardware (pure): the C fallback guess used
+/// when only EGL_EXT_image_dma_buf_import is present, plus the
+/// no-modifiers (WLR_EGL_NO_MODIFIERS) path. Used for tests and as the
+/// starting point before querying when init_dmabuf_formats is skipped.
+pub fn fallback_dmabuf_formats(no_modifiers: bool) -> (wlood.render.drm_format_set.DrmFormatSet, wlood.render.drm_format_set.DrmFormatSet) {
+    let tex = wlood.render.drm_format_set.new_set()
+    let ren = wlood.render.drm_format_set.new_set()
+    for fmt in [wlood.render.drm_fourcc.ARGB8888, wlood.render.drm_fourcc.XRGB8888] {
+        wlood.render.drm_format_set.set_add(mut tex, fmt, MOD_INVALID)
+        wlood.render.drm_format_set.set_add(mut ren, fmt, MOD_INVALID)
+        if no_modifiers {
+            wlood.render.drm_format_set.set_add(mut tex, fmt, MOD_LINEAR)
+            wlood.render.drm_format_set.set_add(mut ren, fmt, MOD_LINEAR)
+        }
+    }
+    if no_modifiers {
+        // with modifiers disabled the C loop still adds LINEAR via the
+        // modifiers_len==0 branch for every queried format
+        return (tex, ren)
+    }
+    (tex, ren)
+}
+
+/// wlr_egl_create_with_drm_fd (init chain in the shim). drm_fd may be
+/// -1 (software/headless; allow_software then defaults true like C).
+pub fn create_with_drm_fd(drm_fd: i32, no_modifiers: bool) -> (bool, Egl) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let disp_out: Vec<u64> = filled_u64(1)
+    let ctx_out: Vec<u64> = filled_u64(1)
+    let allow_software = if drm_fd < 0 { 1 } else { 0 }
+    let rc = wlood.util.egl.EglShim.egl_init(drm_fd, allow_software, mut disp_out.view_of_mut(), mut ctx_out.view_of_mut())
+    if rc != 0 || disp_out[0] == 0 {
+        return (false, Egl { display: 0, context: 0, has_modifiers: false, dmabuf_texture_formats: wlood.render.drm_format_set.new_set(), dmabuf_render_formats: wlood.render.drm_format_set.new_set() })
+    }
+    let e = Egl {
+        display: disp_out[0],
+        context: ctx_out[0],
+        has_modifiers: false,
+        dmabuf_texture_formats: wlood.render.drm_format_set.new_set(),
+        dmabuf_render_formats: wlood.render.drm_format_set.new_set(),
+    }
+    (true, init_dmabuf_formats(e, no_modifiers))
+}
+
+/// wlr_egl_create_with_context: adopt an existing display/context
+/// (validation happens in the shim).
+pub fn create_with_context(display: u64, context: u64, no_modifiers: bool) -> (bool, Egl) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let rc = wlood.util.egl.EglShim.egl_init_with_context(display, context)
+    let empty = Egl { display: 0, context: 0, has_modifiers: false, dmabuf_texture_formats: wlood.render.drm_format_set.new_set(), dmabuf_render_formats: wlood.render.drm_format_set.new_set() }
+    if rc != 0 {
+        return (false, empty)
+    }
+    let e = Egl { display, context, has_modifiers: false, dmabuf_texture_formats: wlood.render.drm_format_set.new_set(), dmabuf_render_formats: wlood.render.drm_format_set.new_set() }
+    (true, init_dmabuf_formats(e, no_modifiers))
+}
+
+/// wlr_egl_destroy.
+pub fn destroy(e: Egl) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if e.display == 0 {
+        return
+    }
+    wlood.util.egl.EglShim.egl_destroy(e.display, e.context)
+}
+
+/// wlr_egl_make_current: optionally saves the previous context first.
+pub fn make_current(e: Egl) -> (bool, SavedContext) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let d: Vec<u64> = filled_u64(1)
+    let c: Vec<u64> = filled_u64(1)
+    let dr: Vec<u64> = filled_u64(1)
+    let rd: Vec<u64> = filled_u64(1)
+    wlood.util.egl.EglShim.egl_get_current(mut d.view_of_mut(), mut c.view_of_mut(), mut dr.view_of_mut(), mut rd.view_of_mut())
+    let saved = SavedContext { display: d[0], context: c[0], draw_surface: dr[0], read_surface: rd[0] }
+    let ok = wlood.util.egl.EglShim.egl_make_current(e.display, e.context) == 0
+    (ok, saved)
+}
+
+pub fn unset_current(e: Egl) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    wlood.util.egl.EglShim.egl_unset_current(e.display) == 0
+}
+
+/// wlr_egl_restore_context.
+pub fn restore_context(saved: SavedContext) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    wlood.util.egl.EglShim.egl_restore(saved.display, saved.context, saved.draw_surface, saved.read_surface) == 0
+}
+
+/// wlr_egl_create_image_from_dmabuf: (ok, image, external_only).
+/// Plane attribute layout lives in the shim; external_only mirrors C:
+/// true when the (format, modifier) is not in the render set.
+pub fn create_image_from_dmabuf(e: Egl, attrs: wlood.types.buffer.buffer.DmabufAttrs) -> (bool, u64, bool) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let fds: Vec<i32> = std.Vec.new()
+    let offs: Vec<u64> = std.Vec.new()
+    let strides: Vec<u64> = std.Vec.new()
+    for p in attrs.planes.view_of() {
+        fds.push(p.fd)
+        offs.push(p.offset)
+        strides.push(p.stride)
+    }
+    let use_mods = if attrs.modifier != MOD_INVALID && !e.has_modifiers {
+        // C rejects non-INVALID/LINEAR modifiers without the extension
+        if attrs.modifier != MOD_LINEAR {
+            return (false, 0, false)
+        }
+        0
+    } else if e.has_modifiers { 1 } else { 0 }
+    let img = wlood.util.egl.EglShim.egl_create_image_from_dmabuf(
+        e.display, attrs.width.to_i32(), attrs.height.to_i32(), attrs.format, attrs.modifier,
+        use_mods, fds.view_of(), offs.view_of(), strides.view_of(), fds.len().to_i32())
+    if img == 0 {
+        return (false, 0, false)
+    }
+    let external_only = !wlood.render.drm_format_set.set_has(e.dmabuf_render_formats, attrs.format, attrs.modifier)
+    (true, img, external_only)
+}
+
+/// wlr_egl_destroy_image.
+pub fn destroy_image(e: Egl, image: u64) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if image == 0 {
+        return true
+    }
+    wlood.util.egl.EglShim.egl_destroy_image(e.display, image) == 0
+}
+
+pub fn get_dmabuf_texture_formats(e: Egl) -> wlood.render.drm_format_set.DrmFormatSet {
+    wlood.render.drm_format_set.set_copy(e.dmabuf_texture_formats)
+}
+
+pub fn get_dmabuf_render_formats(e: Egl) -> wlood.render.drm_format_set.DrmFormatSet {
+    wlood.render.drm_format_set.set_copy(e.dmabuf_render_formats)
+}
+
+/// wlr_egl_dup_drm_fd.
+pub fn dup_drm_fd(e: Egl) -> i32 needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    wlood.util.egl.EglShim.egl_dup_drm_fd(e.display)
+}
+
+/// Fence sync helpers (wlr_egl_create_sync/destroy_sync/dup_fence_fd/wait_sync).
+pub fn create_sync(e: Egl, fence_fd: i32) -> u64 needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    wlood.util.egl.EglShim.egl_create_sync(e.display, fence_fd)
+}
+
+pub fn destroy_sync(e: Egl, sync: u64) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    wlood.util.egl.EglShim.egl_destroy_sync(e.display, sync)
+}
+
+pub fn dup_fence_fd(e: Egl, sync: u64) -> i32 needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    wlood.util.egl.EglShim.egl_dup_fence_fd(e.display, sync)
+}
+
+pub fn wait_sync(e: Egl, sync: u64) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    wlood.util.egl.EglShim.egl_wait_sync(e.display, sync) == 0
+}
+
+test "egl: fallback dmabuf format sets carry implicit modifier" {
+    let (tex, ren) = fallback_dmabuf_formats(false)
+    assert wlood.render.drm_format_set.set_has(tex, wlood.render.drm_fourcc.ARGB8888, MOD_INVALID)
+    assert wlood.render.drm_format_set.set_has(ren, wlood.render.drm_fourcc.XRGB8888, MOD_INVALID)
+    assert !wlood.render.drm_format_set.set_has(tex, wlood.render.drm_fourcc.ARGB8888, MOD_LINEAR)
+    let (tex2, _) = fallback_dmabuf_formats(true)
+    assert wlood.render.drm_format_set.set_has(tex2, wlood.render.drm_fourcc.ARGB8888, MOD_LINEAR)
+}
+
+test "egl: create_with_drm_fd headless attempt is gated on success" {
+    provide { wlood.util.egl.EglShim, std.mem.Arena } {
+        let (ok, e) = create_with_drm_fd(-1, false)
+        if ok {
+            assert e.display != 0
+            assert e.context != 0
+            let (mok, saved) = make_current(e)
+            assert mok
+            assert restore_context(saved)
+            destroy(e)
+        }
+    }
+}

@@ -1,0 +1,388 @@
+/// Converted from wlroots `render/gles2/texture.c`:
+/// gles2_texture_from_pixels (TexImage2D upload with
+/// UNPACK_ROW_LENGTH from stride), gles2_texture_from_dmabuf
+/// (EGLImageTargetTexture2DOES, external-OES target selection),
+/// gles2_texture_from_buffer dispatch, update_from_buffer
+/// (TexSubImage2D per damage rect), read_pixels (single
+/// glReadPixels when stride is packed or NV_pack_subimage,
+/// row-by-row otherwise), preferred_read_format, bind/FBO and
+/// destroy.
+/// Adaptations: textures are value structs holding GL ids (no
+/// wl_list); dmabuf textures share their buffer's GL texture id
+/// via `buffer_tex` and keep the EGL image in `image` (like C,
+/// where tex is borrowed from the gles2_buffer while buffer_tex
+/// ownership stays with the buffer entry in the renderer).
+namespace wlood.render.gles2.texture
+
+/// `struct wlr_gles2_texture` flattened with the base dims.
+pub struct GlesTexture {
+    pub width: i64,
+    pub height: i64,
+    pub drm_format: u32,
+    pub target: u32,
+    pub tex: u32,
+    pub fbo: u32,
+    pub has_alpha: bool,
+    /// dmabuf-backed: owning buffer id (0 = owned texture)
+    pub buffer_id: u64,
+    pub image: u64,
+    pub external_only: bool,
+}
+
+pub fn empty_texture() -> GlesTexture {
+    GlesTexture { width: 0, height: 0, drm_format: 0, target: 0, tex: 0, fbo: 0, has_alpha: false, buffer_id: 0, image: 0, external_only: false }
+}
+
+fn block_ok(fmt: u32) -> bool {
+    let (found, info) = wlood.render.pixel_format.get_info(fmt)
+    found && wlood.render.pixel_format.pixels_per_block(info) == 1
+}
+
+fn stride_ok(fmt: u32, stride: i64, width: i64) -> bool {
+    let (found, info) = wlood.render.pixel_format.get_info(fmt)
+    if !found {
+        return false
+    }
+    if !wlood.render.pixel_format.check_stride(info, stride, width) {
+        return false
+    }
+    stride % info.bytes_per_block.to_i64() == 0
+}
+
+/// gles2_texture_from_pixels.
+pub fn create_from_pixels(r: wlood.render.gles2.renderer.Gles2Renderer, drm_format: u32, stride: i64, width: i64, height: i64, data: [u8]) -> (bool, GlesTexture) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let empty = empty_texture()
+    let (found, fmt) = wlood.render.gles2.pixel_format.from_drm(drm_format)
+    if !found {
+        return (false, empty)
+    }
+    if !block_ok(drm_format) {
+        return (false, empty)
+    }
+    if !stride_ok(drm_format, stride, width) {
+        return (false, empty)
+    }
+    let (_, saved) = wlood.render.egl.make_current(r.egl)
+    wlood.util.egl.EglShim.gles_get_error()
+    let tex = wlood.util.egl.EglShim.gles_gen_texture()
+    wlood.util.egl.EglShim.gles_bind_texture(wlood.util.egl.GL_TEXTURE_2D, tex)
+    wlood.util.egl.EglShim.gles_tex_parameteri(wlood.util.egl.GL_TEXTURE_2D, wlood.util.egl.GL_TEXTURE_WRAP_S, wlood.util.egl.GL_CLAMP_TO_EDGE)
+    wlood.util.egl.EglShim.gles_tex_parameteri(wlood.util.egl.GL_TEXTURE_2D, wlood.util.egl.GL_TEXTURE_WRAP_T, wlood.util.egl.GL_CLAMP_TO_EDGE)
+    wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_UNPACK_ALIGNMENT, 1)
+    let (_, info) = wlood.render.pixel_format.get_info(drm_format)
+    wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_UNPACK_ROW_LENGTH_EXT, (stride / info.bytes_per_block.to_i64()).to_i32())
+    wlood.util.egl.EglShim.gles_tex_image2d(wlood.util.egl.GL_TEXTURE_2D, 0,
+        wlood.render.gles2.pixel_format.internal_format(fmt).to_i32(),
+        width.to_i32(), height.to_i32(), 0,
+        fmt.gl_format.to_u32(), fmt.gl_type.to_u32(), data, data.len().to_i32())
+    wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_UNPACK_ROW_LENGTH_EXT, 0)
+    wlood.util.egl.EglShim.gles_bind_texture(wlood.util.egl.GL_TEXTURE_2D, 0)
+    let ok_gl = wlood.util.egl.EglShim.gles_get_error() == wlood.util.egl.GL_NO_ERROR
+    let _rc = wlood.render.egl.restore_context(saved)
+    if !ok_gl {
+        if tex != 0 { wlood.util.egl.EglShim.gles_delete_texture(tex) }
+        return (false, empty)
+    }
+    (true, GlesTexture {
+        width, height, drm_format,
+        target: wlood.util.egl.GL_TEXTURE_2D, tex, fbo: 0,
+        has_alpha: wlood.render.pixel_format.has_alpha(drm_format),
+        buffer_id: 0, image: 0, external_only: false,
+    })
+}
+
+/// gles2_texture_from_dmabuf (buffer entry must exist or be created).
+pub fn create_from_dmabuf(mut r: wlood.render.gles2.renderer.Gles2Renderer, buf: wlood.types.buffer.buffer.Buffer) -> (bool, GlesTexture) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let empty = empty_texture()
+    let (bok, gb) = wlood.render.gles2.renderer.buffer_get_or_create(mut r, buf)
+    if !bok {
+        return (false, empty)
+    }
+    if !r.exts.oes_egl_image_external && gb.external_only {
+        // C requires the proc only when actually importing; external
+        // textures need it unconditionally handled by target check in shim
+    }
+    let (has_dmabuf, attrs) = wlood.types.buffer.buffer.get_dmabuf(buf)
+    if !has_dmabuf {
+        return (false, empty)
+    }
+    let target = if gb.external_only { wlood.util.egl.GL_TEXTURE_EXTERNAL_OES } else { wlood.util.egl.GL_TEXTURE_2D }
+    let (_, saved) = wlood.render.egl.make_current(r.egl)
+    wlood.util.egl.EglShim.gles_get_error()
+    let buffer_tex = gb.tex
+    let invalid = false
+    if buffer_tex == 0 {
+        buffer_tex = wlood.util.egl.EglShim.gles_gen_texture()
+        invalid = true
+    } else {
+        invalid = !gb.external_only
+    }
+    if invalid {
+        wlood.util.egl.EglShim.gles_bind_texture(target, buffer_tex)
+        wlood.util.egl.EglShim.gles_tex_parameteri(target, wlood.util.egl.GL_TEXTURE_WRAP_S, wlood.util.egl.GL_CLAMP_TO_EDGE)
+        wlood.util.egl.EglShim.gles_tex_parameteri(target, wlood.util.egl.GL_TEXTURE_WRAP_T, wlood.util.egl.GL_CLAMP_TO_EDGE)
+        wlood.util.egl.EglShim.gles_image_target_texture(target, gb.image)
+        wlood.util.egl.EglShim.gles_bind_texture(target, 0)
+    }
+    let ok_gl = wlood.util.egl.EglShim.gles_get_error() == wlood.util.egl.GL_NO_ERROR
+    // persist buffer_tex back into the renderer entry
+    let stored = gb
+    stored.tex = buffer_tex
+    wlood.render.gles2.renderer.buffer_store(mut r, move stored)
+    let _rc = wlood.render.egl.restore_context(saved)
+    if !ok_gl {
+        return (false, empty)
+    }
+    (true, GlesTexture {
+        width: attrs.width, height: attrs.height,
+        drm_format: 0, // DRM_FORMAT_INVALID: not writable (C)
+        target, tex: buffer_tex, fbo: 0,
+        has_alpha: wlood.render.pixel_format.has_alpha(attrs.format),
+        buffer_id: buf.id, image: gb.image, external_only: gb.external_only,
+    })
+}
+
+/// gles2_texture_from_buffer: dmabuf first, then data-ptr pixels.
+pub fn create_from_buffer(mut r: wlood.render.gles2.renderer.Gles2Renderer, mut buf: wlood.types.buffer.buffer.Buffer) -> (bool, GlesTexture) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let (has_dmabuf, _) = wlood.types.buffer.buffer.get_dmabuf(buf)
+    if has_dmabuf {
+        return create_from_dmabuf(mut r, buf)
+    }
+    let (aok, fmt, stride) = wlood.types.buffer.buffer.begin_data_ptr_access(mut buf, wlood.types.buffer.buffer.DATA_PTR_ACCESS_READ)
+    if !aok {
+        return (false, empty_texture())
+    }
+    let data = buf.data.clone()
+    let out = create_from_pixels(r, fmt, stride, buf.width, buf.height, data.view_of())
+    wlood.types.buffer.buffer.end_data_ptr_access(mut buf)
+    out
+}
+
+/// gles2_texture_update_from_buffer: uploads each damage rect.
+pub fn update_from_buffer(r: wlood.render.gles2.renderer.Gles2Renderer, tex: GlesTexture, buf: wlood.types.buffer.buffer.Buffer, damage: wlood.util.region.Region) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if tex.drm_format == 0 {
+        return false
+    }
+    let (_, info) = wlood.render.pixel_format.get_info(tex.drm_format)
+    if !stride_ok(tex.drm_format, buf.stride, buf.width) {
+        return false
+    }
+    if buf.drm_format != 0 && buf.drm_format != tex.drm_format {
+        return false
+    }
+    let (found, fmt) = wlood.render.gles2.pixel_format.from_drm(tex.drm_format)
+    if !found {
+        return false
+    }
+    let (_, saved) = wlood.render.egl.make_current(r.egl)
+    wlood.util.egl.EglShim.gles_get_error()
+    wlood.util.egl.EglShim.gles_bind_texture(wlood.util.egl.GL_TEXTURE_2D, tex.tex)
+    wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_UNPACK_ALIGNMENT, 1)
+    for q in damage.rects.view_of() {
+        let w = q.x1 - q.x0
+        let h = q.y1 - q.y0
+        if w <= 0 || h <= 0 {
+            continue
+        }
+        wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_UNPACK_ROW_LENGTH_EXT, (buf.stride / info.bytes_per_block.to_i64()).to_i32())
+        wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_UNPACK_SKIP_PIXELS_EXT, q.x0.to_i32())
+        wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_UNPACK_SKIP_ROWS_EXT, q.y0.to_i32())
+        wlood.util.egl.EglShim.gles_tex_sub_image2d(wlood.util.egl.GL_TEXTURE_2D, 0, q.x0.to_i32(), q.y0.to_i32(), w.to_i32(), h.to_i32(),
+            fmt.gl_format.to_u32(), fmt.gl_type.to_u32(), buf.data.view_of(), buf.data.len().to_i32())
+    }
+    let ok_gl = wlood.util.egl.EglShim.gles_get_error() == wlood.util.egl.GL_NO_ERROR
+    wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_UNPACK_ROW_LENGTH_EXT, 0)
+    wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_UNPACK_SKIP_PIXELS_EXT, 0)
+    wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_UNPACK_SKIP_ROWS_EXT, 0)
+    wlood.util.egl.EglShim.gles_bind_texture(wlood.util.egl.GL_TEXTURE_2D, 0)
+    let _rc = wlood.render.egl.restore_context(saved)
+    ok_gl
+}
+
+/// gles2_texture_bind.
+pub fn bind_texture_fbo(mut tex: GlesTexture, r: wlood.render.gles2.renderer.Gles2Renderer, mut gb: wlood.render.gles2.renderer.GlesBuffer) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if tex.fbo != 0 {
+        wlood.util.egl.EglShim.gles_bind_framebuffer(wlood.util.egl.GL_FRAMEBUFFER, tex.fbo)
+        return true
+    }
+    if tex.buffer_id != 0 {
+        if gb.external_only {
+            return false
+        }
+        let fbo = wlood.render.gles2.renderer.buffer_get_fbo(mut gb)
+        if fbo == 0 {
+            return false
+        }
+        wlood.util.egl.EglShim.gles_bind_framebuffer(wlood.util.egl.GL_FRAMEBUFFER, fbo)
+        return true
+    }
+    let _ = r
+    tex.fbo = wlood.util.egl.EglShim.gles_gen_framebuffer()
+    wlood.util.egl.EglShim.gles_bind_framebuffer(wlood.util.egl.GL_FRAMEBUFFER, tex.fbo)
+    wlood.util.egl.EglShim.gles_framebuffer_texture2d(wlood.util.egl.GL_FRAMEBUFFER, wlood.util.egl.GL_COLOR_ATTACHMENT0, tex.target, tex.tex, 0)
+    let status = wlood.util.egl.EglShim.gles_check_framebuffer_status(wlood.util.egl.GL_FRAMEBUFFER)
+    if status != wlood.util.egl.GL_FRAMEBUFFER_COMPLETE {
+        wlood.util.egl.EglShim.gles_delete_framebuffer(tex.fbo)
+        tex.fbo = 0
+        wlood.util.egl.EglShim.gles_bind_framebuffer(wlood.util.egl.GL_FRAMEBUFFER, 0)
+        return false
+    }
+    true
+}
+
+/// gles2_texture_read_pixels.
+pub fn read_pixels(r: wlood.render.gles2.renderer.Gles2Renderer, mut tex: GlesTexture, mut gb: wlood.render.gles2.renderer.GlesBuffer, src: wlood.util.box.Box, dst_fmt: u32, dst_stride: i64, mut dst: Vec<u8>, dst_x: i64, dst_y: i64) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let base = wlood.render.wlr_texture.Texture { kind: wlood.render.wlr_texture.ImplKind.Gles2, width: tex.width, height: tex.height, drm_format: tex.drm_format, pixels: std.Vec.new(), stride_bytes: 0 }
+    let sbox = wlood.render.wlr_texture.get_src_box(base, src)
+    let (found, fmt) = wlood.render.gles2.pixel_format.from_drm(dst_fmt)
+    if !found {
+        return false
+    }
+    let pf = wlood.render.gles2.renderer.ext_flags_from(r.pf_flags)
+    if !wlood.render.gles2.pixel_format.is_supported(fmt, pf) {
+        return false
+    }
+    let (_, info) = wlood.render.pixel_format.get_info(dst_fmt)
+    if wlood.render.pixel_format.pixels_per_block(info) != 1 {
+        return false
+    }
+    let (mok, saved) = wlood.render.egl.make_current(r.egl)
+    if !mok {
+        return false
+    }
+    if !bind_texture_fbo(mut tex, r, mut gb) {
+        let _rc = wlood.render.egl.restore_context(saved)
+        return false
+    }
+    wlood.util.egl.EglShim.gles_finish()
+    wlood.util.egl.EglShim.gles_get_error()
+    let off = wlood.render.wlr_texture.data_offset(dst_fmt, dst_stride, dst_x, dst_y)
+    let use_pack = r.exts.nv_pack_subimage && dst_stride % info.bytes_per_block.to_i64() == 0
+    if use_pack {
+        wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_PACK_ROW_LENGTH_NV, (dst_stride / info.bytes_per_block.to_i64()).to_i32())
+    }
+    wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_PACK_ALIGNMENT, 1)
+    let pack_stride = wlood.render.pixel_format.min_stride(info, sbox.width)
+    let single = (pack_stride == dst_stride && dst_x == 0) || use_pack
+    let ok = true
+    if single {
+        // one glReadPixels into a scratch row block, then copy (the shim
+        // writes contiguously; with PACK_ROW_LENGTH the GL writes the
+        // padded rows directly, which the scratch copy handles too)
+        let need = (dst_stride * (sbox.height - 1) + pack_stride).to_u64()
+        let scratch = wlood.util.mem.filled_vec(need, 0u8)
+        let rc = wlood.util.egl.EglShim.gles_read_pixels(sbox.x.to_i32(), sbox.y.to_i32(), sbox.width.to_i32(), sbox.height.to_i32(),
+            fmt.gl_format.to_u32(), fmt.gl_type.to_u32(), mut scratch.view_of_mut())
+        if rc != 0 {
+            ok = false
+        } else {
+            let row_bytes = pack_stride.to_u64()
+            for yy in 0..sbox.height.to_u64() {
+                let src_off = yy * (if use_pack { dst_stride.to_u64() } else { row_bytes })
+                // when use_pack, GL already padded rows by dst_stride in scratch
+                let dst_off = (off + yy.to_i64() * dst_stride).to_u64()
+                let xx = 0u64
+                while xx < row_bytes && dst_off + xx < dst.len() && src_off + xx < scratch.len() {
+                    dst[dst_off + xx] = scratch[src_off + xx]
+                    xx = xx + 1
+                }
+            }
+        }
+    } else {
+        let row = 0i64
+        while row < sbox.height {
+            let line = wlood.util.mem.filled_vec(dst_stride.to_u64(), 0u8)
+            let rc = wlood.util.egl.EglShim.gles_read_pixels(sbox.x.to_i32(), (sbox.y + row).to_i32(), sbox.width.to_i32(), 1,
+                fmt.gl_format.to_u32(), fmt.gl_type.to_u32(), mut line.view_of_mut())
+            if rc != 0 {
+                ok = false
+                break
+            }
+            let dst_off = (off + row * dst_stride).to_u64()
+            let row_bytes = pack_stride.to_u64()
+            let xx = 0u64
+            while xx < row_bytes && dst_off + xx < dst.len() {
+                dst[dst_off + xx] = line[xx]
+                xx = xx + 1
+            }
+            row = row + 1
+        }
+    }
+    if use_pack {
+        wlood.util.egl.EglShim.gles_pixel_storei(wlood.util.egl.GL_PACK_ROW_LENGTH_NV, 0)
+    }
+    if ok && wlood.util.egl.EglShim.gles_get_error() != wlood.util.egl.GL_NO_ERROR {
+        ok = false
+    }
+    wlood.util.egl.EglShim.gles_bind_framebuffer(wlood.util.egl.GL_FRAMEBUFFER, 0)
+    let _rc = wlood.render.egl.restore_context(saved)
+    ok
+}
+
+/// gles2_texture_preferred_read_format.
+pub fn preferred_read_format(r: wlood.render.gles2.renderer.Gles2Renderer, mut tex: GlesTexture, mut gb: wlood.render.gles2.renderer.GlesBuffer) -> u32 needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let (mok, saved) = wlood.render.egl.make_current(r.egl)
+    if !mok {
+        return 0
+    }
+    if !bind_texture_fbo(mut tex, r, mut gb) {
+        let _rc = wlood.render.egl.restore_context(saved)
+        return 0
+    }
+    let out_f: Vec<i32> = std.Vec.new()
+    out_f.push(-1)
+    let out_t: Vec<i32> = std.Vec.new()
+    out_t.push(-1)
+    let out_a: Vec<i32> = std.Vec.new()
+    out_a.push(-1)
+    wlood.util.egl.EglShim.gles_get_integerv(wlood.util.egl.GL_IMPLEMENTATION_COLOR_READ_FORMAT, mut out_f.view_of_mut())
+    wlood.util.egl.EglShim.gles_get_integerv(wlood.util.egl.GL_IMPLEMENTATION_COLOR_READ_TYPE, mut out_t.view_of_mut())
+    wlood.util.egl.EglShim.gles_get_integerv(wlood.util.egl.GL_ALPHA_BITS, mut out_a.view_of_mut())
+    wlood.util.egl.EglShim.gles_bind_framebuffer(wlood.util.egl.GL_FRAMEBUFFER, 0)
+    let _rc = wlood.render.egl.restore_context(saved)
+    let (found, fmt) = wlood.render.gles2.pixel_format.from_gl(out_f[0].to_i64(), out_t[0].to_i64(), out_a[0] > 0)
+    if found {
+        return fmt.drm_format
+    }
+    wlood.render.drm_fourcc.ABGR8888
+}
+
+/// gles2_texture_destroy (owned textures delete GL objects; dmabuf
+/// textures only drop the buffer reference, like C).
+pub fn destroy_texture(r: wlood.render.gles2.renderer.Gles2Renderer, tex: GlesTexture) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if tex.buffer_id != 0 {
+        return
+    }
+    let (mok, saved) = wlood.render.egl.make_current(r.egl)
+    if mok {
+        if tex.tex != 0 { wlood.util.egl.EglShim.gles_delete_texture(tex.tex) }
+        if tex.fbo != 0 { wlood.util.egl.EglShim.gles_delete_framebuffer(tex.fbo) }
+        let _rc = wlood.render.egl.restore_context(saved)
+    }
+}
+
+test "gles2 texture: pixels roundtrip gated on EGL surfaceless availability" {
+    provide { wlood.util.egl.EglShim, std.mem.Arena } {
+        let (rok, r) = wlood.render.gles2.renderer.create_with_drm_fd(-1, true)
+        if rok {
+            assert r.shaders.tex_rgba.program != 0
+            assert r.shaders.quad.program != 0
+            // 2x2 ARGB8888 (BGRA in memory): red, green / blue, white
+            let data: Vec<u8> = std.Vec.new()
+            for b in [0u8, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255] {
+                data.push(b)
+            }
+            let (tok, tex) = create_from_pixels(r, wlood.render.drm_fourcc.ARGB8888, 8, 2, 2, data.view_of())
+            assert tok
+            assert tex.has_alpha && tex.target == wlood.util.egl.GL_TEXTURE_2D
+            let dst = wlood.util.mem.filled_vec(16, 0u8)
+            let gb = wlood.render.gles2.renderer.empty_buffer(0)
+            assert read_pixels(r, mut tex, mut gb, wlood.util.box.empty_box(), wlood.render.drm_fourcc.ARGB8888, 8, mut dst, 0, 0)
+            assert dst[2] == 255 && dst[3] == 255
+            assert dst[5] == 255
+            assert preferred_read_format(r, mut tex, mut gb) == wlood.render.drm_fourcc.ABGR8888 || preferred_read_format(r, mut tex, mut gb) == wlood.render.drm_fourcc.ARGB8888
+            destroy_texture(r, tex)
+            wlood.render.gles2.renderer.destroy(r)
+        }
+    }
+}

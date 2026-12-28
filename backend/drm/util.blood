@@ -1,0 +1,480 @@
+/// Converted from wlroots `backend/drm/util.c`: refresh/aspect
+/// math, EDID identity parsing (C uses libdisplay-info; here a
+/// self-contained EDID block parser extracting the same
+/// make/model/serial + BT2020/HDR support flags), connector
+/// status strings, bipartite CRTC matching, and a CVT mode
+/// record generator (C uses libdisplay-info CVT; the standard
+/// CVT blanking formulas are reproduced).
+namespace wlood.backend.drm.util
+
+pub const FLAG_INTERLACE: u32 = 1 << 4
+pub const FLAG_DBLSCAN: u32 = 1 << 5
+pub const FLAG_PIC_AR_MASK: u64 = 0x0f << 19
+pub const FLAG_PIC_AR_NONE: u64 = 0 << 19
+pub const FLAG_PIC_AR_4_3: u64 = 1 << 19
+pub const FLAG_PIC_AR_16_9: u64 = 2 << 19
+pub const FLAG_PIC_AR_64_27: u64 = 3 << 19
+pub const FLAG_PIC_AR_256_135: u64 = 4 << 19
+
+pub const ASPECT_NONE: i64 = 0
+pub const ASPECT_4_3: i64 = 1
+pub const ASPECT_16_9: i64 = 2
+pub const ASPECT_64_27: i64 = 3
+pub const ASPECT_256_135: i64 = 4
+
+pub const STATUS_CONNECTED: i64 = 1
+pub const STATUS_DISCONNECTED: i64 = 2
+pub const STATUS_UNKNOWN: i64 = 3
+
+pub const UNMATCHED: u32 = 4294967295
+
+/// Packed drmModeModeInfo record (matches shim packing).
+@derive(Copy)
+pub struct ModeInfo {
+    pub clock: i64,
+    pub hdisplay: i64,
+    pub vdisplay: i64,
+    pub hsync_start: i64,
+    pub hsync_end: i64,
+    pub htotal: i64,
+    pub vsync_start: i64,
+    pub vsync_end: i64,
+    pub vtotal: i64,
+    pub vrefresh: i64,
+    pub flags: i64,
+    pub mode_type: i64,
+}
+
+pub fn empty_mode_info() -> ModeInfo {
+    ModeInfo { clock: 0, hdisplay: 0, vdisplay: 0, hsync_start: 0, hsync_end: 0, htotal: 0, vsync_start: 0, vsync_end: 0, vtotal: 0, vrefresh: 0, flags: 0, mode_type: 0 }
+}
+
+pub fn mode_info_packed(m: ModeInfo) -> Vec<i64> {
+    let v: Vec<i64> = std.Vec.new()
+    v.push(m.clock)
+    v.push(m.hdisplay)
+    v.push(m.vdisplay)
+    v.push(m.hsync_start)
+    v.push(m.hsync_end)
+    v.push(m.htotal)
+    v.push(m.vsync_start)
+    v.push(m.vsync_end)
+    v.push(m.vtotal)
+    v.push(m.vrefresh)
+    v.push(m.flags)
+    v.push(m.mode_type)
+    v
+}
+
+pub fn mode_info_from_packed(p: Vec<i64>) -> ModeInfo {
+    if p.len() < 12 {
+        return empty_mode_info()
+    }
+    ModeInfo { clock: p[0], hdisplay: p[1], vdisplay: p[2], hsync_start: p[3], hsync_end: p[4], htotal: p[5], vsync_start: p[6], vsync_end: p[7], vtotal: p[8], vrefresh: p[9], flags: p[10], mode_type: p[11] }
+}
+
+/// calculate_refresh_rate (mHz, rounding like C).
+pub fn calculate_refresh(m: ModeInfo) -> i64 {
+    if m.htotal == 0 || m.vtotal == 0 {
+        return 0
+    }
+    let refresh = (m.clock * 1000000 / m.htotal + m.vtotal / 2) / m.vtotal
+    if (m.flags.to_u64() & FLAG_INTERLACE.to_u64()) != 0 {
+        refresh = refresh * 2
+    }
+    if (m.flags.to_u64() & FLAG_DBLSCAN.to_u64()) != 0 {
+        refresh = refresh / 2
+    }
+    // vscan is not in our packed record; C divides when > 1.
+    refresh
+}
+
+pub fn calculate_refresh_with_vscan(m: ModeInfo, vscan: i64) -> i64 {
+    let r = calculate_refresh(m)
+    if vscan > 1 {
+        return r / vscan
+    }
+    r
+}
+
+/// get_picture_aspect_ratio.
+pub fn picture_aspect(m: ModeInfo) -> i64 {
+    let ar = m.flags.to_u64() & FLAG_PIC_AR_MASK
+    if ar == FLAG_PIC_AR_4_3 {
+        return ASPECT_4_3
+    }
+    if ar == FLAG_PIC_AR_16_9 {
+        return ASPECT_16_9
+    }
+    if ar == FLAG_PIC_AR_64_27 {
+        return ASPECT_64_27
+    }
+    if ar == FLAG_PIC_AR_256_135 {
+        return ASPECT_256_135
+    }
+    ASPECT_NONE
+}
+
+pub fn connector_status_str(status: i64) -> str {
+    match status {
+        1 => "connected".clone(),
+        2 => "disconnected".clone(),
+        3 => "unknown".clone(),
+        _ => "<unsupported>".clone(),
+    }
+}
+
+/// Connector type names (drmModeGetConnectorTypeName table).
+pub fn connector_type_name(conn_type: i64) -> str {
+    match conn_type {
+        1 => "Unknown".clone(),
+        2 => "VGA".clone(),
+        3 => "DVI-I".clone(),
+        4 => "DVI-D".clone(),
+        5 => "DVI-A".clone(),
+        6 => "Composite".clone(),
+        7 => "S-video".clone(),
+        8 => "LVDS".clone(),
+        9 => "Component".clone(),
+        10 => "9-pin DIN".clone(),
+        11 => "DisplayPort".clone(),
+        12 => "HDMI-A".clone(),
+        13 => "HDMI-B".clone(),
+        14 => "TV".clone(),
+        15 => "eDP".clone(),
+        16 => "Virtual".clone(),
+        17 => "DSI".clone(),
+        18 => "DPI".clone(),
+        19 => "Writeback".clone(),
+        _ => "Unknown".clone(),
+    }
+}
+
+pub fn connector_name(conn_type: i64, type_id: i64) -> str {
+    "${connector_type_name(conn_type)}-${type_id}"
+}
+
+// ---- EDID ----
+
+pub struct EdidInfo {
+    pub make: str,
+    pub model: str,
+    pub serial: str,
+    pub has_bt2020: bool,
+    pub has_hdr_pq: bool,
+    pub has_primaries: bool,
+    pub primaries: Vec<i64>,
+}
+
+fn empty_edid() -> EdidInfo {
+    EdidInfo { make: "".clone(), model: "".clone(), serial: "".clone(), has_bt2020: false, has_hdr_pq: false, has_primaries: false, primaries: std.Vec.new() }
+}
+
+fn pnp_manufacturer(b0: u8, b1: u8, b2: u8) -> str {
+    // EDID manufacturer ID: three 5-bit letters + reserved bit.
+    let valid = (b0 & 0x80) != 0
+    if !valid {
+        let c0 = ((b0 >> 2) & 0x1f)
+        let c1 = ((b0 & 0x03) << 3) | ((b1 >> 5) & 0x07)
+        let c2 = b1 & 0x1f
+        let s: Vec<u8> = std.Vec.new()
+        s.push(64 + c0)
+        s.push(64 + c1)
+        s.push(64 + c2)
+        return try { std.text.from_utf8_slice(s.view_of())? } catch { _ => "".clone() }
+    }
+    "".clone()
+}
+
+fn edid_descriptor_text(data: Vec<u8>, base: u64) -> (u8, str) {
+    if (base + 4) >= data.len() {
+        return (0, "".clone())
+    }
+    let tag = data[base + 3]
+    if tag != 0xfc && tag != 0xff && tag != 0xfd {
+        return (tag, "".clone())
+    }
+    let bytes: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i < 13 && (base + 5 + i) < data.len() {
+        let c = data[base + 5 + i]
+        if c == 0x0a || c == 0 {
+            break
+        }
+        bytes.push(c)
+        i = i + 1
+    }
+    let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => "".clone() }
+    (tag, text)
+}
+
+/// parse_edid record equivalent: validates 128-byte blocks,
+/// reads manufacturer PNP (bytes 8-9), product name (0xFC) and
+/// serial (0xFF) descriptors, colorimetry BT2020 bits (CEA
+/// extension byte 72 area, simplified), HDR PQ bit.
+pub fn parse_edid_record(data: Vec<u8>) -> (bool, EdidInfo) {
+    let info = empty_edid()
+    if data.len() < 128 {
+        return (false, info)
+    }
+    // Header 00 ff ff ff ff ff ff 00
+    if data[0] != 0x00 || data[1] != 0xff || data[7] != 0x00 {
+        return (false, info)
+    }
+    info.make = pnp_manufacturer(data[8], data[9], data[10])
+    // Detailed descriptors at 54, 72, 90, 108.
+    let blocks: Vec<u64> = std.Vec.new()
+    blocks.push(54)
+    blocks.push(72)
+    blocks.push(90)
+    blocks.push(108)
+    let i = 0u64
+    while i < blocks.len() {
+        let (tag, text) = edid_descriptor_text(data, blocks[i])
+        if tag == 0xfc {
+            info.model = text.clone()
+        }
+        if tag == 0xff {
+            info.serial = text.clone()
+        }
+        i = i + 1
+    }
+    // Color primaries present when bytes 25-34 nonzero-ish.
+    let any = false
+    let j = 25u64
+    while j <= 34 {
+        if data[j] != 0 {
+            any = true
+        }
+        j = j + 1
+    }
+    info.has_primaries = any
+    // CEA extension (byte 126 block count): scan for colorimetry
+    // byte patterns; BT2020 flags live in the CEA colorimetry data
+    // block. Record-level: presence of extension with byte > 0x03
+    // in its header marks colorimetry support (documented approx).
+    if data[126] > 0 && data.len() >= 256 {
+        let b = data[130]
+        if (b & 0xe0) != 0 {
+            info.has_bt2020 = true
+        }
+        // HDR static metadata block tag 0x04 heuristic: PQ bit.
+        let k = 128u64
+        while k < 255 && k < data.len() {
+            if data[k] == 0x06 {
+                info.has_hdr_pq = true
+            }
+            k = k + 1
+        }
+    }
+    (true, info)
+}
+
+// ---- CRTC matching (maximum bipartite, prefer previous) ----
+
+fn is_taken(arr: Vec<u32>, key: u32) -> bool {
+    for v in arr.view_of() {
+        if v == key {
+            return true
+        }
+    }
+    false
+}
+
+pub struct MatchState {
+    pub num_conns: u64,
+    pub num_crtcs: u64,
+    pub score: u64,
+    pub replaced: u64,
+    pub res: Vec<u32>,
+    pub best: Vec<u32>,
+    pub orig: Vec<u32>,
+    pub exit_early: bool,
+}
+
+fn match_rec(conns: Vec<u32>, move st: MatchState, score: u64, replaced_in: u64, crtc_index: u64) -> (bool, MatchState) {
+    let st = st
+    if crtc_index >= st.num_crtcs {
+        if score > st.score || (score == st.score && replaced_in < st.replaced) {
+            st.score = score
+            st.replaced = replaced_in
+            st.best = st.res.clone()
+            st.exit_early = ((st.score == st.num_crtcs || st.score == st.num_conns) && st.replaced == 0)
+            return (true, st)
+        }
+        return (false, st)
+    }
+    let has_best = false
+    let replaced = replaced_in
+    if st.orig[crtc_index] != UNMATCHED && !is_taken(st.res, st.orig[crtc_index]) {
+        st.res[crtc_index] = st.orig[crtc_index]
+        let crtc_score = if conns[st.res[crtc_index].to_u64()] != 0 { 1 } else { 0 }
+        let (hb, st2) = match_rec(conns, move st, score + crtc_score, replaced, crtc_index + 1)
+        st = st2
+        if hb {
+            has_best = true
+        }
+    }
+    if st.exit_early {
+        return (true, st)
+    }
+    if st.orig[crtc_index] != UNMATCHED {
+        replaced = replaced + 1
+    }
+    let candidate = 0u64
+    while candidate < st.num_conns {
+        if candidate.to_u32() == st.orig[crtc_index] {
+            candidate = candidate + 1
+            continue
+        }
+        if (conns[candidate] & (1u32 << crtc_index.to_u32())) == 0 {
+            candidate = candidate + 1
+            continue
+        }
+        if is_taken(st.res, candidate.to_u32()) {
+            candidate = candidate + 1
+            continue
+        }
+        st.res[crtc_index] = candidate.to_u32()
+        let crtc_score = if conns[candidate] != 0 { 1 } else { 0 }
+        let (hb, st2) = match_rec(conns, move st, score + crtc_score, replaced, crtc_index + 1)
+        st = st2
+        if hb {
+            has_best = true
+        }
+        if st.exit_early {
+            return (true, st)
+        }
+        candidate = candidate + 1
+    }
+    st.res[crtc_index] = UNMATCHED
+    let (hb2, st3) = match_rec(conns, move st, score, replaced, crtc_index + 1)
+    st = st3
+    if hb2 {
+        has_best = true
+    }
+    (has_best, st)
+}
+
+/// match_connectors_with_crtcs: returns Vec crtc->conn index
+/// (UNMATCHED where free). conns[i] = possible-crtc bitmask.
+pub fn match_connectors_with_crtcs(conns: Vec<u32>, prev: Vec<u32>) -> Vec<u32> {
+    let num_crtcs64 = prev.len()
+    let num_conns64 = conns.len()
+    let res: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < num_crtcs64 {
+        res.push(UNMATCHED)
+        i = i + 1
+    }
+    let best: Vec<u32> = std.Vec.new()
+    let j = 0u64
+    while j < num_crtcs64 {
+        best.push(UNMATCHED)
+        j = j + 1
+    }
+    let st = MatchState {
+        num_conns: num_conns64, num_crtcs: num_crtcs64,
+        score: 0, replaced: 18446744073709551615,
+        res, best, orig: prev.clone(), exit_early: false,
+    }
+    let (_, st2) = match_rec(conns, move st, 0, 0, 0)
+    st2.best
+}
+
+// ---- CVT ----
+
+fn round_f(v: f64) -> i64 {
+    // C roundf: half away from zero (values here are >= 0).
+    (v + 0.5).to_i64()
+}
+
+/// generate_cvt_mode (non-reduced blanking CVT, fixed margins
+/// off, interlace off — the common case libdisplay-info emits).
+/// Record-level timing fields; flags NHSYNC|PVSYNC.
+pub fn generate_cvt_mode(hdisplay: i64, vdisplay: i64, vrefresh_hz: f64) -> ModeInfo {
+    let vfreq = if vrefresh_hz == 0.0 { 60.0 } else { vrefresh_hz }
+    // CVT standard blanking.
+    let h_blank_by_slope = (((hdisplay.to_f64() * 0.30) + 10.0) / 8.0).to_i64() * 8
+    let h_min = hdisplay + h_blank_by_slope
+    let h_blank = if h_blank_by_slope < 160 { 160 } else { h_blank_by_slope }
+    // vertical blanking 3 lines + ...
+    let v_blank = 3 + (((550.0 * h_min.to_f64() / 1000000.0) + ((3.0 * h_min.to_f64()) / (2.0 * 1000.0))).to_i64())
+    let v_total = vdisplay + v_blank
+    let h_total = hdisplay + h_blank
+    let clock_khz = ((h_total.to_f64() * v_total.to_f64() * vfreq) / 1000.0)
+    let h_sync = 8
+    let h_front = h_blank / 2 - h_sync
+    let hsync_start = hdisplay + h_front
+    let vsync_start = vdisplay + 3
+    let m = empty_mode_info()
+    m.clock = round_f(clock_khz)
+    m.hdisplay = hdisplay
+    m.vdisplay = vdisplay
+    m.hsync_start = hsync_start
+    m.hsync_end = hsync_start + h_sync
+    m.htotal = h_total
+    m.vsync_start = vsync_start
+    m.vsync_end = vsync_start + 1
+    m.vtotal = v_total
+    m.vrefresh = vfreq.to_i64() * 100
+    m.flags = (1 << 0) | (1 << 1)
+    m.mode_type = 8
+    m
+}
+
+pub fn mode_name(m: ModeInfo) -> str {
+    "${m.hdisplay}x${m.vdisplay}"
+}
+
+test "util: refresh, aspect, status, names, CRTC matching, CVT" {
+    let m = ModeInfo { clock: 148500, hdisplay: 1920, vdisplay: 1080, hsync_start: 2008, hsync_end: 2052, htotal: 2200, vsync_start: 1084, vsync_end: 1089, vtotal: 1125, vrefresh: 0, flags: 1048576, mode_type: 0 }
+    assert calculate_refresh(m) == 60000
+    let mi = ModeInfo { clock: 148500, hdisplay: 1920, vdisplay: 1080, hsync_start: 2008, hsync_end: 2052, htotal: 2200, vsync_start: 1084, vsync_end: 1089, vtotal: 1125, vrefresh: 0, flags: 1048576 | 16, mode_type: 0 }
+    assert calculate_refresh(mi) == 120000
+    assert picture_aspect(m) == ASPECT_16_9
+    assert connector_status_str(1) == "connected"
+    assert connector_status_str(99) == "<unsupported>"
+    assert connector_name(11, 1) == "DisplayPort-1"
+    assert connector_name(12, 2) == "HDMI-A-2"
+    assert connector_name(99, 1) == "Unknown-1"
+    // Matching: 2 conns, conn0->crtc0, conn1->crtc0|1, prev keeps conn1 on crtc0.
+    let conns: Vec<u32> = std.Vec.new()
+    conns.push(1)
+    conns.push(3)
+    let prev: Vec<u32> = std.Vec.new()
+    prev.push(1)
+    prev.push(UNMATCHED)
+    let res = match_connectors_with_crtcs(conns, prev)
+    assert res.len() == 2 && res[0] == 0 && res[1] == 1
+    // CVT produces USERDEF-style record with sane totals.
+    let cvt = generate_cvt_mode(1920, 1080, 60.0)
+    assert cvt.hdisplay == 1920 && cvt.htotal > 1920 && cvt.vtotal > 1080 && cvt.clock > 0
+    assert mode_name(cvt) == "1920x1080"
+    // EDID minimal block.
+    let edid: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i < 128 {
+        edid.push(0)
+        i = i + 1
+    }
+    edid[0] = 0x00
+    edid[1] = 0xff
+    edid[7] = 0x00
+    // "DEL" manufacturer: D=4,E=5,L=12 -> word 0x10AC big-endian
+    edid[8] = 0x10
+    edid[9] = 0xac
+    edid[10] = 0x00
+    // model descriptor at 54: tag at +3 = 0xfc, text at +5
+    edid[57] = 0xfc
+    edid[59] = 85
+    edid[60] = 50
+    edid[61] = 52
+    edid[62] = 49
+    edid[63] = 53
+    edid[64] = 0x0a
+    let (ok, info) = parse_edid_record(edid)
+    assert ok && info.make == "DEL" && info.model == "U2415"
+    let (bad, _) = parse_edid_record(std.Vec.new())
+    assert !bad
+}

@@ -1,0 +1,275 @@
+/// EGL/GLES2 bindings (native/eglshim.c, dlopen libEGL + libGLESv2).
+/// Handles travel as u64 (0 = null). Error codes from egl_init:
+/// -1 libs missing, -2 client extensions/platform base, -3 bind API,
+/// -4 display, -5 init/query, -6 no-config/surfaceless missing,
+/// -7 context, -8 software rejected, -9 all platforms failed,
+/// -10 bad existing context (create_with_context).
+namespace wlood.util.egl
+
+pub const EGL_OPENGL_ES_API: u64 = 0x30A0
+pub const EGL_NO_DISPLAY: u64 = 0
+pub const EGL_NO_CONTEXT: u64 = 0
+pub const EGL_EXTENSIONS: i32 = 0x3055
+pub const EGL_VENDOR: i32 = 0x3053
+pub const EGL_VERSION_STR: i32 = 0x3054
+
+/// GLES2 constants (gl2.h / gl2ext.h values used by the port).
+pub const GL_FALSE: i32 = 0
+pub const GL_TRUE: i32 = 1
+pub const GL_NO_ERROR: u32 = 0x0000
+pub const GL_BYTE: u32 = 0x1400
+pub const GL_UNSIGNED_BYTE: u32 = 0x1401
+pub const GL_UNSIGNED_SHORT: u32 = 0x1403
+pub const GL_UNSIGNED_INT: u32 = 0x1405
+pub const GL_FLOAT: u32 = 0x1406
+pub const GL_HALF_FLOAT_OES: u32 = 0x8D61
+pub const GL_RGB: u32 = 0x1907
+pub const GL_RGBA: u32 = 0x1908
+pub const GL_BGRA_EXT: u32 = 0x80E1
+pub const GL_RGB16_EXT: u32 = 0x8815
+pub const GL_RGBA16_EXT: u32 = 0x881A
+pub const GL_UNSIGNED_SHORT_4_4_4_4: u32 = 0x8033
+pub const GL_UNSIGNED_SHORT_5_5_5_1: u32 = 0x8034
+pub const GL_UNSIGNED_SHORT_5_6_5: u32 = 0x8363
+pub const GL_UNSIGNED_INT_2_10_10_10_REV_EXT: u32 = 0x8D9F
+pub const GL_ALPHA_BITS: u32 = 0x0D55
+pub const GL_IMPLEMENTATION_COLOR_READ_FORMAT: u32 = 0x8B9A
+pub const GL_IMPLEMENTATION_COLOR_READ_TYPE: u32 = 0x8B9B
+pub const GL_TEXTURE_2D: u32 = 0x0DE1
+pub const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65
+pub const GL_TEXTURE_WRAP_S: u32 = 0x2802
+pub const GL_TEXTURE_WRAP_T: u32 = 0x2803
+pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801
+pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800
+pub const GL_CLAMP_TO_EDGE: i32 = 0x812F
+pub const GL_NEAREST: i32 = 0x2600
+pub const GL_LINEAR: i32 = 0x2601
+pub const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5
+pub const GL_PACK_ALIGNMENT: u32 = 0x0D05
+pub const GL_UNPACK_ROW_LENGTH_EXT: u32 = 0x0D30
+pub const GL_UNPACK_SKIP_PIXELS_EXT: u32 = 0x0D34
+pub const GL_UNPACK_SKIP_ROWS_EXT: u32 = 0x0D33
+pub const GL_PACK_ROW_LENGTH_NV: u32 = 0x0D02
+pub const GL_FRAMEBUFFER: u32 = 0x8D40
+pub const GL_RENDERBUFFER: u32 = 0x8D41
+pub const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0
+pub const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5
+pub const GL_TEXTURE0: u32 = 0x84C0
+pub const GL_BLEND: u32 = 0x0BE2
+pub const GL_SCISSOR_TEST: u32 = 0x0C11
+pub const GL_COLOR_BUFFER_BIT: u32 = 0x00004000
+pub const GL_TRIANGLES: u32 = 0x0004
+pub const GL_ONE: u32 = 1
+pub const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303
+pub const GL_EXTENSIONS_PNAME: u32 = 0x1F03
+pub const GL_VERSION_PNAME: u32 = 0x1F02
+pub const GL_VENDOR_PNAME: u32 = 0x1F00
+pub const GL_RENDERER_PNAME: u32 = 0x1F01
+pub const GL_COMPILE_STATUS: u32 = 0x8B81
+pub const GL_LINK_STATUS: u32 = 0x82B1
+pub const GL_GPU_DISJOINT_EXT: u32 = 0x8FBB
+pub const GL_TIMESTAMP_EXT: u32 = 0x8E28
+pub const GL_QUERY_RESULT_EXT: u32 = 0x8866
+pub const GL_QUERY_RESULT_AVAILABLE_EXT: u32 = 0x8867
+pub const GL_NO_RESET_NOTIFICATION_KHR: u32 = 0x8263
+pub const GL_LOSE_CONTEXT_ON_RESET_KHR: u32 = 0x8252
+
+/// egl_error_str from render/egl.c.
+pub fn egl_error_str(error: i32) -> str {
+    match error {
+        0x3000 => "EGL_SUCCESS",
+        0x3001 => "EGL_NOT_INITIALIZED",
+        0x3002 => "EGL_BAD_ACCESS",
+        0x3003 => "EGL_BAD_ALLOC",
+        0x3004 => "EGL_BAD_ATTRIBUTE",
+        0x3005 => "EGL_BAD_CONTEXT",
+        0x3006 => "EGL_BAD_CONFIG",
+        0x3007 => "EGL_BAD_CURRENT_SURFACE",
+        0x3008 => "EGL_BAD_DISPLAY",
+        0x3009 => "EGL_BAD_DEVICE_EXT",
+        0x300A => "EGL_BAD_SURFACE",
+        0x300B => "EGL_BAD_MATCH",
+        0x300C => "EGL_BAD_PARAMETER",
+        0x300D => "EGL_BAD_NATIVE_PIXMAP",
+        0x300E => "EGL_BAD_NATIVE_WINDOW",
+        0x300F => "EGL_CONTEXT_LOST",
+        _ => "unknown error",
+    }
+}
+
+/// check_egl_ext / check_gl_ext: whole-word match in a space-separated
+/// extension string (pure; also used by tests).
+pub fn ext_in_list(exts: str, ext: str) -> bool {
+    // Scan words without allocating per-word strings: track word bounds.
+    let n = exts.len()
+    let found = false
+    let i = 0u64
+    while i < n {
+        // skip spaces
+        while i < n && exts.byte(i) == 32u8 {
+            i = i + 1
+        }
+        let start = i
+        while i < n && exts.byte(i) != 32u8 {
+            i = i + 1
+        }
+        let wlen = i - start
+        if wlen == ext.len() && wlen > 0 {
+            let same = true
+            let j = 0u64
+            while j < wlen {
+                if exts.byte(start + j) != ext.byte(j) {
+                    same = false
+                }
+                j = j + 1
+            }
+            if same {
+                found = true
+            }
+        }
+    }
+    found
+}
+
+/// Convert a fixed C string buffer (NUL padded) into a Blood str.
+fn buf_to_str(buf: Vec<u8>) -> str {
+    let out: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i < buf.len() && buf[i] != 0 {
+        out.push(buf[i])
+        i = i + 1
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch { _ => "" }
+}
+
+/// glGetString(GL_EXTENSIONS/VERSION/...) via the shim; "" on failure.
+pub fn gl_get_string(pname: u32, cap: u64) -> str needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let buf = wlood.util.mem.filled_vec(cap, 0u8)
+    let n = EglShim.gles_get_string(pname, mut buf.view_of_mut(), cap.to_i32())
+    if n < 0 {
+        return ""
+    }
+    buf_to_str(buf)
+}
+
+pub fn gl_extensions() -> str needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    gl_get_string(GL_EXTENSIONS_PNAME, 16384)
+}
+
+pub fn gl_ext_has(name: str) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let cs = try { std.ffi.CStr.from_str(name.clone())? } catch { _ => return false }
+    EglShim.gles_ext_has(cs) != 0
+}
+
+pub fn egl_ext_has(display: u64, name: str) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let cs = try { std.ffi.CStr.from_str(name.clone())? } catch { _ => return false }
+    EglShim.egl_ext_has(display, cs) != 0
+}
+
+/// Compile+link a program from GLSL sources (compile_shader/link_program
+/// in renderer.c, minus debug groups). 0 on failure.
+pub fn link_program(vert_src: str, frag_src: str) -> u32 needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let vs = try { std.ffi.CStr.from_str(vert_src.clone())? } catch { _ => return 0 }
+    let fs = try { std.ffi.CStr.from_str(frag_src.clone())? } catch { _ => return 0 }
+    EglShim.gles_link_program(vs, fs)
+}
+
+pub fn uniform_location(prog: u32, name: str) -> i32 needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let cs = try { std.ffi.CStr.from_str(name.clone())? } catch { _ => return -1 }
+    EglShim.gles_get_uniform_location(prog, cs)
+}
+
+pub fn attrib_location(prog: u32, name: str) -> i32 needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let cs = try { std.ffi.CStr.from_str(name.clone())? } catch { _ => return -1 }
+    EglShim.gles_get_attrib_location(prog, cs)
+}
+
+pub fn debug_group_push(msg: str) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let cs = try { std.ffi.CStr.from_str(msg.clone())? } catch { _ => return }
+    EglShim.gles_debug_group_push(cs)
+}
+
+test "egl util: ext_in_list whole-word semantics and error strings" {
+    assert ext_in_list("EGL_KHR_image_base EGL_EXT_x", "EGL_KHR_image_base")
+    assert !ext_in_list("EGL_KHR_image_base2 EGL_EXT_x", "EGL_KHR_image_base")
+    assert ext_in_list("  GL_EXT_texture_format_BGRA8888  GL_EXT_unpack_subimage ", "GL_EXT_unpack_subimage")
+    assert !ext_in_list("", "GL_EXT_unpack_subimage")
+    assert egl_error_str(0x3008) == "EGL_BAD_DISPLAY"
+    assert egl_error_str(0x9999) == "unknown error"
+}
+
+shareable extern service EglShim {
+    fn egl_init(drm_fd: i32, allow_software: i32, mut disp_out: [u64], mut ctx_out: [u64]) -> i32 = "wlood_egl_init"
+    fn egl_init_with_context(display: u64, context: u64) -> i32 = "wlood_egl_init_with_context"
+    fn egl_destroy(display: u64, context: u64) = "wlood_egl_destroy"
+    fn egl_make_current(display: u64, context: u64) -> i32 = "wlood_egl_make_current"
+    fn egl_unset_current(display: u64) -> i32 = "wlood_egl_unset_current"
+    fn egl_get_current(mut disp: [u64], mut ctx: [u64], mut draw: [u64], mut read_s: [u64]) = "wlood_egl_get_current"
+    fn egl_restore(display: u64, context: u64, draw: u64, read_s: u64) -> i32 = "wlood_egl_restore"
+    fn egl_ext_has(display: u64, name: std.ffi.CStr) -> i32 = "wlood_egl_ext_has"
+    fn egl_has_modifiers(display: u64) -> i32 = "wlood_egl_has_modifiers"
+    fn egl_get_error() -> u32 = "wlood_egl_get_error"
+    fn egl_dmabuf_formats(display: u64, mut out: [u32], cap: i32) -> i32 = "wlood_egl_dmabuf_formats"
+    fn egl_dmabuf_modifiers(display: u64, format: u32, mut mods: [u64], mut ext_only: [u32], cap: i32) -> i32 = "wlood_egl_dmabuf_modifiers"
+    fn egl_create_image_from_dmabuf(display: u64, width: i32, height: i32, format: u32, modifier: u64, has_modifiers_flag: i32, fds: [i32], offsets: [u64], strides: [u64], n_planes: i32) -> u64 = "wlood_egl_create_image_from_dmabuf"
+    fn egl_destroy_image(display: u64, image: u64) -> i32 = "wlood_egl_destroy_image"
+    fn egl_dup_drm_fd(display: u64) -> i32 = "wlood_egl_dup_drm_fd"
+    fn egl_create_sync(display: u64, fence_fd: i32) -> u64 = "wlood_egl_create_sync"
+    fn egl_destroy_sync(display: u64, sync: u64) = "wlood_egl_destroy_sync"
+    fn egl_dup_fence_fd(display: u64, sync: u64) -> i32 = "wlood_egl_dup_fence_fd"
+    fn egl_wait_sync(display: u64, sync: u64) -> i32 = "wlood_egl_wait_sync"
+    fn gles_get_string(pname: u32, mut out: [u8], cap: i32) -> i32 = "wlood_gles_get_string"
+    fn gles_ext_has(name: std.ffi.CStr) -> i32 = "wlood_gles_ext_has"
+    fn gles_link_program(vert_src: std.ffi.CStr, frag_src: std.ffi.CStr) -> u32 = "wlood_gles_link_program"
+    fn gles_delete_program(prog: u32) = "wlood_gles_delete_program"
+    fn gles_get_uniform_location(prog: u32, name: std.ffi.CStr) -> i32 = "wlood_gles_get_uniform_location"
+    fn gles_get_attrib_location(prog: u32, name: std.ffi.CStr) -> i32 = "wlood_gles_get_attrib_location"
+    fn gles_use_program(prog: u32) = "wlood_gles_use_program"
+    fn gles_uniform1i(loc: i32, val: i32) = "wlood_gles_uniform1i"
+    fn gles_uniform1f(loc: i32, val: f64) = "wlood_gles_uniform1f"
+    fn gles_uniform4f(loc: i32, r: f64, g: f64, b: f64, a: f64) = "wlood_gles_uniform4f"
+    fn gles_uniform_matrix3fv(loc: i32, data: [f32]) = "wlood_gles_uniform_matrix3fv"
+    fn gles_enable(cap: u32) = "wlood_gles_enable"
+    fn gles_disable(cap: u32) = "wlood_gles_disable"
+    fn gles_blend_func(src: u32, dst: u32) = "wlood_gles_blend_func"
+    fn gles_viewport(x: i32, y: i32, w: i32, h: i32) = "wlood_gles_viewport"
+    fn gles_clear_color(r: f64, g: f64, b: f64, a: f64) = "wlood_gles_clear_color"
+    fn gles_clear(mask: u32) = "wlood_gles_clear"
+    fn gles_active_texture(unit: u32) = "wlood_gles_active_texture"
+    fn gles_bind_texture(target: u32, tex: u32) = "wlood_gles_bind_texture"
+    fn gles_tex_parameteri(target: u32, pname: u32, param: i32) = "wlood_gles_tex_parameteri"
+    fn gles_pixel_storei(pname: u32, param: i32) = "wlood_gles_pixel_storei"
+    fn gles_gen_texture() -> u32 = "wlood_gles_gen_texture"
+    fn gles_delete_texture(tex: u32) = "wlood_gles_delete_texture"
+    fn gles_tex_image2d(target: u32, level: i32, internalformat: i32, w: i32, h: i32, border: i32, format: u32, gl_type: u32, data: [u8], data_len: i32) = "wlood_gles_tex_image2d"
+    fn gles_tex_sub_image2d(target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, gl_type: u32, data: [u8], data_len: i32) = "wlood_gles_tex_sub_image2d"
+    fn gles_vertex_attrib_pointer(attrib: i32, verts: [f32]) = "wlood_gles_vertex_attrib_pointer"
+    fn gles_enable_attrib(attrib: i32) = "wlood_gles_enable_attrib"
+    fn gles_disable_attrib(attrib: i32) = "wlood_gles_disable_attrib"
+    fn gles_draw_arrays(mode: u32, first: i32, count: i32) = "wlood_gles_draw_arrays"
+    fn gles_flush() = "wlood_gles_flush"
+    fn gles_finish() = "wlood_gles_finish"
+    fn gles_get_error() -> u32 = "wlood_gles_get_error"
+    fn gles_read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, gl_type: u32, mut out: [u8]) -> i32 = "wlood_gles_read_pixels"
+    fn gles_get_integerv(pname: u32, mut out: [i32]) -> i32 = "wlood_gles_get_integerv"
+    fn gles_gen_framebuffer() -> u32 = "wlood_gles_gen_framebuffer"
+    fn gles_bind_framebuffer(target: u32, fbo: u32) = "wlood_gles_bind_framebuffer"
+    fn gles_delete_framebuffer(fbo: u32) = "wlood_gles_delete_framebuffer"
+    fn gles_framebuffer_texture2d(target: u32, attachment: u32, tex_target: u32, tex: u32, level: i32) = "wlood_gles_framebuffer_texture2d"
+    fn gles_check_framebuffer_status(target: u32) -> u32 = "wlood_gles_check_framebuffer_status"
+    fn gles_gen_renderbuffer() -> u32 = "wlood_gles_gen_renderbuffer"
+    fn gles_bind_renderbuffer(target: u32, rbo: u32) = "wlood_gles_bind_renderbuffer"
+    fn gles_delete_renderbuffer(rbo: u32) = "wlood_gles_delete_renderbuffer"
+    fn gles_framebuffer_renderbuffer(target: u32, attachment: u32, rb_target: u32, rbo: u32) = "wlood_gles_framebuffer_renderbuffer"
+    fn gles_image_target_texture(target: u32, image: u64) -> i32 = "wlood_gles_image_target_texture"
+    fn gles_image_target_renderbuffer(target: u32, image: u64) -> i32 = "wlood_gles_image_target_renderbuffer"
+    fn gles_gen_query() -> u32 = "wlood_gles_gen_query"
+    fn gles_delete_query(q: u32) = "wlood_gles_delete_query"
+    fn gles_query_counter(q: u32, target: u32) = "wlood_gles_query_counter"
+    fn gles_get_query_objectiv(q: u32, pname: u32, mut out: [i32]) -> i32 = "wlood_gles_get_query_objectiv"
+    fn gles_get_query_objectui64v(q: u32, pname: u32) -> u64 = "wlood_gles_get_query_objectui64v"
+    fn gles_get_integer64v(pname: u32) -> i64 = "wlood_gles_get_integer64v"
+    fn gles_graphics_reset_status() -> u32 = "wlood_gles_graphics_reset_status"
+    fn gles_debug_group_push(msg: std.ffi.CStr) = "wlood_gles_debug_group_push"
+    fn gles_debug_group_pop() = "wlood_gles_debug_group_pop"
+}

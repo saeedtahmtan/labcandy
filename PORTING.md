@@ -9,16 +9,16 @@ glue modules are marked `extra`.
 | wlroots | Blood (wlood) | Status |
 |---|---|---|
 | `backend/backend.c` | `backend/backend.blood` | converted: backend kinds/caps/features, start/destroy dispatch, drm-fd, output ownership |
-| `backend/drm/atomic.c` | `backend/drm/atomic.blood` | pending |
-| `backend/drm/backend.c` | `backend/drm/backend.blood` | pending |
-| `backend/drm/drm.c` | `backend/drm/drm.blood` | pending |
-| `backend/drm/fb.c` | `backend/drm/fb.blood` | pending |
-| `backend/drm/legacy.c` | `backend/drm/legacy.blood` | pending |
+| `backend/drm/atomic.c` | `backend/drm/atomic.blood` | converted (sub-agent): atomic request building (connector/CRTC/plane props), to_fp16, color conversions, blob bookkeeping |
+| `backend/drm/backend.c` | `backend/drm/backend.blood` | converted (sub-agent): drm backend create/start/destroy, session-active gating, mgpu sanitize/init |
+| `backend/drm/drm.c` | `backend/drm/drm.blood` | converted (sub-agent): iface selection, plane assignment, connector/mode building, pageflip/cursor records (plane-assign bug fixed) |
+| `backend/drm/fb.c` | `backend/drm/fb.blood` | converted (sub-agent): fb registry/poison, AddFB2-modifier planning, opaque substitute validation |
+| `backend/drm/legacy.c` | `backend/drm/legacy.blood` | converted (sub-agent): legacy test rules, gamma ramp, commit-plan records, hardware wrappers via shim |
 | `backend/drm/libliftoff.c` | `backend/drm/libliftoff.blood` | pending |
-| `backend/drm/monitor.c` | `backend/drm/monitor.blood` | pending |
-| `backend/drm/properties.c` | `backend/drm/properties.blood` | pending |
-| `backend/drm/renderer.c` | `backend/drm/renderer.blood` | pending |
-| `backend/drm/util.c` | `backend/drm/util.blood` | pending |
+| `backend/drm/monitor.c` | `backend/drm/monitor.blood` | converted (sub-agent): add-card pipeline records (open-KMS/create/multi-add/start) |
+| `backend/drm/properties.c` | `backend/drm/properties.blood` | converted (sub-agent): property tables + scan-fill + enum/range lookups (range-mask test fixed) |
+| `backend/drm/renderer.c` | `backend/drm/renderer.blood` | converted (sub-agent): mgpu renderer init validation, blit sequencing, plane format picking |
+| `backend/drm/util.c` | `backend/drm/util.blood` | converted (sub-agent): refresh/aspect/status/names, EDID parser, bipartite CRTC matcher, CVT records (EDID test vector fixed) |
 | `backend/headless/backend.c` | `backend/headless/backend.blood` | converted: create (caps+timeline), start new_output emission, add_output HEADLESS-N |
 | `backend/headless/output.c` | `backend/headless/output.blood` | converted: supported-state mask, test/commit, refresh->frame delay, deferred present/frame_pending |
 | `backend/libinput/backend.c` | `backend/libinput/backend.blood` | converted: libinput context/devices/dispatch routing to records |
@@ -30,7 +30,7 @@ glue modules are marked `extra`.
 | `backend/libinput/tablet_tool.c` | `backend/libinput/tablet_tool.blood` | converted: tablet tool axis/tip/button translation |
 | `backend/libinput/touch.c` | `backend/libinput/touch.blood` | converted: touch point translation |
 | `backend/multi/backend.c` | `backend/multi/backend.blood` | converted: sub-backend fan-out, caps intersection + timeline feature refresh, drm-fd passthrough, add/remove |
-| `backend/session/session.c` | `backend/session/session.blood` | pending |
+| `backend/session/session.c` | `backend/session/session.blood` | converted (sub-agent): session/device records, udev dispatch, VT switch records, WLR_DRM_DEVICES parsing |
 | `backend/wayland/backend.c` | `backend/wayland/backend.blood` | converted (core): connect/registry binds with wlroots version clamps, toplevel create + SERVER_SIDE decoration, configure ack, event dispatch core (dmabuf/presentation/tablet globals pending their files) |
 | `backend/wayland/output.c` | `backend/wayland/output.blood` | converted (core): test_buffer gating, shm pool import/present with damage+frame callback, wait_frame, set/move cursor (dmabuf import + presentation feedback pending) |
 | `backend/wayland/pointer.c` | `backend/wayland/pointer.blood` | converted: wl_pointer events staged until frame, enter/leave/motion/button/axis forwarding |
@@ -64,11 +64,11 @@ glue modules are marked `extra`.
 | `render/drm_format_set.c` | `render/drm_format_set.blood` | converted: format/set add/remove/copy/intersect/union |
 | `render/drm_syncobj.c` | `render/drm_syncobj.blood` | converted: timeline create/import/ref/unref/export/transfer/signal/check/eventfd waiters via raw ioctls |
 | `render/drm_syncobj_merger.c` | `render/drm_syncobj_merger.blood` | converted: sync_fd merge chain, exportable-now vs waiter-queued adds, dmabuf fence export, finish import/signal |
-| `render/egl.c` | `render/egl.blood` | pending |
-| `render/gles2/pass.c` | `render/gles2/pass.blood` | pending |
-| `render/gles2/pixel_format.c` | `render/gles2/pixel_format.blood` | pending |
-| `render/gles2/renderer.c` | `render/gles2/renderer.blood` | pending |
-| `render/gles2/texture.c` | `render/gles2/texture.blood` | pending |
+| `render/egl.c` | `render/egl.blood` | converted (sub-agent): EGL init chain (device/gbm/surfaceless/default), dmabuf image import, fences (surfaceless verified) |
+| `render/gles2/pass.c` | `render/gles2/pass.blood` | converted (sub-agent): textured quads/rects, shader selection, scissor/clip, submit |
+| `render/gles2/pixel_format.c` | `render/gles2/pixel_format.blood` | converted (sub-agent): 18-entry DRM<->GL format table + ext gating |
+| `render/gles2/renderer.c` | `render/gles2/renderer.blood` | converted (sub-agent): GLES2 renderer creation, ext checks, FBO buffer cache, timer queries, embedded shaders |
+| `render/gles2/texture.c` | `render/gles2/texture.blood` | converted (sub-agent): texture create from pixels/dmabuf/buffer, read_pixels paths, roundtrip verified |
 | `render/pass.c` | `render/pass.blood` | converted (sub-agent): render pass options/getters, pixman submit dispatch (gles/vulkan record-only until their renderers) |
 | `render/pixel_format.c` | `render/pixel_format.blood` | converted: info lookup, wl_shm<->drm, min/check stride, has_alpha |
 | `render/pixel_format_table.c` | `render/pixel_format_table.blood` | converted: generated info table + is_opaque/opaque_substitute/is_ycbcr (script-generated from C table) |

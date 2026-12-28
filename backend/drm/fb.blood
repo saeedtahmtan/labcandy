@@ -1,0 +1,357 @@
+/// Converted from wlroots `backend/drm/fb.c`: KMS framebuffer
+/// objects imported from DMA-BUF buffers (PRIME fd->handle,
+/// AddFB2 with/without modifiers, legacy AddFB fallback for
+/// ARGB8888), poison tracking for buffers that failed import,
+/// per-buffer addon lookup (replaced by buffer-id records),
+/// handle closing with dedup, clear/lock/move/copy semantics.
+namespace wlood.backend.drm.fb
+
+pub const MOD_INVALID: u64 = 0x00ffffffffffffff
+pub const MOD_LINEAR: u64 = 0
+
+pub struct DrmFb {
+    pub id: u32,
+    pub buffer_id: u64,
+    pub width: i64,
+    pub height: i64,
+    pub format: u32,
+    pub modifier: u64,
+    pub destroyed: bool,
+}
+
+pub fn empty_fb() -> DrmFb {
+    DrmFb { id: 0, buffer_id: 0, width: 0, height: 0, format: 0, modifier: 0, destroyed: true }
+}
+
+/// Registry replacing the C wl_list + addon set: live fbs by
+/// buffer id, plus poisoned buffer ids (failed KMS import).
+pub struct FbRegistry {
+    pub fbs: Vec<DrmFb>,
+    pub poisoned: Vec<u64>,
+    pub addfb2_modifiers: bool,
+}
+
+pub fn new_registry(addfb2_modifiers: bool) -> FbRegistry {
+    FbRegistry { fbs: std.Vec.new(), poisoned: std.Vec.new(), addfb2_modifiers }
+}
+
+pub fn is_poisoned(reg: FbRegistry, buffer_id: u64) -> bool {
+    for id in reg.poisoned.view_of() {
+        if id == buffer_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn poison_buffer(mut reg: FbRegistry, buffer_id: u64) {
+    if !is_poisoned(reg, buffer_id) {
+        reg.poisoned.push(buffer_id)
+    }
+}
+
+pub fn find_fb(reg: FbRegistry, buffer_id: u64) -> i64 {
+    let i = 0u64
+    while i < reg.fbs.len() {
+        if reg.fbs[i].buffer_id == buffer_id && !reg.fbs[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// get_fb_for_bo decision (C): modifier handling.
+/// Returns (use_modifiers, ok): explicit non-linear/non-invalid
+/// modifiers without AddFB2-modifiers support are rejected.
+pub fn fb2_plan(addfb2_modifiers: bool, modifier: u64) -> (bool, bool) {
+    if addfb2_modifiers && modifier != MOD_INVALID {
+        return (true, true)
+    }
+    if modifier != MOD_INVALID && modifier != MOD_LINEAR {
+        return (false, false)
+    }
+    (false, true)
+}
+
+/// Legacy AddFB fallback eligibility (C): ARGB8888, 1 plane,
+/// offset 0, after AddFB2 failure.
+pub fn legacy_fallback_ok(format: u32, n_planes: i64, offset0: u64) -> bool {
+    format == wlood.render.drm_fourcc.ARGB8888 && n_planes == 1 && offset0 == 0
+}
+
+/// Format/modifier validation against a plane format set,
+/// with opaque-substitute retry (C drm_fb_create).
+/// Returns (ok, effective_format).
+pub fn validate_format(formats: wlood.render.drm_format_set.DrmFormatSet, has_formats: bool, format: u32, modifier: u64) -> (bool, u32) {
+    if !has_formats {
+        return (true, format)
+    }
+    if wlood.render.drm_format_set.set_has(formats, format, modifier) {
+        return (true, format)
+    }
+    let sub = wlood.render.pixel_format_table.opaque_substitute(format)
+    if sub != 0 && wlood.render.drm_format_set.set_has(formats, sub, modifier) {
+        return (true, sub)
+    }
+    (false, format)
+}
+
+/// close_all_bo_handles dedup decision list (C closes each
+/// distinct nonzero handle once).
+pub fn handles_to_close(handles: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < handles.len() {
+        let h = handles[i]
+        if h != 0 {
+            let seen = false
+            let j = 0u64
+            while j < i {
+                if handles[j] == h {
+                    seen = true
+                }
+                j = j + 1
+            }
+            if !seen {
+                out.push(h)
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// drm_fb_create over records (no fd): validates dmabuf-ness,
+/// poison, format set; caller supplies the KMS fb id (0 =
+/// import failure -> poison, matching C).
+pub fn create_fb_record(mut reg: FbRegistry, buffer: wlood.types.buffer.buffer.Buffer, formats: wlood.render.drm_format_set.DrmFormatSet, has_formats: bool, kms_fb_id: u32) -> (bool, DrmFb) {
+    let empty = empty_fb()
+    let (has_dmabuf, dmabuf) = wlood.types.buffer.buffer.get_dmabuf(buffer)
+    if !has_dmabuf {
+        return (false, empty)
+    }
+    if is_poisoned(reg, buffer.id) {
+        return (false, empty)
+    }
+    let (fmt_ok, eff_format) = validate_format(formats, has_formats, dmabuf.format, dmabuf.modifier)
+    if !fmt_ok {
+        return (false, empty)
+    }
+    let (_, plan_ok) = fb2_plan(reg.addfb2_modifiers, dmabuf.modifier)
+    if !plan_ok {
+        return (false, empty)
+    }
+    if kms_fb_id == 0 {
+        poison_buffer(mut reg, buffer.id)
+        return (false, empty)
+    }
+    let fb = DrmFb { id: kms_fb_id, buffer_id: buffer.id, width: dmabuf.width, height: dmabuf.height, format: eff_format, modifier: dmabuf.modifier, destroyed: false }
+    reg.fbs.push(DrmFb { id: fb.id, buffer_id: fb.buffer_id, width: fb.width, height: fb.height, format: fb.format, modifier: fb.modifier, destroyed: false })
+    (true, fb)
+}
+
+/// drm_fb_import record path: existing fb for the buffer wins;
+/// otherwise create (with kms id supplied by hardware path).
+pub fn import_record(mut reg: FbRegistry, buffer: wlood.types.buffer.buffer.Buffer, formats: wlood.render.drm_format_set.DrmFormatSet, has_formats: bool, kms_fb_id: u32) -> (bool, DrmFb) {
+    let idx = find_fb(reg, buffer.id)
+    if idx >= 0 {
+        return (true, reg.fbs[idx.to_u64()])
+    }
+    create_fb_record(mut reg, buffer, formats, has_formats, kms_fb_id)
+}
+
+/// drm_fb_clear record: mark destroyed (buffer unlock is the
+/// caller's buffer lifecycle, as in other ports).
+pub fn clear_fb(mut reg: FbRegistry, fb_id: u32) {
+    let i = 0u64
+    while i < reg.fbs.len() {
+        if reg.fbs[i].id == fb_id {
+            reg.fbs[i].destroyed = true
+        }
+        i = i + 1
+    }
+}
+
+/// drm_fb_move/copy record semantics over an owned slot:
+/// move clears the source slot; copy keeps it.
+pub fn move_slot(has_new: bool, new_id: u32, has_old: bool, old_id: u32) -> (bool, u32, bool) {
+    // Returns (new_has, new_id, old_has_after): old is consumed.
+    if has_old {
+        return (true, old_id, false)
+    }
+    (has_new, new_id, false)
+}
+
+pub fn copy_slot(has_old: bool, old_id: u32) -> (bool, u32) {
+    if has_old {
+        return (true, old_id)
+    }
+    (false, 0)
+}
+
+// ---- hardware import (gated on fd >= 0) ----
+
+fn filled_u32(n: u64, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < n {
+        out.push(v)
+        i = i + 1
+    }
+    out
+}
+
+fn filled_u64(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < n {
+        out.push(0)
+        i = i + 1
+    }
+    out
+}
+
+/// drm_fb_import hardware path: PRIME import each plane,
+/// AddFB2[WithModifiers] or legacy fallback, close handles.
+/// Mutates reg (poison on failure, fb appended on success).
+pub fn import_hardware(mut reg: FbRegistry, fd: i32, buffer: wlood.types.buffer.buffer.Buffer, formats: wlood.render.drm_format_set.DrmFormatSet, has_formats: bool) -> (bool, DrmFb) needs { wlood.util.drm.DrmShim } {
+    let empty = empty_fb()
+    if fd < 0 {
+        return (false, empty)
+    }
+    let (has_dmabuf, dmabuf) = wlood.types.buffer.buffer.get_dmabuf(buffer)
+    if !has_dmabuf || is_poisoned(reg, buffer.id) {
+        return (false, empty)
+    }
+    let (fmt_ok, eff_format) = validate_format(formats, has_formats, dmabuf.format, dmabuf.modifier)
+    if !fmt_ok {
+        return (false, empty)
+    }
+    let (use_mods, plan_ok) = fb2_plan(reg.addfb2_modifiers, dmabuf.modifier)
+    if !plan_ok {
+        return (false, empty)
+    }
+    let existing = find_fb(reg, buffer.id)
+    if existing >= 0 {
+        return (true, reg.fbs[existing.to_u64()])
+    }
+    let handles = filled_u32(4, 0)
+    let strides = filled_u64(4)
+    let offsets = filled_u64(4)
+    let modifiers = filled_u64(4)
+    let n = dmabuf.planes.len()
+    let failed = false
+    let i = 0u64
+    while i < n && i < 4 {
+        let plane = dmabuf.planes[i]
+        let hout = filled_u32(1, 0)
+        let rc = wlood.util.drm.DrmShim.drm_prime_fd_to_handle(fd, plane.fd, mut hout.view_of_mut())
+        if rc != 0 {
+            failed = true
+        }
+        handles[i] = hout[0]
+        strides[i] = plane.stride
+        offsets[i] = plane.offset
+        modifiers[i] = dmabuf.modifier
+        i = i + 1
+    }
+    if failed {
+        let close_list = handles_to_close(handles)
+        let k = 0u64
+        while k < close_list.len() {
+            let _rc = wlood.util.drm.DrmShim.drm_close_handle(fd, close_list[k])
+            k = k + 1
+        }
+        return (false, empty)
+    }
+    let fb_out = filled_u32(1, 0)
+    let rc = wlood.util.drm.DrmShim.drm_addfb2(fd, dmabuf.width.to_u32(), dmabuf.height.to_u32(), eff_format, mut handles.view_of_mut(), mut strides.view_of_mut(), mut offsets.view_of_mut(), mut modifiers.view_of_mut(), if use_mods { 1 } else { 0 }, mut fb_out.view_of_mut())
+    if rc != 0 && legacy_fallback_ok(eff_format, n.to_i64(), if n > 0 { dmabuf.planes[0].offset } else { 1 }) {
+        rc = wlood.util.drm.DrmShim.drm_addfb_legacy(fd, dmabuf.width.to_u32(), dmabuf.height.to_u32(), 32, 32, strides[0].to_u32(), handles[0], mut fb_out.view_of_mut())
+    }
+    let close_list = handles_to_close(handles)
+    let k = 0u64
+    while k < close_list.len() {
+        let _rc = wlood.util.drm.DrmShim.drm_close_handle(fd, close_list[k])
+        k = k + 1
+    }
+    if rc != 0 || fb_out[0] == 0 {
+        poison_buffer(mut reg, buffer.id)
+        return (false, empty)
+    }
+    let fb = DrmFb { id: fb_out[0], buffer_id: buffer.id, width: dmabuf.width, height: dmabuf.height, format: eff_format, modifier: dmabuf.modifier, destroyed: false }
+    reg.fbs.push(fb)
+    // Return last pushed (clone via index to avoid move issues).
+    (true, reg.fbs[reg.fbs.len() - 1])
+}
+
+/// drm_fb_destroy hardware: RmFB (C tries CloseFB first, then
+/// RmFB on -EINVAL; shim exposes RmFB which subsumes close).
+pub fn destroy_hardware(reg: FbRegistry, fd: i32, fb: DrmFb) -> bool needs { wlood.util.drm.DrmShim } {
+    if fd < 0 || fb.destroyed || fb.id == 0 {
+        return fb.destroyed
+    }
+    let _reg = reg
+    wlood.util.drm.DrmShim.drm_rmfb(fd, fb.id) == 0
+}
+
+fn dmabuf_buffer(id: u64, format: u32, modifier: u64, w: i64, h: i64) -> wlood.types.buffer.buffer.Buffer {
+    let b = wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.Dmabuf, w, h, format, 0, std.Vec.new())
+    let planes: Vec<wlood.types.buffer.buffer.DmabufPlane> = std.Vec.new()
+    planes.push(wlood.types.buffer.buffer.DmabufPlane { fd: 10, offset: 0, stride: (w * 4).to_u64() })
+    b.dmabuf = wlood.types.buffer.buffer.DmabufAttrs { width: w, height: h, format, modifier, planes }
+    b
+}
+
+test "fb: plan, fallback, format validation, poison, handles dedup, import records" {
+    provide { wlood.util.drm.DrmShim } {
+        let (um1, okp1) = fb2_plan(true, MOD_INVALID)
+        assert !um1 && okp1
+        let (um2, okp2) = fb2_plan(true, 123)
+        assert um2 && okp2
+        let (um3, okp3) = fb2_plan(false, 123)
+        assert !um3 && !okp3
+        let (um4, okp4) = fb2_plan(false, MOD_LINEAR)
+        assert !um4 && okp4
+        assert legacy_fallback_ok(wlood.render.drm_fourcc.ARGB8888, 1, 0)
+        assert !legacy_fallback_ok(wlood.render.drm_fourcc.XRGB8888, 1, 0)
+        assert !legacy_fallback_ok(wlood.render.drm_fourcc.ARGB8888, 2, 0)
+        assert !legacy_fallback_ok(wlood.render.drm_fourcc.ARGB8888, 1, 4)
+        let handles: Vec<u32> = std.Vec.new()
+        handles.push(5)
+        handles.push(0)
+        handles.push(5)
+        handles.push(7)
+        let close_list = handles_to_close(handles)
+        assert close_list.len() == 2 && close_list[0] == 5 && close_list[1] == 7
+        let set = wlood.render.drm_format_set.new_set()
+        wlood.render.drm_format_set.set_add(mut set, wlood.render.drm_fourcc.XRGB8888, MOD_LINEAR)
+        let (ok1, fmt1) = validate_format(set, true, wlood.render.drm_fourcc.ARGB8888, MOD_LINEAR)
+        assert ok1 && fmt1 == wlood.render.drm_fourcc.XRGB8888
+        let reg = new_registry(false)
+        let buf = dmabuf_buffer(1, wlood.render.drm_fourcc.XRGB8888, MOD_LINEAR, 64, 64)
+        let (ok2, fb) = create_fb_record(mut reg, buf, set, true, 42)
+        assert ok2 && fb.id == 42
+        let (ok3, fb2) = import_record(mut reg, buf, set, true, 99)
+        assert ok3 && fb2.id == 42
+        // Import failure poisons; second attempt short-circuits.
+        let buf2 = dmabuf_buffer(2, wlood.render.drm_fourcc.XRGB8888, MOD_LINEAR, 64, 64)
+        let (ok4, _) = create_fb_record(mut reg, buf2, set, true, 0)
+        assert !ok4 && is_poisoned(reg, 2)
+        let (ok5, _) = create_fb_record(mut reg, buf2, set, true, 7)
+        assert !ok5
+        // Non-dmabuf buffer rejected.
+        let shm = wlood.types.buffer.buffer.init_buffer(3, wlood.types.buffer.buffer.BufferKind.Shm, 4, 4, wlood.render.drm_fourcc.ARGB8888, 16, std.Vec.new())
+        let (ok6, _) = create_fb_record(mut reg, shm, set, false, 5)
+        assert !ok6
+        clear_fb(mut reg, 42)
+        assert find_fb(reg, 1) == -1
+        let (mhas, mid, mold) = move_slot(false, 0, true, 9)
+        assert mhas && mid == 9 && !mold
+        let (chas, cid) = copy_slot(true, 9)
+        assert chas && cid == 9
+        let (chas2, cid2) = copy_slot(false, 9)
+        assert !chas2 && cid2 == 0
+    }
+}

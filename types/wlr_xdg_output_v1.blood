@@ -1,0 +1,165 @@
+/// Converted from wlroots `types/wlr_xdg_output_v1.c`:
+/// zxdg_output_v1 per-output objects tracking layout
+/// position + logical size (effective resolution), sending
+/// logical_position/logical_size (+done pre-v3, name/
+/// description v3+) on layout add/change and output commit
+/// when size/position changed. Event records returned.
+namespace wlood.types.wlr_xdg_output_v1
+
+pub const MANAGER_VERSION: u32 = 3
+
+pub struct XdgOutput {
+    pub output_name: str,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+    pub version: u32,
+    pub inert: bool,
+}
+
+pub struct OutputEvent {
+    pub kind: i64,
+    pub output: u64,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+    pub name: str,
+    pub description: str,
+}
+// kind: 1=details(pos+size+done-if-v<3), 2=name, 3=description
+
+pub struct XdgOutputManager {
+    pub outputs: Vec<XdgOutput>,
+    pub events: Vec<OutputEvent>,
+}
+
+pub fn new_manager() -> XdgOutputManager {
+    XdgOutputManager { outputs: std.Vec.new(), events: std.Vec.new() }
+}
+
+fn find_idx(mgr: XdgOutputManager, output_name: str) -> i64 {
+    let i = 0u64
+    while i < mgr.outputs.len() {
+        if mgr.outputs[i].output_name == output_name && !mgr.outputs[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// output_send_details record emission.
+fn send_details(mut mgr: XdgOutputManager, idx: u64) {
+    let o = mgr.outputs[idx]
+    mgr.events.push(OutputEvent {
+        kind: 1, output: idx, x: o.x, y: o.y, width: o.width, height: o.height,
+        name: "".clone(), description: "".clone(),
+    })
+}
+
+/// output_update: sync x/y/width/height from layout entry +
+/// effective resolution; emits details when changed.
+pub fn update(mut mgr: XdgOutputManager, idx: u64, layout_x: i64, layout_y: i64, eff_w: i64, eff_h: i64) {
+    if mgr.outputs[idx].inert {
+        return
+    }
+    let updated = false
+    if mgr.outputs[idx].x != layout_x || mgr.outputs[idx].y != layout_y {
+        mgr.outputs[idx].x = layout_x
+        mgr.outputs[idx].y = layout_y
+        updated = true
+    }
+    if mgr.outputs[idx].width != eff_w || mgr.outputs[idx].height != eff_h {
+        mgr.outputs[idx].width = eff_w
+        mgr.outputs[idx].height = eff_h
+        updated = true
+    }
+    if updated {
+        send_details(mut mgr, idx)
+    }
+}
+
+/// manager_handle_get_xdg_output: create + initial details
+/// (C sends details on creation via output_update path).
+pub fn get_xdg_output(mut mgr: XdgOutputManager, output_name: str, version: u32, layout_x: i64, layout_y: i64, eff_w: i64, eff_h: i64) -> u64 {
+    let idx = mgr.outputs.len()
+    mgr.outputs.push(XdgOutput {
+        output_name: output_name.clone(), x: layout_x, y: layout_y,
+        width: eff_w, height: eff_h, version, inert: false,
+    })
+    send_details(mut mgr, idx)
+    if version >= 3 {
+        mgr.events.push(OutputEvent {
+            kind: 2, output: idx, x: 0, y: 0, width: 0, height: 0,
+            name: output_name.clone(), description: "".clone(),
+        })
+    }
+    idx
+}
+
+/// handle_layout_change: update all outputs from the layout.
+pub fn on_layout_change(mut mgr: XdgOutputManager, layout: wlood.types.wlr_output_layout.OutputLayout) {
+    let i = 0u64
+    while i < mgr.outputs.len() {
+        if !mgr.outputs[i].inert {
+            let li = wlood.types.wlr_output_layout.get_index(layout, mgr.outputs[i].output_name.clone())
+            if li >= 0 {
+                let e = layout.outputs[li.to_u64()]
+                let (ew, eh) = effective_size(e.output)
+                update(mut mgr, i, e.x, e.y, ew, eh)
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn effective_size(output: wlood.types.output.output.Output) -> (i64, i64) {
+    let m = wlood.types.output.output.current_mode(output)
+    let scale = if output.scale > 0.0 { output.scale } else { 1.0 }
+    let w = (m.width.to_f64() / scale + 0.5).to_i64()
+    let h = (m.height.to_f64() / scale + 0.5).to_i64()
+    if (output.transform % 2) != 0 {
+        let t = w
+        w = h
+        h = t
+    }
+    (w, h)
+}
+
+/// handle_output_description (v3+ mutable description event).
+pub fn on_description(mut mgr: XdgOutputManager, idx: u64, description: str) {
+    if mgr.outputs[idx].version >= 3 && !mgr.outputs[idx].inert {
+        mgr.events.push(OutputEvent {
+            kind: 3, output: idx, x: 0, y: 0, width: 0, height: 0,
+            name: "".clone(), description: description.clone(),
+        })
+    }
+}
+
+pub fn on_output_destroyed(mut mgr: XdgOutputManager, output_name: str) {
+    let idx = find_idx(mgr, output_name)
+    if idx >= 0 {
+        mgr.outputs[idx.to_u64()].inert = true
+    }
+}
+
+test "xdg output: create sends details, layout change updates" {
+    let mgr = new_manager()
+    let layout = wlood.types.wlr_output_layout.create_layout()
+    let a = wlood.types.output.output.new_output("HDMI-A-1")
+    wlood.types.output.output.set_custom_mode(mut a, 1920, 1080, 60000)
+    wlood.types.wlr_output_layout.add(mut layout, move a, 0, 0)
+    let _idx = get_xdg_output(mut mgr, "HDMI-A-1", 3, 0, 0, 1920, 1080)
+    assert mgr.events.len() == 2 // details + name (v3 sends no done)
+    assert mgr.events[0].kind == 1 && mgr.events[0].width == 1920
+    assert mgr.events[1].kind == 2 && mgr.events[1].name == "HDMI-A-1"
+    // move layout entry, change event updates position
+    let a2 = wlood.types.output.output.new_output("HDMI-A-1")
+    wlood.types.output.output.set_custom_mode(mut a2, 1920, 1080, 60000)
+    wlood.types.wlr_output_layout.add(mut layout, move a2, 1920, 0)
+    on_layout_change(mut mgr, layout)
+    assert mgr.events.len() == 3 && mgr.events[2].x == 1920
+    let _ = _idx
+}

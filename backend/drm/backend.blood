@@ -1,0 +1,265 @@
+/// Converted from wlroots `backend/drm/backend.c`: DRM
+/// backend create/start/destroy lifecycle, session-active
+/// and device-change/remove event handling (as records),
+/// parent (secondary GPU) linkage, mgpu modifier sanitize
+/// + renderer init fallback. The core backend value comes
+/// from wlood.backend.backend; connectors/resources live
+/// in wlood.backend.drm.drm records owned here.
+namespace wlood.backend.drm.backend
+
+pub const EVENT_ACTIVE: i64 = 1
+pub const EVENT_DEV_CHANGE: i64 = 2
+pub const EVENT_DEV_REMOVE: i64 = 3
+pub const EVENT_SESSION_DESTROY: i64 = 4
+pub const EVENT_PARENT_DESTROY: i64 = 5
+
+pub const DEV_HOTPLUG: i64 = 1
+pub const DEV_LEASE: i64 = 2
+pub const DEV_UNKNOWN: i64 = 0
+
+pub struct DrmBackend {
+    pub core: wlood.backend.backend.Backend,
+    pub fd: i32,
+    pub name: str,
+    pub driver_name: str,
+    pub session_active: bool,
+    pub has_parent: bool,
+    pub parent_name: str,
+    pub iface: wlood.backend.drm.drm.IfaceKind,
+    pub connectors: Vec<wlood.backend.drm.drm.Connector>,
+    pub crtcs: Vec<wlood.backend.drm.drm.Crtc>,
+    pub planes: Vec<wlood.backend.drm.drm.Plane>,
+    pub fbs: wlood.backend.drm.fb.FbRegistry,
+    pub page_flips: Vec<wlood.backend.drm.drm.PageFlip>,
+    pub next_pageflip_id: u64,
+    pub cursor_width: i64,
+    pub cursor_height: i64,
+    pub addfb2_modifiers: bool,
+    pub supports_tearing: bool,
+    pub has_cursor_hotspot: bool,
+    pub mgpu_active: bool,
+    pub mgpu_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub destroyed: bool,
+    pub started: bool,
+}
+
+pub fn is_drm_backend(b: wlood.backend.backend.Backend) -> bool {
+    b.kind is .Drm
+}
+
+pub fn get_drm_fd(b: DrmBackend) -> i32 {
+    b.fd
+}
+
+pub fn get_parent_name(b: DrmBackend) -> str {
+    b.parent_name.clone()
+}
+
+/// wlr_drm_backend_create record core: DMABUF caps only.
+pub fn create_backend(fd: i32, name: str, driver_name: str, has_parent: bool, parent_name: str) -> DrmBackend {
+    DrmBackend {
+        core: wlood.backend.backend.init_backend(wlood.backend.backend.BackendKind.Drm, wlood.backend.backend.BUFFER_CAP_DMABUF, false),
+        fd, name: name.clone(), driver_name: driver_name.clone(),
+        session_active: false,
+        has_parent, parent_name: parent_name.clone(),
+        iface: wlood.backend.drm.drm.IfaceKind.Atomic,
+        connectors: std.Vec.new(), crtcs: std.Vec.new(), planes: std.Vec.new(),
+        fbs: wlood.backend.drm.fb.new_registry(false),
+        page_flips: std.Vec.new(), next_pageflip_id: 1,
+        cursor_width: 64, cursor_height: 64,
+        addfb2_modifiers: false, supports_tearing: false,
+        has_cursor_hotspot: false,
+        mgpu_active: false,
+        mgpu_formats: wlood.render.drm_format_set.new_set(),
+        destroyed: false, started: false,
+    }
+}
+
+/// is_drm check on the wrapper.
+pub fn is_drm(b: DrmBackend) -> bool {
+    is_drm_backend(b.core)
+}
+
+/// backend_start: scan connectors (record: mark started;
+/// hardware scan is drm.scan actions in drm.blood).
+pub fn start_backend(mut b: DrmBackend) -> bool {
+    b.started = true
+    b.core.started = true
+    true
+}
+
+/// backend_destroy: connectors dropped (CRTCs left on in C),
+/// page flips destroyed, mgpu renderer finished, resources
+/// finished, session device closed by caller.
+pub fn destroy_backend(mut b: DrmBackend) {
+    b.destroyed = true
+    b.started = false
+    b.connectors = std.Vec.new()
+    b.page_flips = std.Vec.new()
+    b.mgpu_active = false
+    b.mgpu_formats = wlood.render.drm_format_set.new_set()
+    wlood.backend.backend.destroy_backend(mut b.core)
+}
+
+/// backend_test / backend_commit records: session must be
+/// active (C commit_drm_device gate).
+pub fn can_commit(b: DrmBackend) -> bool {
+    b.session_active && !b.destroyed
+}
+
+/// handle_session_active: paused disconnects connected
+/// connectors (their outputs are destroyed); resumed scans.
+/// Returns connector ids to destroy when pausing.
+pub fn handle_session_active(mut b: DrmBackend, active: bool) -> Vec<u32> {
+    b.session_active = active
+    let out: Vec<u32> = std.Vec.new()
+    if !active {
+        let i = 0u64
+        while i < b.connectors.len() {
+            if b.connectors[i].status == wlood.backend.drm.drm.CONN_CONNECTED {
+                out.push(b.connectors[i].id)
+                b.connectors[i].status = wlood.backend.drm.drm.CONN_DISCONNECTED
+                b.connectors[i].has_output = false
+            }
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// handle_dev_change: ignored while session inactive;
+/// hotplug -> scan that connector; lease -> scan leases.
+pub fn handle_dev_change(b: DrmBackend, change_type: i64, hotplug_connector_id: u32) -> (bool, bool, u32) {
+    if !b.session_active {
+        return (false, false, 0)
+    }
+    if change_type == DEV_HOTPLUG {
+        return (true, false, hotplug_connector_id)
+    }
+    if change_type == DEV_LEASE {
+        return (false, true, 0)
+    }
+    (false, false, 0)
+}
+
+/// handle_dev_remove / session destroy / parent destroy all
+/// destroy the backend (C handlers converge on backend_destroy).
+pub fn handle_destroy_event(mut b: DrmBackend, event: i64) -> bool {
+    if event == EVENT_DEV_REMOVE || event == EVENT_SESSION_DESTROY || event == EVENT_PARENT_DESTROY {
+        destroy_backend(mut b)
+        return true
+    }
+    false
+}
+
+/// sanitize_mgpu_modifiers: strip MOD_INVALID from every
+/// format in the set (C wlr_drm_format_set_remove loop).
+pub fn sanitize_mgpu_modifiers(set_in: wlood.render.drm_format_set.DrmFormatSet) -> wlood.render.drm_format_set.DrmFormatSet {
+    let out = wlood.render.drm_format_set.set_copy(set_in)
+    let i = 0u64
+    while i < out.formats.len() {
+        let fmt = out.formats[i].format
+        wlood.render.drm_format_set.set_remove(mut out, fmt, wlood.backend.drm.fb.MOD_INVALID)
+        i = i + 1
+    }
+    wlood.render.drm_format_set.set_copy(out)
+}
+
+/// init_mgpu_renderer decision (C): renderer init failure ->
+/// sanitize every plane's formats and continue single-GPU;
+/// texture-format query failure -> hard fail.
+pub fn mgpu_init_decision(renderer_ok: bool, texture_formats_ok: bool) -> (bool, bool) {
+    if !renderer_ok {
+        return (true, false)
+    }
+    if !texture_formats_ok {
+        return (false, false)
+    }
+    (true, true)
+}
+
+/// Apply mgpu init outcome to a backend record: returns
+/// (ok, timeline_anded). On fallback, sanitizes plane formats.
+pub fn apply_mgpu_init(mut b: DrmBackend, renderer_ok: bool, texture_formats_ok: bool, mgpu_texture_formats: wlood.render.drm_format_set.DrmFormatSet, renderer_timeline: bool) -> (bool, bool) {
+    let (ok, active) = mgpu_init_decision(renderer_ok, texture_formats_ok)
+    if !ok {
+        return (false, false)
+    }
+    if !active {
+        let i = 0u64
+        while i < b.planes.len() {
+            b.planes[i].formats = sanitize_mgpu_modifiers(b.planes[i].formats)
+            i = i + 1
+        }
+        b.mgpu_active = false
+        return (true, false)
+    }
+    b.mgpu_formats = sanitize_mgpu_modifiers(mgpu_texture_formats)
+    b.mgpu_active = true
+    let timeline = b.core.timeline && renderer_timeline
+    b.core.timeline = timeline
+    (true, timeline)
+}
+
+test "drm backend: create caps, lifecycle, session active, dev change, mgpu sanitize" {
+    let b = create_backend(3, "/dev/dri/card0".clone(), "i915".clone(), false, "".clone())
+    assert is_drm(b)
+    assert get_drm_fd(b) == 3
+    assert b.core.buffer_caps == 2
+    assert b.driver_name == "i915"
+    assert !can_commit(b)
+    let b2 = create_backend(4, "/dev/dri/card1".clone(), "amdgpu".clone(), true, "card0".clone())
+    assert get_parent_name(b2) == "card0"
+    let b3 = create_backend(5, "/dev/dri/card2".clone(), "nouveau".clone(), false, "".clone())
+    start_backend(mut b3)
+    assert b3.started
+    // session pause disconnects connected connectors
+    let c1 = wlood.backend.drm.drm.new_connector(11, "HDMI-A-1".clone())
+    c1.status = wlood.backend.drm.drm.CONN_CONNECTED
+    c1.has_output = true
+    let c2 = wlood.backend.drm.drm.new_connector(12, "DP-1".clone())
+    b3.connectors.push(c1)
+    b3.connectors.push(c2)
+    let gone = handle_session_active(mut b3, false)
+    assert gone.len() == 1 && gone[0] == 11 && !b3.session_active
+    assert b3.connectors[0].status == wlood.backend.drm.drm.CONN_DISCONNECTED && !b3.connectors[0].has_output
+    handle_session_active(mut b3, true)
+    assert b3.session_active && can_commit(b3)
+    // dev change gating
+    let (scan, leases, hid) = handle_dev_change(b3, DEV_HOTPLUG, 11)
+    assert scan && !leases && hid == 11
+    let (scan2, leases2, _) = handle_dev_change(b3, DEV_LEASE, 0)
+    assert !scan2 && leases2
+    handle_session_active(mut b3, false)
+    let (scan3, _, _) = handle_dev_change(b3, DEV_HOTPLUG, 11)
+    assert !scan3
+    // sanitize strips MOD_INVALID but keeps LINEAR
+    let set = wlood.render.drm_format_set.new_set()
+    wlood.render.drm_format_set.set_add(mut set, wlood.render.drm_fourcc.XRGB8888, wlood.backend.drm.fb.MOD_INVALID)
+    wlood.render.drm_format_set.set_add(mut set, wlood.render.drm_fourcc.XRGB8888, 0)
+    let clean = sanitize_mgpu_modifiers(set)
+    assert !wlood.render.drm_format_set.set_has(clean, wlood.render.drm_fourcc.XRGB8888, wlood.backend.drm.fb.MOD_INVALID)
+    assert wlood.render.drm_format_set.set_has(clean, wlood.render.drm_fourcc.XRGB8888, 0)
+    // mgpu fallback sanitizes planes and stays single-GPU
+    let b4 = create_backend(6, "/dev/dri/card1".clone(), "amdgpu".clone(), true, "card0".clone())
+    let pl = wlood.backend.drm.drm.new_plane()
+    pl.formats = wlood.render.drm_format_set.new_set()
+    wlood.render.drm_format_set.set_add(mut pl.formats, wlood.render.drm_fourcc.XRGB8888, wlood.backend.drm.fb.MOD_INVALID)
+    b4.planes.push(pl)
+    let (ok4, tl4) = apply_mgpu_init(mut b4, false, false, wlood.render.drm_format_set.new_set(), true)
+    assert ok4 && !tl4 && !b4.mgpu_active
+    assert !wlood.render.drm_format_set.set_has(b4.planes[0].formats, wlood.render.drm_fourcc.XRGB8888, wlood.backend.drm.fb.MOD_INVALID)
+    // mgpu success keeps texture formats (sanitized), ANDs timeline
+    let tex = wlood.render.drm_format_set.new_set()
+    wlood.render.drm_format_set.set_add(mut tex, wlood.render.drm_fourcc.ARGB8888, 0)
+    b4.core.timeline = true
+    let (ok5, tl5) = apply_mgpu_init(mut b4, true, true, tex, true)
+    assert ok5 && tl5 && b4.mgpu_active
+    let (ok6, _) = apply_mgpu_init(mut b4, true, false, wlood.render.drm_format_set.new_set(), true)
+    assert !ok6
+    // destroy events
+    assert handle_destroy_event(mut b4, EVENT_DEV_REMOVE)
+    assert b4.destroyed
+    destroy_backend(mut b3)
+    assert b3.destroyed && b3.connectors.len() == 0
+}

@@ -1,0 +1,490 @@
+/// Converted from wlroots `render/gles2/renderer.c` (+ the
+/// `wlr_gles2_renderer` struct in `include/render/gles2.h`):
+/// renderer creation (EGL init with drm fd or adoption via
+/// wlr_egl_create_with_context semantics, required-extension
+/// checks, extension probing, shader compile/link for quad and
+/// tex_rgba/tex_rgbx/tex_ext programs), texture/render format
+/// sets, drm-fd caching, ext checks, debug groups, dmabuf
+/// buffer FBO management (gles2_buffer_get_or_create /
+/// gles2_buffer_get_fbo / destroy_buffer), and EXT_disjoint_timer_query
+/// render timers.
+/// Shader sources are the render/gles2/shaders/*.glsl files,
+/// embedded as string constants and compiled at runtime through
+/// the EglShim (mirrors compile_shader/link_program).
+/// Adaptations: KHR_debug message callback, GPU-reset signal and
+/// syncobj-timeline feature detection are recorded-only (flags),
+/// no callbacks exist in Blood; buffer/texture wl_list membership
+/// becomes Vec membership keyed by buffer id. One upstream quirk
+/// is preserved: tex_ext looks up uniform "tex" although the
+/// shader declares sampler `texture0`, yielding -1 there.
+namespace wlood.render.gles2.renderer
+
+pub const COMMON_VERT: str = "uniform mat3 proj;\nuniform mat3 tex_proj;\nattribute vec2 pos;\nvarying vec2 v_texcoord;\nvoid main() {\nvec3 pos3 = vec3(pos, 1.0);\ngl_Position = vec4(pos3 * proj, 1.0);\nv_texcoord = (pos3 * tex_proj).xy;\n}\n"
+pub const QUAD_FRAG: str = "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\nvarying vec2 v_texcoord;\nuniform vec4 color;\nvoid main() { gl_FragColor = color; }\n"
+pub const TEX_RGBA_FRAG: str = "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\nvarying vec2 v_texcoord;\nuniform sampler2D tex;\nuniform float alpha;\nvoid main() { gl_FragColor = texture2D(tex, v_texcoord) * alpha; }\n"
+pub const TEX_RGBX_FRAG: str = "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\nvarying vec2 v_texcoord;\nuniform sampler2D tex;\nuniform float alpha;\nvoid main() { gl_FragColor = vec4(texture2D(tex, v_texcoord).rgb, 1.0) * alpha; }\n"
+pub const TEX_EXTERNAL_FRAG: str = "#extension GL_OES_EGL_image_external : require\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\nvarying vec2 v_texcoord;\nuniform samplerExternalOES texture0;\nuniform float alpha;\nvoid main() { gl_FragColor = texture2D(texture0, v_texcoord) * alpha; }\n"
+
+/// `struct wlr_gles2_tex_shader` (+ quad shader shape).
+@derive(Copy)
+pub struct TexShader {
+    pub program: u32,
+    pub proj: i32,
+    pub tex_proj: i32,
+    pub tex: i32,
+    pub alpha: i32,
+    pub pos_attrib: i32,
+}
+
+@derive(Copy)
+pub struct QuadShader {
+    pub program: u32,
+    pub proj: i32,
+    pub color: i32,
+    pub pos_attrib: i32,
+}
+
+pub struct Shaders {
+    pub quad: QuadShader,
+    pub tex_rgba: TexShader,
+    pub tex_rgbx: TexShader,
+    pub tex_ext: TexShader,
+}
+
+/// Extension flags (`renderer->exts` in C).
+@derive(Copy)
+pub struct Extensions {
+    pub khr_debug: bool,
+    pub oes_egl_image_external: bool,
+    pub oes_egl_image: bool,
+    pub disjoint_timer_query: bool,
+    pub nv_pack_subimage: bool,
+}
+
+pub fn ext_flags_from(renderer_exts: ExtFlagsAlias) -> wlood.render.gles2.pixel_format.ExtFlags {
+    wlood.render.gles2.pixel_format.ExtFlags {
+        ext_texture_type_2_10_10_10_rev: renderer_exts.ext_texture_type_2_10_10_10_rev,
+        oes_texture_half_float_linear: renderer_exts.oes_texture_half_float_linear,
+        ext_texture_norm16: renderer_exts.ext_texture_norm16,
+    }
+}
+
+/// Probing flags collected during create (pixel-format gating).
+@derive(Copy)
+pub struct ExtFlagsAlias {
+    pub ext_texture_type_2_10_10_10_rev: bool,
+    pub oes_texture_half_float_linear: bool,
+    pub ext_texture_norm16: bool,
+}
+
+/// `struct wlr_gles2_buffer` (dmabuf render target).
+pub struct GlesBuffer {
+    pub buffer_id: u64,
+    pub width: i64,
+    pub height: i64,
+    pub image: u64,
+    pub fbo: u32,
+    pub rbo: u32,
+    pub tex: u32,
+    pub external_only: bool,
+}
+
+/// `struct wlr_gles2_render_timer`.
+pub struct RenderTimer {
+    pub present: bool,
+    pub query_id: u32,
+    pub cpu_start_ns: i64,
+    pub cpu_end_ns: i64,
+    pub gl_cpu_end: i64,
+}
+
+/// `struct wlr_gles2_renderer`.
+pub struct Gles2Renderer {
+    pub egl: wlood.render.egl.Egl,
+    pub drm_fd: i64,
+    pub exts: Extensions,
+    pub pf_flags: ExtFlagsAlias,
+    pub khr_debug: bool,
+    pub shaders: Shaders,
+    pub shm_texture_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub buffers: Vec<GlesBuffer>,
+}
+
+pub fn empty_buffer(id: u64) -> GlesBuffer {
+    GlesBuffer { buffer_id: id, width: 0, height: 0, image: 0, fbo: 0, rbo: 0, tex: 0, external_only: false }
+}
+
+fn empty_tex_shader() -> TexShader {
+    TexShader { program: 0, proj: -1, tex_proj: -1, tex: -1, alpha: -1, pos_attrib: -1 }
+}
+
+fn link_tex_shader(frag: str, ext: bool) -> (bool, TexShader) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let prog = wlood.util.egl.link_program(COMMON_VERT, frag)
+    if prog == 0 {
+        return (false, empty_tex_shader())
+    }
+    let _ = ext
+    (true, TexShader {
+        program: prog,
+        proj: wlood.util.egl.uniform_location(prog, "proj"),
+        tex_proj: wlood.util.egl.uniform_location(prog, "tex_proj"),
+        tex: wlood.util.egl.uniform_location(prog, "tex"),
+        alpha: wlood.util.egl.uniform_location(prog, "alpha"),
+        pos_attrib: wlood.util.egl.attrib_location(prog, "pos"),
+    })
+}
+
+
+fn fail_renderer(move e: wlood.render.egl.Egl) -> Gles2Renderer {
+    Gles2Renderer {
+        egl: e, drm_fd: -1,
+        exts: Extensions { khr_debug: false, oes_egl_image_external: false, oes_egl_image: false, disjoint_timer_query: false, nv_pack_subimage: false },
+        pf_flags: ExtFlagsAlias { ext_texture_type_2_10_10_10_rev: false, oes_texture_half_float_linear: false, ext_texture_norm16: false },
+        khr_debug: false,
+        shaders: Shaders { quad: QuadShader { program: 0, proj: -1, color: -1, pos_attrib: -1 }, tex_rgba: empty_tex_shader(), tex_rgbx: empty_tex_shader(), tex_ext: empty_tex_shader() },
+        shm_texture_formats: wlood.render.drm_format_set.new_set(),
+        buffers: std.Vec.new(),
+    }
+}
+
+/// wlr_gles2_renderer_create: requires a current-capable Egl; makes
+/// it current, checks required extensions, compiles shaders, then
+/// unsets current. On failure the Egl is left untouched (caller owns
+/// destroy, like C freeing the renderer but not the egl here).
+pub fn create_with_egl(move e: wlood.render.egl.Egl) -> (bool, Gles2Renderer) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let (mok, saved) = wlood.render.egl.make_current(e)
+    if !mok {
+        return (false, fail_renderer(move e))
+    }
+    let exts_str = wlood.util.egl.gl_extensions()
+    if exts_str.len() == 0 {
+        let _rc = wlood.render.egl.restore_context(saved)
+        return (false, fail_renderer(move e))
+    }
+    if !wlood.util.egl.egl_ext_has(e.display, "EGL_EXT_image_dma_buf_import") {
+        let _rc = wlood.render.egl.restore_context(saved)
+        return (false, fail_renderer(move e))
+    }
+    if !wlood.util.egl.ext_in_list(exts_str, "GL_EXT_texture_format_BGRA8888") {
+        let _rc = wlood.render.egl.restore_context(saved)
+        return (false, fail_renderer(move e))
+    }
+    if !wlood.util.egl.ext_in_list(exts_str, "GL_EXT_unpack_subimage") {
+        let _rc = wlood.render.egl.restore_context(saved)
+        return (false, fail_renderer(move e))
+    }
+    let exts = Extensions {
+        khr_debug: wlood.util.egl.ext_in_list(exts_str, "GL_KHR_debug"),
+        oes_egl_image_external: wlood.util.egl.ext_in_list(exts_str, "GL_OES_EGL_image_external"),
+        oes_egl_image: wlood.util.egl.ext_in_list(exts_str, "GL_OES_EGL_image"),
+        disjoint_timer_query: wlood.util.egl.ext_in_list(exts_str, "GL_EXT_disjoint_timer_query"),
+        nv_pack_subimage: wlood.util.egl.ext_in_list(exts_str, "GL_NV_pack_subimage"),
+    }
+    let pf = ExtFlagsAlias {
+        ext_texture_type_2_10_10_10_rev: wlood.util.egl.ext_in_list(exts_str, "GL_EXT_texture_type_2_10_10_10_REV"),
+        oes_texture_half_float_linear: wlood.util.egl.ext_in_list(exts_str, "GL_OES_texture_half_float_linear"),
+        ext_texture_norm16: wlood.util.egl.ext_in_list(exts_str, "GL_EXT_texture_norm16"),
+    }
+    wlood.util.egl.debug_group_push("gles2_renderer_create")
+    // quad program
+    let quad_prog = wlood.util.egl.link_program(COMMON_VERT, QUAD_FRAG)
+    if quad_prog == 0 {
+        wlood.util.egl.EglShim.gles_debug_group_pop()
+        let _rc = wlood.render.egl.restore_context(saved)
+        return (false, fail_renderer(move e))
+    }
+    let quad = QuadShader {
+        program: quad_prog,
+        proj: wlood.util.egl.uniform_location(quad_prog, "proj"),
+        color: wlood.util.egl.uniform_location(quad_prog, "color"),
+        pos_attrib: wlood.util.egl.attrib_location(quad_prog, "pos"),
+    }
+    let (ok_rgba, tex_rgba) = link_tex_shader(TEX_RGBA_FRAG, false)
+    if !ok_rgba {
+        wlood.util.egl.EglShim.gles_delete_program(quad_prog)
+        wlood.util.egl.EglShim.gles_debug_group_pop()
+        let _rc = wlood.render.egl.restore_context(saved)
+        return (false, fail_renderer(move e))
+    }
+    let (ok_rgbx, tex_rgbx) = link_tex_shader(TEX_RGBX_FRAG, false)
+    if !ok_rgbx {
+        wlood.util.egl.EglShim.gles_delete_program(quad_prog)
+        wlood.util.egl.EglShim.gles_delete_program(tex_rgba.program)
+        wlood.util.egl.EglShim.gles_debug_group_pop()
+        let _rc = wlood.render.egl.restore_context(saved)
+        return (false, fail_renderer(move e))
+    }
+    let tex_ext = empty_tex_shader()
+    if exts.oes_egl_image_external {
+        let (ok_ext, te) = link_tex_shader(TEX_EXTERNAL_FRAG, true)
+        if !ok_ext {
+            wlood.util.egl.EglShim.gles_delete_program(quad_prog)
+            wlood.util.egl.EglShim.gles_delete_program(tex_rgba.program)
+            wlood.util.egl.EglShim.gles_delete_program(tex_rgbx.program)
+            wlood.util.egl.EglShim.gles_debug_group_pop()
+            let _rc = wlood.render.egl.restore_context(saved)
+            return (false, fail_renderer(move e))
+        }
+        tex_ext = te
+    }
+    wlood.util.egl.EglShim.gles_debug_group_pop()
+    let _rc = wlood.render.egl.restore_context(saved)
+    let r = Gles2Renderer {
+        egl: e, drm_fd: -1, exts, pf_flags: pf, khr_debug: exts.khr_debug,
+        shaders: Shaders { quad, tex_rgba, tex_rgbx, tex_ext },
+        shm_texture_formats: wlood.render.gles2.pixel_format.shm_formats(ext_flags_from(pf)),
+        buffers: std.Vec.new(),
+    }
+    (true, r)
+}
+
+/// wlr_gles2_renderer_create_with_drm_fd.
+pub fn create_with_drm_fd(drm_fd: i32, no_modifiers: bool) -> (bool, Gles2Renderer) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let (ok, e) = wlood.render.egl.create_with_drm_fd(drm_fd, no_modifiers)
+    if !ok {
+        return (false, Gles2Renderer {
+            egl: e, drm_fd: -1,
+            exts: Extensions { khr_debug: false, oes_egl_image_external: false, oes_egl_image: false, disjoint_timer_query: false, nv_pack_subimage: false },
+            pf_flags: ExtFlagsAlias { ext_texture_type_2_10_10_10_rev: false, oes_texture_half_float_linear: false, ext_texture_norm16: false },
+            khr_debug: false,
+            shaders: Shaders { quad: QuadShader { program: 0, proj: -1, color: -1, pos_attrib: -1 }, tex_rgba: empty_tex_shader(), tex_rgbx: empty_tex_shader(), tex_ext: empty_tex_shader() },
+            shm_texture_formats: wlood.render.drm_format_set.new_set(), buffers: std.Vec.new(),
+        })
+    }
+    let (rok, r) = create_with_egl(move e)
+    if !rok {
+        wlood.render.egl.destroy(r.egl)
+    }
+    (rok, r)
+}
+
+/// wlr_gles2_renderer_get_egl.
+pub fn get_egl(r: Gles2Renderer) -> wlood.render.egl.Egl {
+    r.egl.clone()
+}
+
+/// gles2_get_texture_formats.
+pub fn get_texture_formats(r: Gles2Renderer, buffer_caps: u64) -> (bool, wlood.render.drm_format_set.DrmFormatSet) {
+    if (buffer_caps & wlood.render.wlr_renderer.BUFFER_CAP_DMABUF) != 0 {
+        return (true, wlood.render.egl.get_dmabuf_texture_formats(r.egl))
+    }
+    if (buffer_caps & wlood.render.wlr_renderer.BUFFER_CAP_DATA_PTR) != 0 {
+        return (true, wlood.render.drm_format_set.set_copy(r.shm_texture_formats))
+    }
+    (false, wlood.render.drm_format_set.new_set())
+}
+
+/// gles2_get_render_formats.
+pub fn get_render_formats(r: Gles2Renderer) -> wlood.render.drm_format_set.DrmFormatSet {
+    wlood.render.egl.get_dmabuf_render_formats(r.egl)
+}
+
+/// gles2_get_drm_fd (cached wlr_egl_dup_drm_fd).
+pub fn get_drm_fd(mut r: Gles2Renderer) -> i64 needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if r.drm_fd < 0 {
+        r.drm_fd = wlood.render.egl.dup_drm_fd(r.egl).to_i64()
+    }
+    r.drm_fd
+}
+
+/// wlr_gles2_renderer_check_ext.
+pub fn check_ext(r: Gles2Renderer, ext: str) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let _ = r
+    wlood.util.egl.gl_ext_has(ext)
+}
+
+/// push_gles2_debug_ / pop_gles2_debug (no-op procs when KHR_debug absent).
+pub fn push_debug(r: Gles2Renderer, file_func: str) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if r.exts.khr_debug {
+        wlood.util.egl.debug_group_push(file_func)
+    }
+}
+
+pub fn pop_debug(r: Gles2Renderer) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if r.exts.khr_debug {
+        wlood.util.egl.EglShim.gles_debug_group_pop()
+    }
+}
+
+/// gles2_log_importance_to_wlr.
+pub fn log_importance(gl_type: u32) -> i64 {
+    // GL_DEBUG_TYPE_*_KHR values (gl2ext.h)
+    match gl_type {
+        0x824C => wlood.util.log.ERROR, // ERROR
+        0x824D => wlood.util.log.DEBUG, // DEPRECATED_BEHAVIOR
+        0x824E => wlood.util.log.ERROR, // UNDEFINED_BEHAVIOR
+        0x824F => wlood.util.log.DEBUG, // PORTABILITY
+        0x8250 => wlood.util.log.DEBUG, // PERFORMANCE
+        0x8251 => wlood.util.log.DEBUG, // OTHER
+        0x8252 => wlood.util.log.DEBUG, // MARKER (also LOSE_CONTEXT value family; see header note)
+        _ => wlood.util.log.DEBUG,
+    }
+}
+
+/// gles2_get_render_time duration support: timer lifecycle.
+pub fn timer_create(r: Gles2Renderer) -> (bool, RenderTimer) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let empty = RenderTimer { present: false, query_id: 0, cpu_start_ns: 0, cpu_end_ns: 0, gl_cpu_end: 0 }
+    if !r.exts.disjoint_timer_query {
+        return (false, empty)
+    }
+    let (mok, saved) = wlood.render.egl.make_current(r.egl)
+    if !mok {
+        return (false, empty)
+    }
+    let q = wlood.util.egl.EglShim.gles_gen_query()
+    let _rc = wlood.render.egl.restore_context(saved)
+    if q == 0 {
+        return (false, empty)
+    }
+    (true, RenderTimer { present: true, query_id: q, cpu_start_ns: 0, cpu_end_ns: 0, gl_cpu_end: 0 })
+}
+
+pub fn timer_destroy(r: Gles2Renderer, t: RenderTimer) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if t.query_id == 0 {
+        return
+    }
+    let (mok, saved) = wlood.render.egl.make_current(r.egl)
+    if mok {
+        wlood.util.egl.EglShim.gles_delete_query(t.query_id)
+        let _rc = wlood.render.egl.restore_context(saved)
+    }
+}
+
+/// gles2_get_render_time: disjoint -> -1, unavailable -> -1, else
+/// (gl_end - gl_cpu_end) + cpu elapsed ns.
+pub fn timer_get_duration_ns(r: Gles2Renderer, t: RenderTimer) -> i64 needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let (mok, saved) = wlood.render.egl.make_current(r.egl)
+    if !mok {
+        return -1
+    }
+    let disjoint = wlood.util.egl.EglShim.gles_get_integer64v(wlood.util.egl.GL_GPU_DISJOINT_EXT)
+    if disjoint != 0 {
+        let _rc = wlood.render.egl.restore_context(saved)
+        return -1
+    }
+    let avail_out: Vec<i32> = std.Vec.new()
+    avail_out.push(0)
+    let rc = wlood.util.egl.EglShim.gles_get_query_objectiv(t.query_id, wlood.util.egl.GL_QUERY_RESULT_AVAILABLE_EXT, mut avail_out.view_of_mut())
+    if rc != 0 || avail_out[0] == 0 {
+        let _rc = wlood.render.egl.restore_context(saved)
+        return -1
+    }
+    let gl_end = wlood.util.egl.EglShim.gles_get_query_objectui64v(t.query_id, wlood.util.egl.GL_QUERY_RESULT_EXT)
+    let _rc = wlood.render.egl.restore_context(saved)
+    (gl_end.to_i64() - t.gl_cpu_end) + (t.cpu_end_ns - t.cpu_start_ns)
+}
+
+/// gles2_buffer_get_fbo: creates RBO from the EGL image and attaches.
+pub fn buffer_get_fbo(mut b: GlesBuffer) -> u32 needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if b.external_only {
+        return 0
+    }
+    if b.fbo != 0 {
+        return b.fbo
+    }
+    if b.rbo == 0 {
+        b.rbo = wlood.util.egl.EglShim.gles_gen_renderbuffer()
+        wlood.util.egl.EglShim.gles_bind_renderbuffer(wlood.util.egl.GL_RENDERBUFFER, b.rbo)
+        wlood.util.egl.EglShim.gles_image_target_renderbuffer(wlood.util.egl.GL_RENDERBUFFER, b.image)
+        wlood.util.egl.EglShim.gles_bind_renderbuffer(wlood.util.egl.GL_RENDERBUFFER, 0)
+    }
+    b.fbo = wlood.util.egl.EglShim.gles_gen_framebuffer()
+    wlood.util.egl.EglShim.gles_bind_framebuffer(wlood.util.egl.GL_FRAMEBUFFER, b.fbo)
+    wlood.util.egl.EglShim.gles_framebuffer_renderbuffer(wlood.util.egl.GL_FRAMEBUFFER, wlood.util.egl.GL_COLOR_ATTACHMENT0, wlood.util.egl.GL_RENDERBUFFER, b.rbo)
+    let status = wlood.util.egl.EglShim.gles_check_framebuffer_status(wlood.util.egl.GL_FRAMEBUFFER)
+    wlood.util.egl.EglShim.gles_bind_framebuffer(wlood.util.egl.GL_FRAMEBUFFER, 0)
+    if status != wlood.util.egl.GL_FRAMEBUFFER_COMPLETE {
+        wlood.util.egl.EglShim.gles_delete_framebuffer(b.fbo)
+        b.fbo = 0
+    }
+    b.fbo
+}
+
+fn find_buffer_index(r: Gles2Renderer, buffer_id: u64) -> i64 {
+    let i = 0u64
+    while i < r.buffers.len() {
+        if r.buffers[i].buffer_id == buffer_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// destroy_buffer for one tracked buffer (GL objects + EGL image).
+pub fn destroy_buffer(r: Gles2Renderer, b: GlesBuffer) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let (mok, saved) = wlood.render.egl.make_current(r.egl)
+    if mok {
+        if b.fbo != 0 { wlood.util.egl.EglShim.gles_delete_framebuffer(b.fbo) }
+        if b.rbo != 0 { wlood.util.egl.EglShim.gles_delete_renderbuffer(b.rbo) }
+        if b.tex != 0 { wlood.util.egl.EglShim.gles_delete_texture(b.tex) }
+        wlood.render.egl.destroy_image(r.egl, b.image)
+        let _rc = wlood.render.egl.restore_context(saved)
+    }
+}
+
+/// gles2_buffer_get_or_create (addon lookup by buffer id).
+pub fn buffer_get_or_create(mut r: Gles2Renderer, buf: wlood.types.buffer.buffer.Buffer) -> (bool, GlesBuffer) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let idx = find_buffer_index(r, buf.id)
+    if idx >= 0 {
+        return (true, r.buffers[idx.to_u64()])
+    }
+    let (has_dmabuf, attrs) = wlood.types.buffer.buffer.get_dmabuf(buf)
+    if !has_dmabuf {
+        return (false, empty_buffer(buf.id))
+    }
+    let (ok, image, external_only) = wlood.render.egl.create_image_from_dmabuf(r.egl, attrs)
+    if !ok {
+        return (false, empty_buffer(buf.id))
+    }
+    let b = GlesBuffer { buffer_id: buf.id, width: buf.width, height: buf.height, image, fbo: 0, rbo: 0, tex: 0, external_only }
+    r.buffers.push(GlesBuffer { buffer_id: b.buffer_id, width: b.width, height: b.height, image: b.image, fbo: 0, rbo: 0, tex: 0, external_only: b.external_only })
+    (true, b)
+}
+
+/// Store back an updated buffer (FBO creation mutates the copy).
+pub fn buffer_store(mut r: Gles2Renderer, move b: GlesBuffer) {
+    let idx = find_buffer_index(r, b.buffer_id)
+    if idx >= 0 {
+        r.buffers[idx.to_u64()] = b
+    }
+}
+
+/// gles2_destroy: delete programs, destroy tracked buffers, EGL.
+pub fn destroy(r: Gles2Renderer) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let (mok, saved) = wlood.render.egl.make_current(r.egl)
+    if mok {
+        for b in r.buffers.view_of() {
+            if b.fbo != 0 { wlood.util.egl.EglShim.gles_delete_framebuffer(b.fbo) }
+            if b.rbo != 0 { wlood.util.egl.EglShim.gles_delete_renderbuffer(b.rbo) }
+            if b.tex != 0 { wlood.util.egl.EglShim.gles_delete_texture(b.tex) }
+        }
+        if r.shaders.quad.program != 0 { wlood.util.egl.EglShim.gles_delete_program(r.shaders.quad.program) }
+        if r.shaders.tex_rgba.program != 0 { wlood.util.egl.EglShim.gles_delete_program(r.shaders.tex_rgba.program) }
+        if r.shaders.tex_rgbx.program != 0 { wlood.util.egl.EglShim.gles_delete_program(r.shaders.tex_rgbx.program) }
+        if r.shaders.tex_ext.program != 0 { wlood.util.egl.EglShim.gles_delete_program(r.shaders.tex_ext.program) }
+        for b in r.buffers.view_of() {
+            wlood.render.egl.destroy_image(r.egl, b.image)
+        }
+        let _rc = wlood.render.egl.restore_context(saved)
+    }
+    wlood.render.egl.unset_current(r.egl)
+    wlood.render.egl.destroy(r.egl)
+}
+
+test "gles2 renderer: shader sources carry expected uniforms" {
+    assert wlood.util.egl.ext_in_list("GL_OES_EGL_image_external x", "GL_OES_EGL_image_external")
+    assert COMMON_VERT.len() > 50
+    let r = Gles2Renderer {
+        egl: wlood.render.egl.Egl { display: 0, context: 0, has_modifiers: false, dmabuf_texture_formats: wlood.render.drm_format_set.new_set(), dmabuf_render_formats: wlood.render.drm_format_set.new_set() },
+        drm_fd: -1,
+        exts: Extensions { khr_debug: false, oes_egl_image_external: false, oes_egl_image: false, disjoint_timer_query: false, nv_pack_subimage: false },
+        pf_flags: ExtFlagsAlias { ext_texture_type_2_10_10_10_rev: false, oes_texture_half_float_linear: false, ext_texture_norm16: false },
+        khr_debug: false,
+        shaders: Shaders { quad: QuadShader { program: 0, proj: -1, color: -1, pos_attrib: -1 }, tex_rgba: empty_tex_shader(), tex_rgbx: empty_tex_shader(), tex_ext: empty_tex_shader() },
+        shm_texture_formats: wlood.render.drm_format_set.new_set(),
+        buffers: std.Vec.new(),
+    }
+    let (ok, _) = get_texture_formats(r, 0)
+    assert !ok
+}

@@ -1,0 +1,81 @@
+/// Converted from wlroots `types/wlr_drm.c` (legacy wl_drm):
+/// authenticate always succeeds (render nodes), flink
+/// create_buffer/create_planar_buffer post INVALID_NAME,
+/// create_prime_buffer wraps the fd as a 1-plane dmabuf
+/// buffer (modifier INVALID, offset0/stride0 only, exactly
+/// like the C handler), release forwards wl_buffer.release.
+namespace wlood.types.wlr_drm
+
+pub const ERR_INVALID_NAME: i64 = 0
+
+pub struct DrmBuffer {
+    pub buffer: wlood.types.buffer.buffer.Buffer,
+    pub resource_alive: bool,
+}
+
+pub struct LegacyDrm {
+    pub buffers: Vec<DrmBuffer>,
+    pub next_id: u64,
+    pub authenticated_events: Vec<u64>,
+}
+
+pub fn new_drm() -> LegacyDrm {
+    LegacyDrm { buffers: std.Vec.new(), next_id: 1, authenticated_events: std.Vec.new() }
+}
+
+/// drm_handle_authenticate.
+pub fn authenticate(mut d: LegacyDrm, resource_id: u64) {
+    d.authenticated_events.push(resource_id)
+}
+
+/// drm_handle_create_buffer / create_planar_buffer: always
+/// INVALID_NAME (flink unsupported). Returns the error code.
+pub fn create_buffer_flink() -> (bool, i64) {
+    (false, ERR_INVALID_NAME)
+}
+
+/// drm_handle_create_prime_buffer.
+pub fn create_prime_buffer(mut d: LegacyDrm, fd: i32, width: i64, height: i64, format: u32, offset0: u64, stride0: u64) -> (bool, u64) {
+    let id = d.next_id
+    d.next_id = id + 1
+    let attrs = wlood.types.buffer.buffer.empty_dmabuf()
+    attrs.width = width
+    attrs.height = height
+    attrs.format = format
+    attrs.modifier = wlood.render.wlr_renderer.FORMAT_MOD_INVALID
+    attrs.planes.push(wlood.types.buffer.buffer.DmabufPlane { fd, offset: offset0, stride: stride0 })
+    let buf = wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.Dmabuf, width, height, format, stride0.to_i64(), std.Vec.new())
+    buf.dmabuf = attrs
+    let at = d.buffers.len()
+    d.buffers.push(DrmBuffer { buffer: buf, resource_alive: true })
+    (true, at)
+}
+
+/// buffer_handle_release: C sends wl_buffer.release when the
+/// buffer unlocks to zero. Returns token to send (idx) or -1.
+/// Caller tracks lock counts on the Buffer itself.
+pub fn on_buffer_released(d: LegacyDrm, idx: u64) -> bool {
+    !d.buffers[idx].buffer.destroyed && d.buffers[idx].resource_alive
+}
+
+/// buffer_handle_resource_destroy: drop the wlr buffer.
+pub fn buffer_resource_destroyed(mut d: LegacyDrm, idx: u64) needs { std.os.Libc } {
+    d.buffers[idx].resource_alive = false
+    wlood.types.buffer.buffer.drop_buffer(mut d.buffers[idx].buffer)
+}
+
+test "legacy drm: authenticate, flink rejected, prime wraps fd" {
+    provide { std.os.Libc } {
+        let d = new_drm()
+        authenticate(mut d, 99)
+        assert d.authenticated_events.len() == 1
+        let (ok, err) = create_buffer_flink()
+        assert !ok && err == ERR_INVALID_NAME
+        let (ok2, idx) = create_prime_buffer(mut d, 7, 64, 64, wlood.render.drm_fourcc.XRGB8888, 0, 256)
+        assert ok2
+        let (has, attrs) = wlood.types.buffer.buffer.get_dmabuf(d.buffers[idx].buffer)
+        assert has && attrs.planes[0].fd == 7 && attrs.modifier == wlood.render.wlr_renderer.FORMAT_MOD_INVALID
+        buffer_resource_destroyed(mut d, idx)
+        assert !d.buffers[idx].resource_alive
+    }
+}

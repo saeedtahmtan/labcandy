@@ -1,0 +1,538 @@
+/// Converted from wlroots `backend/drm/atomic.c`: atomic
+/// property request building (connector/CRTC/plane props),
+/// 16.16 fixed-point conversion, color encoding/range and
+/// CTA-861 conversions, max-BPC picking, blob commit/rollback
+/// bookkeeping, page-flip flag strings, and the hardware
+/// commit through DRM_IOCTL_MODE_ATOMIC in the shim (entries
+/// are grouped by object id in C).
+namespace wlood.backend.drm.atomic
+
+pub const PAGE_FLIP_EVENT: u32 = 1 << 0
+pub const PAGE_FLIP_ASYNC: u32 = 1 << 1
+pub const ATOMIC_TEST_ONLY: u32 = 1 << 8
+pub const ATOMIC_NONBLOCK: u32 = 1 << 16
+pub const ATOMIC_ALLOW_MODESET: u32 = 1 << 17
+
+pub const LINK_STATUS_GOOD: u64 = 0
+pub const CONTENT_TYPE_GRAPHICS: u64 = 0
+
+pub const COLOR_YCBCR_BT601: u32 = 0
+pub const COLOR_YCBCR_BT709: u32 = 1
+pub const COLOR_YCBCR_BT2020: u32 = 2
+pub const COLOR_LIMITED_RANGE: u32 = 0
+pub const COLOR_FULL_RANGE: u32 = 1
+
+pub const TRANSFER_SRGB: i64 = 0
+pub const TRANSFER_ST2084_PQ: i64 = 1
+pub const TRANSFER_EXT_LINEAR: i64 = 2
+pub const TRANSFER_GAMMA22: i64 = 3
+pub const TRANSFER_BT1886: i64 = 4
+
+pub const ENCODING_NONE: i64 = 0
+pub const ENCODING_BT601: i64 = 1
+pub const ENCODING_BT709: i64 = 2
+pub const ENCODING_BT2020: i64 = 3
+
+/// atomic_commit_flags_str (C): "a | b" or "none".
+pub fn commit_flags_str(flags: u32) -> str {
+    let out = "".clone()
+    let names: Vec<str> = std.Vec.new()
+    if (flags & PAGE_FLIP_EVENT) != 0 {
+        names.push("PAGE_FLIP_EVENT".clone())
+    }
+    if (flags & PAGE_FLIP_ASYNC) != 0 {
+        names.push("PAGE_FLIP_ASYNC".clone())
+    }
+    if (flags & ATOMIC_TEST_ONLY) != 0 {
+        names.push("ATOMIC_TEST_ONLY".clone())
+    }
+    if (flags & ATOMIC_NONBLOCK) != 0 {
+        names.push("ATOMIC_NONBLOCK".clone())
+    }
+    if (flags & ATOMIC_ALLOW_MODESET) != 0 {
+        names.push("ATOMIC_ALLOW_MODESET".clone())
+    }
+    let i = 0u64
+    while i < names.len() {
+        if out.len() > 0 {
+            out = "${out} | "
+        }
+        out = "${out}${names[i]}"
+        i = i + 1
+    }
+    if out.len() == 0 {
+        out = "none".clone()
+    }
+    out
+}
+
+/// to_fp16: round(v * 65536) as u64 (C rounds half away from 0).
+pub fn to_fp16(v: f64) -> u64 {
+    let scaled = v * 65536.0
+    let r = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+    r.to_i64().to_u64()
+}
+
+@derive(Copy)
+pub struct AtomicEntry {
+    pub id: u32,
+    pub prop: u32,
+    pub value: u64,
+}
+
+pub struct AtomicReq {
+    pub entries: Vec<AtomicEntry>,
+}
+
+pub fn new_req() -> AtomicReq {
+    AtomicReq { entries: std.Vec.new() }
+}
+
+/// atomic_add: appends; fails (false) when prop id is 0
+/// (C: libdrm rejects unknown property ids at add time here
+/// via failure return; callers check presence first).
+pub fn add_entry(mut req: AtomicReq, id: u32, prop: u32, value: u64) -> bool {
+    if prop == 0 {
+        return false
+    }
+    req.entries.push(AtomicEntry { id, prop, value })
+    true
+}
+
+/// convert_cta861_eotf: only PQ is encodable (others abort in C;
+/// here -1 sentinel + ok=false via convert_eotf_ok).
+pub fn convert_eotf(tf: i64) -> (bool, u64) {
+    if tf == TRANSFER_ST2084_PQ {
+        return (true, 2)
+    }
+    (false, 0)
+}
+
+pub fn convert_color_coord(v: f64) -> u64 {
+    let c = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    ((c * 50000.0) + 0.5).to_i64().to_u64()
+}
+
+/// convert_primaries_to_colorspace: BT2020 -> 9, default 0.
+pub fn convert_primaries(primaries: u32) -> (bool, u64) {
+    if primaries == 0 {
+        return (true, 0)
+    }
+    // WLR_COLOR_NAMED_PRIMARIES_BT2020 bit value (1 << 2) in
+    // wlroots color.h; accept any nonzero named-primaries bit
+    // set containing it, recorded here as the constant below.
+    if primaries == PRIMARIES_BT2020 {
+        return (true, 9)
+    }
+    (false, 0)
+}
+
+pub const PRIMARIES_BT2020: u32 = 4
+
+pub fn convert_color_encoding(encoding: i64) -> (bool, u32) {
+    if encoding == ENCODING_NONE || encoding == ENCODING_BT601 {
+        return (true, COLOR_YCBCR_BT601)
+    }
+    if encoding == ENCODING_BT709 {
+        return (true, COLOR_YCBCR_BT709)
+    }
+    if encoding == ENCODING_BT2020 {
+        return (true, COLOR_YCBCR_BT2020)
+    }
+    (false, 0)
+}
+
+pub fn convert_color_range(range: i64) -> u32 {
+    // 0=NONE,1=LIMITED -> limited; 2=FULL -> full (C abort default).
+    if range == 2 {
+        return COLOR_FULL_RANGE
+    }
+    COLOR_LIMITED_RANGE
+}
+
+pub fn max_bpc_for_format(format: u32) -> u64 {
+    if format == wlood.render.drm_fourcc.XRGB2101010 || format == wlood.render.drm_fourcc.ARGB2101010 || format == wlood.render.drm_fourcc.XBGR2101010 || format == wlood.render.drm_fourcc.ABGR2101010 {
+        return 10
+    }
+    if format == wlood.render.drm_fourcc.XBGR16161616F || format == wlood.render.drm_fourcc.ABGR16161616F || format == wlood.render.drm_fourcc.XBGR16161616 || format == wlood.render.drm_fourcc.ABGR16161616 {
+        return 16
+    }
+    8
+}
+
+/// pick_max_bpc: format target clamped to connector bounds.
+pub fn pick_max_bpc(format: u32, bounds_lo: u64, bounds_hi: u64) -> u64 {
+    let target = max_bpc_for_format(format)
+    if target < bounds_lo {
+        target = bounds_lo
+    }
+    if bounds_hi != 0 && target > bounds_hi {
+        target = bounds_hi
+    }
+    target
+}
+
+// ---- connector state record (shared with drm/legacy/liftoff) ----
+
+pub struct ConnectorState {
+    pub connector_id: u32,
+    pub crtc_id: u32,
+    pub active: bool,
+    pub modeset: bool,
+    pub committed: u64,
+    pub conn_props: wlood.backend.drm.properties.ConnectorProps,
+    pub crtc_props: wlood.backend.drm.properties.CrtcProps,
+    pub plane_props: wlood.backend.drm.properties.PlaneProps,
+    pub primary_plane_id: u32,
+    pub cursor_plane_id: u32,
+    pub has_cursor_plane: bool,
+    pub mode_id: u32,
+    pub gamma_lut: u32,
+    pub fb_damage_clips: u32,
+    pub primary_fb_id: u32,
+    pub primary_format: u32,
+    pub cursor_fb_id: u32,
+    pub cursor_visible: bool,
+    pub cursor_x: i64,
+    pub cursor_y: i64,
+    pub cursor_w: i64,
+    pub cursor_h: i64,
+    pub hotspot_x: i64,
+    pub hotspot_y: i64,
+    pub has_cursor_hotspot: bool,
+    pub primary_in_fence_fd: i32,
+    pub color_encoding: i64,
+    pub color_range: i64,
+    pub vrr_enabled: bool,
+    pub prev_vrr_enabled: bool,
+    pub adaptive_supported: bool,
+    pub colorspace: u64,
+    pub hdr_output_metadata: u32,
+    pub max_bpc_lo: u64,
+    pub max_bpc_hi: u64,
+    pub src_x: f64,
+    pub src_y: f64,
+    pub src_w: f64,
+    pub src_h: f64,
+    pub dst_x: i64,
+    pub dst_y: i64,
+    pub dst_w: i64,
+    pub dst_h: i64,
+    pub color_repr_committed: bool,
+    pub has_color_encoding_prop: bool,
+    pub has_color_range_prop: bool,
+}
+
+pub fn new_connector_state() -> ConnectorState {
+    ConnectorState {
+        connector_id: 0, crtc_id: 0, active: false, modeset: false,
+        committed: 0,
+        conn_props: wlood.backend.drm.properties.empty_connector_props(),
+        crtc_props: wlood.backend.drm.properties.empty_crtc_props(),
+        plane_props: wlood.backend.drm.properties.empty_plane_props(),
+        primary_plane_id: 0, cursor_plane_id: 0, has_cursor_plane: false,
+        mode_id: 0, gamma_lut: 0, fb_damage_clips: 0,
+        primary_fb_id: 0, primary_format: 0,
+        cursor_fb_id: 0, cursor_visible: false,
+        cursor_x: 0, cursor_y: 0, cursor_w: 0, cursor_h: 0,
+        hotspot_x: 0, hotspot_y: 0, has_cursor_hotspot: false,
+        primary_in_fence_fd: -1,
+        color_encoding: ENCODING_NONE, color_range: 0,
+        vrr_enabled: false, prev_vrr_enabled: false, adaptive_supported: false,
+        colorspace: 0, hdr_output_metadata: 0,
+        max_bpc_lo: 0, max_bpc_hi: 0,
+        src_x: 0.0, src_y: 0.0, src_w: 0.0, src_h: 0.0,
+        dst_x: 0, dst_y: 0, dst_w: 0, dst_h: 0,
+        color_repr_committed: false, has_color_encoding_prop: false, has_color_range_prop: false,
+    }
+}
+
+/// drm_atomic_connector_prepare validation core (blob creation
+/// is the hardware layer's job, recorded via ids): VRR gating,
+/// color-representation property presence, encoding conversion.
+pub fn prepare_record(st: ConnectorState) -> bool {
+    if (st.committed & (1u64 << 6)) != 0 && st.vrr_enabled && !st.adaptive_supported {
+        return false
+    }
+    if st.color_repr_committed {
+        if !st.has_color_encoding_prop || !st.has_color_range_prop {
+            return false
+        }
+    }
+    let (ok, _) = convert_color_encoding(st.color_encoding)
+    if !ok {
+        return false
+    }
+    true
+}
+
+fn plane_disable(mut req: AtomicReq, plane_id: u32, props: wlood.backend.drm.properties.PlaneProps) -> bool {
+    let ok = add_entry(mut req, plane_id, props.fb_id, 0)
+    ok && add_entry(mut req, plane_id, props.crtc_id, 0)
+}
+
+fn set_plane_props(mut req: AtomicReq, plane_id: u32, props: wlood.backend.drm.properties.PlaneProps, fb_id: u32, crtc_id: u32, dst_x: i64, dst_y: i64, dst_w: i64, dst_h: i64, src_x: f64, src_y: f64, src_w: f64, src_h: f64) -> bool {
+    if fb_id == 0 {
+        return false
+    }
+    let ok = add_entry(mut req, plane_id, props.src_x, to_fp16(src_x))
+    ok = ok && add_entry(mut req, plane_id, props.src_y, to_fp16(src_y))
+    ok = ok && add_entry(mut req, plane_id, props.src_w, to_fp16(src_w))
+    ok = ok && add_entry(mut req, plane_id, props.src_h, to_fp16(src_h))
+    ok = ok && add_entry(mut req, plane_id, props.fb_id, fb_id.to_u64())
+    ok = ok && add_entry(mut req, plane_id, props.crtc_id, crtc_id.to_u64())
+    ok = ok && add_entry(mut req, plane_id, props.crtc_x, dst_x.to_u64())
+    ok = ok && add_entry(mut req, plane_id, props.crtc_y, dst_y.to_u64())
+    ok = ok && add_entry(mut req, plane_id, props.crtc_w, dst_w.to_u64())
+    ok = ok && add_entry(mut req, plane_id, props.crtc_h, dst_h.to_u64())
+    ok
+}
+
+/// drm_atomic_connector_set_props.
+pub fn connector_set_props(mut req: AtomicReq, st: ConnectorState) -> bool {
+    let ok = add_entry(mut req, st.connector_id, st.conn_props.crtc_id, if st.active { st.crtc_id.to_u64() } else { 0 })
+    if !st.active {
+        return ok
+    }
+    let ok2 = ok
+    if st.modeset && st.conn_props.link_status != 0 {
+        ok2 = ok2 && add_entry(mut req, st.connector_id, st.conn_props.link_status, LINK_STATUS_GOOD)
+    }
+    if st.conn_props.content_type != 0 {
+        ok2 = ok2 && add_entry(mut req, st.connector_id, st.conn_props.content_type, CONTENT_TYPE_GRAPHICS)
+    }
+    if st.modeset && st.conn_props.max_bpc != 0 && st.max_bpc_hi != 0 {
+        ok2 = ok2 && add_entry(mut req, st.connector_id, st.conn_props.max_bpc, pick_max_bpc(st.primary_format, st.max_bpc_lo, st.max_bpc_hi))
+    }
+    if st.conn_props.colorspace != 0 {
+        ok2 = ok2 && add_entry(mut req, st.connector_id, st.conn_props.colorspace, st.colorspace)
+    }
+    if st.conn_props.hdr_output_metadata != 0 {
+        ok2 = ok2 && add_entry(mut req, st.connector_id, st.conn_props.hdr_output_metadata, st.hdr_output_metadata.to_u64())
+    }
+    ok2
+}
+
+/// drm_atomic_crtc_set_props.
+pub fn crtc_set_props(mut req: AtomicReq, st: ConnectorState) -> bool {
+    let ok = add_entry(mut req, st.crtc_id, st.crtc_props.mode_id, st.mode_id.to_u64())
+    ok = ok && add_entry(mut req, st.crtc_id, st.crtc_props.active, if st.active { 1 } else { 0 })
+    if !st.active {
+        return ok
+    }
+    if st.crtc_props.gamma_lut != 0 {
+        ok = ok && add_entry(mut req, st.crtc_id, st.crtc_props.gamma_lut, st.gamma_lut.to_u64())
+    }
+    if st.crtc_props.vrr_enabled != 0 {
+        ok = ok && add_entry(mut req, st.crtc_id, st.crtc_props.vrr_enabled, if st.vrr_enabled { 1 } else { 0 })
+    }
+    ok
+}
+
+/// set_primary_plane_props.
+pub fn primary_plane_props(mut req: AtomicReq, st: ConnectorState) -> bool {
+    let (_, enc) = convert_color_encoding(st.color_encoding)
+    let ok = set_plane_props(mut req, st.primary_plane_id, st.plane_props, st.primary_fb_id, st.crtc_id, st.dst_x, st.dst_y, st.dst_w, st.dst_h, st.src_x, st.src_y, st.src_w, st.src_h)
+    if st.plane_props.color_encoding != 0 {
+        ok = ok && add_entry(mut req, st.primary_plane_id, st.plane_props.color_encoding, enc.to_u64())
+    }
+    if st.plane_props.color_range != 0 {
+        ok = ok && add_entry(mut req, st.primary_plane_id, st.plane_props.color_range, convert_color_range(st.color_range).to_u64())
+    }
+    if st.plane_props.fb_damage_clips != 0 {
+        ok = ok && add_entry(mut req, st.primary_plane_id, st.plane_props.fb_damage_clips, st.fb_damage_clips.to_u64())
+    }
+    if st.primary_in_fence_fd >= 0 {
+        if st.plane_props.in_fence_fd == 0 {
+            return false
+        }
+        ok = ok && add_entry(mut req, st.primary_plane_id, st.plane_props.in_fence_fd, st.primary_in_fence_fd.to_u64())
+    }
+    ok
+}
+
+/// set_cursor_plane_props.
+pub fn cursor_plane_props(mut req: AtomicReq, st: ConnectorState) -> bool {
+    if !st.cursor_visible {
+        return plane_disable(mut req, st.cursor_plane_id, st.plane_props)
+    }
+    let ok = set_plane_props(mut req, st.cursor_plane_id, st.plane_props, st.cursor_fb_id, st.crtc_id, st.cursor_x, st.cursor_y, st.cursor_w, st.cursor_h, 0.0, 0.0, st.cursor_w.to_f64(), st.cursor_h.to_f64())
+    if st.has_cursor_hotspot {
+        ok = ok && add_entry(mut req, st.cursor_plane_id, st.plane_props.hotspot_x, st.hotspot_x.to_u64())
+        ok = ok && add_entry(mut req, st.cursor_plane_id, st.plane_props.hotspot_y, st.hotspot_y.to_u64())
+    }
+    ok
+}
+
+/// atomic_connector_add for one connector state.
+pub fn connector_add(mut req: AtomicReq, st: ConnectorState) -> bool {
+    let ok = connector_set_props(mut req, st)
+    ok = ok && crtc_set_props(mut req, st)
+    if st.active {
+        ok = ok && primary_plane_props(mut req, st)
+        if st.has_cursor_plane {
+            ok = ok && cursor_plane_props(mut req, st)
+        }
+    } else {
+        ok = ok && plane_disable(mut req, st.primary_plane_id, st.plane_props)
+        if st.has_cursor_plane {
+            ok = ok && plane_disable(mut req, st.cursor_plane_id, st.plane_props)
+        }
+    }
+    ok
+}
+
+/// atomic_device_commit flags assembly (C).
+pub fn device_commit_flags(flags_in: u32, test_only: bool, modeset: bool, nonblock: bool) -> u32 {
+    let flags = flags_in
+    if test_only {
+        flags = flags | ATOMIC_TEST_ONLY
+    }
+    if modeset {
+        flags = flags | ATOMIC_ALLOW_MODESET
+    }
+    if nonblock {
+        flags = flags | ATOMIC_NONBLOCK
+    }
+    flags
+}
+
+/// Blob bookkeeping records (C commit_blob/rollback_blob):
+/// returns the blob id to keep after apply/rollback.
+pub fn blob_after_apply(current: u32, next: u32) -> u32 {
+    next
+}
+
+pub fn blob_after_rollback(current: u32, next: u32) -> u32 {
+    current
+}
+
+pub fn blob_to_destroy_on_apply(current: u32, next: u32) -> u32 {
+    if current == next {
+        0
+    } else {
+        current
+    }
+}
+
+pub fn blob_to_destroy_on_rollback(current: u32, next: u32) -> u32 {
+    if current == next {
+        0
+    } else {
+        next
+    }
+}
+
+/// Hardware atomic commit for one built request (gated fd>=0).
+pub fn commit_hardware(fd: i32, req: AtomicReq, flags: u32, user_data: u64) -> bool needs { wlood.util.drm.DrmShim } {
+    if fd < 0 {
+        return false
+    }
+    let ids: Vec<u32> = std.Vec.new()
+    let props: Vec<u32> = std.Vec.new()
+    let vals: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < req.entries.len() {
+        ids.push(req.entries[i].id)
+        props.push(req.entries[i].prop)
+        vals.push(req.entries[i].value)
+        i = i + 1
+    }
+    let rc = wlood.util.drm.DrmShim.drm_atomic_commit(fd, mut ids.view_of_mut(), mut props.view_of_mut(), mut vals.view_of_mut(), req.entries.len().to_u32(), flags, user_data)
+    rc == 0
+}
+
+fn test_state() -> ConnectorState {
+    let st = new_connector_state()
+    st.connector_id = 10
+    st.crtc_id = 20
+    st.active = true
+    st.modeset = true
+    st.primary_plane_id = 30
+    st.conn_props.crtc_id = 101
+    st.conn_props.content_type = 102
+    st.conn_props.link_status = 103
+    st.crtc_props.mode_id = 201
+    st.crtc_props.active = 202
+    st.plane_props.src_x = 301
+    st.plane_props.src_y = 302
+    st.plane_props.src_w = 303
+    st.plane_props.src_h = 304
+    st.plane_props.fb_id = 305
+    st.plane_props.crtc_id = 306
+    st.plane_props.crtc_x = 307
+    st.plane_props.crtc_y = 308
+    st.plane_props.crtc_w = 309
+    st.plane_props.crtc_h = 310
+    st.primary_fb_id = 77
+    st.mode_id = 55
+    st.src_w = 1920.0
+    st.src_h = 1080.0
+    st.dst_w = 1920
+    st.dst_h = 1080
+    st
+}
+
+test "atomic: flags str, fp16, conversions, bpc, request building" {
+    provide { wlood.util.drm.DrmShim } {
+        assert commit_flags_str(0) == "none"
+        assert commit_flags_str(ATOMIC_TEST_ONLY | PAGE_FLIP_EVENT) == "PAGE_FLIP_EVENT | ATOMIC_TEST_ONLY"
+        assert to_fp16(1.5) == 98304
+        assert to_fp16(1920.0) == 125829120
+        assert to_fp16(0.49 / 65536.0) == 0
+        let (eok, eotf) = convert_eotf(TRANSFER_ST2084_PQ)
+        assert eok && eotf == 2
+        let (bok, _) = convert_eotf(TRANSFER_SRGB)
+        assert !bok
+        assert convert_color_coord(0.5) == 25000
+        assert convert_color_coord(2.0) == 50000
+        assert convert_color_coord(-1.0) == 0
+        let (pok, cs) = convert_primaries(PRIMARIES_BT2020)
+        assert pok && cs == 9
+        let (cok, enc) = convert_color_encoding(ENCODING_BT709)
+        assert cok && enc == COLOR_YCBCR_BT709
+        let (cok2, _) = convert_color_encoding(99)
+        assert !cok2
+        assert convert_color_range(2) == COLOR_FULL_RANGE
+        assert convert_color_range(0) == COLOR_LIMITED_RANGE
+        assert max_bpc_for_format(wlood.render.drm_fourcc.ARGB2101010) == 10
+        assert max_bpc_for_format(wlood.render.drm_fourcc.ABGR16161616F) == 16
+        assert max_bpc_for_format(wlood.render.drm_fourcc.XRGB8888) == 8
+        assert pick_max_bpc(wlood.render.drm_fourcc.XRGB8888, 6, 12) == 8
+        assert pick_max_bpc(wlood.render.drm_fourcc.XRGB8888, 10, 12) == 10
+        assert pick_max_bpc(wlood.render.drm_fourcc.ARGB2101010, 6, 8) == 8
+        // Request building: active connector.
+        let st = test_state()
+        assert prepare_record(st)
+        let req = new_req()
+        assert connector_add(mut req, st)
+        // 3 connector + 2 crtc + 10 plane = 15 entries.
+        assert req.entries.len() == 15
+        assert req.entries[0].id == 10 && req.entries[0].prop == 101 && req.entries[0].value == 20
+        // src_w is fp16(1920)
+        assert req.entries[7].value == 125829120
+        assert req.entries[9].value == 77
+        // Inactive: connector crtc=0, crtc active=0, plane disabled.
+        let st2 = test_state()
+        st2.active = false
+        let req2 = new_req()
+        connector_add(mut req2, st2)
+        assert req2.entries.len() == 5
+        assert req2.entries[0].value == 0
+        // flags assembly
+        assert device_commit_flags(PAGE_FLIP_EVENT, true, true, false) == (PAGE_FLIP_EVENT | ATOMIC_TEST_ONLY | ATOMIC_ALLOW_MODESET)
+        // blob bookkeeping
+        assert blob_after_apply(5, 9) == 9
+        assert blob_after_rollback(5, 9) == 5
+        assert blob_to_destroy_on_apply(5, 5) == 0
+        assert blob_to_destroy_on_apply(5, 9) == 5
+        assert blob_to_destroy_on_rollback(5, 9) == 9
+        // VRR gating in prepare.
+        let st3 = test_state()
+        st3.committed = 1 << 6
+        st3.vrr_enabled = true
+        assert !prepare_record(st3)
+        st3.adaptive_supported = true
+        assert prepare_record(st3)
+    }
+}

@@ -1,0 +1,381 @@
+/// Converted from wlroots `backend/drm/libliftoff.c`:
+/// libliftoff integration decision logic — layer/plane/output
+/// property programming records (zpos, SRC/CRTC boxes via
+/// fp16, FB_ID, damage clips, in-fence, color rep, hotspot),
+/// register-planes-for-CRTC gating, cursor zpos layering,
+/// layer feedback acceptance (needs-composition), and the
+/// commit flag/apply ordering. NOTE: the real libliftoff
+/// calls (liftoff_layer_set_property / liftoff_output_apply)
+/// are dlopen-optional in C builds (HAVE_LIBLIFTOFF); this
+/// port records the identical property assignments and
+/// decision logic, and commits through the atomic shim path
+/// (wlood.backend.drm.atomic) — matching the C interface
+/// contract without linking libliftoff.
+namespace wlood.backend.drm.libliftoff
+
+pub const COMMIT_FLAG_PAGE_FLIP_EVENT: u32 = 1 << 0
+
+@derive(Copy)
+pub struct LayerProp {
+    pub name_id: i64,
+    pub value: u64,
+}
+
+pub const PROP_ZPOS: i64 = 0
+pub const PROP_SRC_X: i64 = 1
+pub const PROP_SRC_Y: i64 = 2
+pub const PROP_SRC_W: i64 = 3
+pub const PROP_SRC_H: i64 = 4
+pub const PROP_CRTC_X: i64 = 5
+pub const PROP_CRTC_Y: i64 = 6
+pub const PROP_CRTC_W: i64 = 7
+pub const PROP_CRTC_H: i64 = 8
+pub const PROP_FB_ID: i64 = 9
+pub const PROP_FB_DAMAGE_CLIPS: i64 = 10
+pub const PROP_IN_FENCE_FD: i64 = 11
+pub const PROP_COLOR_ENCODING: i64 = 12
+pub const PROP_COLOR_RANGE: i64 = 13
+pub const PROP_HOTSPOT_X: i64 = 14
+pub const PROP_HOTSPOT_Y: i64 = 15
+
+pub fn prop_name(id: i64) -> str {
+    match id {
+        0 => "zpos".clone(),
+        1 => "SRC_X".clone(),
+        2 => "SRC_Y".clone(),
+        3 => "SRC_W".clone(),
+        4 => "SRC_H".clone(),
+        5 => "CRTC_X".clone(),
+        6 => "CRTC_Y".clone(),
+        7 => "CRTC_W".clone(),
+        8 => "CRTC_H".clone(),
+        9 => "FB_ID".clone(),
+        10 => "FB_DAMAGE_CLIPS".clone(),
+        11 => "IN_FENCE_FD".clone(),
+        12 => "COLOR_ENCODING".clone(),
+        13 => "COLOR_RANGE".clone(),
+        14 => "HOTSPOT_X".clone(),
+        15 => "HOTSPOT_Y".clone(),
+        _ => "?".clone(),
+    }
+}
+
+pub struct LayerProps {
+    pub props: Vec<LayerProp>,
+    pub composited: bool,
+    pub disabled: bool,
+}
+
+pub fn new_layer_props() -> LayerProps {
+    LayerProps { props: std.Vec.new(), composited: false, disabled: false }
+}
+
+fn push(mut lp: LayerProps, name_id: i64, value: u64) {
+    lp.props.push(LayerProp { name_id, value })
+}
+
+/// set_plane_props (liftoff): zpos + src/dst boxes + FB_ID.
+/// Fails (false) with no fb, as in C.
+pub fn set_plane_props(mut lp: LayerProps, fb_id: u32, zpos: u64, dst_x: i64, dst_y: i64, dst_w: i64, dst_h: i64, src_x: f64, src_y: f64, src_w: f64, src_h: f64) -> bool {
+    if fb_id == 0 {
+        return false
+    }
+    push(mut lp, PROP_ZPOS, zpos)
+    push(mut lp, PROP_SRC_X, wlood.backend.drm.atomic.to_fp16(src_x))
+    push(mut lp, PROP_SRC_Y, wlood.backend.drm.atomic.to_fp16(src_y))
+    push(mut lp, PROP_SRC_W, wlood.backend.drm.atomic.to_fp16(src_w))
+    push(mut lp, PROP_SRC_H, wlood.backend.drm.atomic.to_fp16(src_h))
+    push(mut lp, PROP_CRTC_X, dst_x.to_u64())
+    push(mut lp, PROP_CRTC_Y, dst_y.to_u64())
+    push(mut lp, PROP_CRTC_W, dst_w.to_u64())
+    push(mut lp, PROP_CRTC_H, dst_h.to_u64())
+    push(mut lp, PROP_FB_ID, fb_id.to_u64())
+    true
+}
+
+/// set_primary_plane_props: plane props + damage clips +
+/// in-fence (when >= 0); color rep only when committed.
+pub fn set_primary_props(mut lp: LayerProps, st: wlood.backend.drm.atomic.ConnectorState, color_repr_committed: bool) -> bool {
+    let ok = set_plane_props(mut lp, st.primary_fb_id, 0, st.dst_x, st.dst_y, st.dst_w, st.dst_h, st.src_x, st.src_y, st.src_w, st.src_h)
+    if !ok {
+        return false
+    }
+    push(mut lp, PROP_FB_DAMAGE_CLIPS, st.fb_damage_clips.to_u64())
+    if st.primary_in_fence_fd >= 0 {
+        push(mut lp, PROP_IN_FENCE_FD, st.primary_in_fence_fd.to_u64())
+    }
+    if color_repr_committed {
+        let (_, enc) = wlood.backend.drm.atomic.convert_color_encoding(st.color_encoding)
+        push(mut lp, PROP_COLOR_ENCODING, enc.to_u64())
+        push(mut lp, PROP_COLOR_RANGE, wlood.backend.drm.atomic.convert_color_range(st.color_range).to_u64())
+    }
+    true
+}
+
+/// disable_plane: FB_ID = 0.
+pub fn disable_plane(mut lp: LayerProps) {
+    lp.disabled = true
+    push(mut lp, PROP_FB_ID, 0)
+}
+
+/// set_layer_props (output layer): no buffer -> FB_ID 0;
+/// buffer without fb -> composited; else FB_ID set. Empty
+/// src box defaults to whole buffer. zpos = layer index + 1.
+pub fn set_layer_props(mut lp: LayerProps, has_buffer: bool, fb_id: u32, has_damage: bool, damage_clips_blob: u32, zpos: u64, dst_x: i64, dst_y: i64, dst_w: i64, dst_h: i64, src_w: f64, src_h: f64, buf_w: i64, buf_h: i64) -> bool {
+    if !has_buffer {
+        push(mut lp, PROP_FB_ID, 0)
+    } else if fb_id == 0 {
+        lp.composited = true
+    } else {
+        push(mut lp, PROP_FB_ID, fb_id.to_u64())
+    }
+    let sw = if src_w <= 0.0 { buf_w.to_f64() } else { src_w }
+    let sh = if src_h <= 0.0 { buf_h.to_f64() } else { src_h }
+    let clips = if has_damage { damage_clips_blob.to_u64() } else { 0 }
+    push(mut lp, PROP_ZPOS, zpos)
+    push(mut lp, PROP_CRTC_X, dst_x.to_u64())
+    push(mut lp, PROP_CRTC_Y, dst_y.to_u64())
+    push(mut lp, PROP_CRTC_W, dst_w.to_u64())
+    push(mut lp, PROP_CRTC_H, dst_h.to_u64())
+    push(mut lp, PROP_SRC_X, 0)
+    push(mut lp, PROP_SRC_Y, 0)
+    push(mut lp, PROP_SRC_W, wlood.backend.drm.atomic.to_fp16(sw))
+    push(mut lp, PROP_SRC_H, wlood.backend.drm.atomic.to_fp16(sh))
+    push(mut lp, PROP_FB_DAMAGE_CLIPS, clips)
+    true
+}
+
+/// set_cursor_plane_props: hidden -> disable; visible ->
+/// plane props at zpos = layers+1, hotspot when supported.
+pub fn set_cursor_props(mut lp: LayerProps, st: wlood.backend.drm.atomic.ConnectorState, num_layers: u64) -> bool {
+    if !st.cursor_visible {
+        disable_plane(mut lp)
+        return true
+    }
+    let ok = set_plane_props(mut lp, st.cursor_fb_id, num_layers + 1, st.cursor_x, st.cursor_y, st.cursor_w, st.cursor_h, 0.0, 0.0, st.cursor_w.to_f64(), st.cursor_h.to_f64())
+    if !ok {
+        return false
+    }
+    if st.has_cursor_hotspot {
+        push(mut lp, PROP_HOTSPOT_X, st.hotspot_x.to_u64())
+        push(mut lp, PROP_HOTSPOT_Y, st.hotspot_y.to_u64())
+    }
+    true
+}
+
+/// register_planes_for_crtc (C): planes initially bound to
+/// this CRTC that have no liftoff plane yet get registered on
+/// first modeset. Returns indices registered.
+pub fn planes_to_register(initial_crtc_ids: Vec<u32>, has_liftoff: Vec<bool>, crtc_id: u32) -> Vec<u64> {
+    let out: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < initial_crtc_ids.len() {
+        if i < has_liftoff.len() && !has_liftoff[i] && initial_crtc_ids[i] == crtc_id {
+            out.push(i)
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// init gating (C init): planes with initial_crtc_id != 0 are
+/// skipped at init (registered lazily); others created now.
+pub fn planes_created_at_init(initial_crtc_ids: Vec<u32>) -> Vec<u64> {
+    let out: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < initial_crtc_ids.len() {
+        if initial_crtc_ids[i] == 0 {
+            out.push(i)
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// connector_update_layers_feedback (C): accepted =
+/// !needs_composition; feedback only for real (non-test)
+/// commits that were not accepted.
+pub fn layer_feedback(needs_composition_flags: Vec<bool>, test_only: bool, layers_committed: bool) -> (Vec<bool>, Vec<bool>) {
+    let accepted: Vec<bool> = std.Vec.new()
+    let feedback: Vec<bool> = std.Vec.new()
+    if !layers_committed {
+        let i = 0u64
+        while i < needs_composition_flags.len() {
+            accepted.push(false)
+            feedback.push(false)
+            i = i + 1
+        }
+        return (accepted, feedback)
+    }
+    let i = 0u64
+    while i < needs_composition_flags.len() {
+        let needs = needs_composition_flags[i]
+        accepted.push(!needs)
+        feedback.push(!needs == false && !test_only)
+        i = i + 1
+    }
+    (accepted, feedback)
+}
+
+/// update_layer_feedback candidate-union core: formats of
+/// candidate planes unioned (C builds a format set).
+pub fn candidate_format_union(plane_formats: Vec<wlood.render.drm_format_set.DrmFormatSet>, candidates: Vec<bool>) -> wlood.render.drm_format_set.DrmFormatSet {
+    let out = wlood.render.drm_format_set.new_set()
+    let i = 0u64
+    while i < plane_formats.len() {
+        if i < candidates.len() && candidates[i] {
+            let s = plane_formats[i]
+            let j = 0u64
+            while j < s.formats.len() {
+                let f = s.formats[j]
+                let k = 0u64
+                while k < f.modifiers.len() {
+                    wlood.render.drm_format_set.set_add(mut out, f.format, f.modifiers[k])
+                    k = k + 1
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// commit flags (C liftoff commit): test/modeset/nonblock bits
+/// via the atomic flag assembly.
+pub fn commit_flags(flags_in: u32, test_only: bool, modeset: bool, nonblock: bool) -> u32 {
+    wlood.backend.drm.atomic.device_commit_flags(flags_in, test_only, modeset, nonblock)
+}
+
+/// Cursor scanout failure check (C): cursor layer needing
+/// composition fails the liftoff apply for that output.
+pub fn cursor_scanout_ok(cursor_needs_composition: bool, has_cursor: bool) -> bool {
+    !(has_cursor && cursor_needs_composition)
+}
+
+test "libliftoff: plane props, primary extras, layer dispose, cursor zpos, feedback, registration" {
+    assert prop_name(PROP_FB_ID) == "FB_ID"
+    assert prop_name(PROP_ZPOS) == "zpos"
+    // plane props ordered as C sets them
+    let lp = new_layer_props()
+    assert set_plane_props(mut lp, 77, 0, 0, 0, 1920, 1080, 0.0, 0.0, 1920.0, 1080.0)
+    assert lp.props.len() == 10
+    assert lp.props[0].name_id == PROP_ZPOS && lp.props[0].value == 0
+    assert lp.props[3].value == wlood.backend.drm.atomic.to_fp16(1920.0)
+    assert lp.props[9].name_id == PROP_FB_ID && lp.props[9].value == 77
+    let lp2 = new_layer_props()
+    assert !set_plane_props(mut lp2, 0, 0, 0, 0, 1, 1, 0.0, 0.0, 1.0, 1.0)
+    assert lp2.props.len() == 0
+    // primary: damage + fence + color rep
+    let st = wlood.backend.drm.atomic.new_connector_state()
+    st.primary_fb_id = 5
+    st.fb_damage_clips = 9
+    st.primary_in_fence_fd = 3
+    st.color_encoding = wlood.backend.drm.atomic.ENCODING_BT709
+    st.color_range = 2
+    st.dst_w = 800
+    st.dst_h = 600
+    st.src_w = 800.0
+    st.src_h = 600.0
+    let lp3 = new_layer_props()
+    assert set_primary_props(mut lp3, st, true)
+    // 10 plane + clips + fence + 2 color = 14
+    assert lp3.props.len() == 14
+    assert lp3.props[12].value == wlood.backend.drm.atomic.COLOR_YCBCR_BT709.to_u64()
+    assert lp3.props[13].value == 1
+    let lp4 = new_layer_props()
+    let st4 = wlood.backend.drm.atomic.new_connector_state()
+    st4.primary_fb_id = 5
+    assert set_primary_props(mut lp4, st4, false)
+    assert lp4.props.len() == 11
+    // disable
+    let lp5 = new_layer_props()
+    disable_plane(mut lp5)
+    assert lp5.disabled && lp5.props[0].value == 0
+    // layer: no buffer disables, fb-less buffer composites, fb sets
+    let ll = new_layer_props()
+    set_layer_props(mut ll, false, 0, false, 0, 1, 0, 0, 100, 100, 0.0, 0.0, 100, 100)
+    assert ll.props[0].name_id == PROP_FB_ID && ll.props[0].value == 0 && !ll.composited
+    let ll2 = new_layer_props()
+    set_layer_props(mut ll2, true, 0, true, 44, 2, 10, 10, 50, 50, 0.0, 0.0, 200, 100)
+    assert ll2.composited
+    // src default = whole buffer, clips recorded
+    let found_srcw = 0u64
+    let found_clips = 0u64
+    let i = 0u64
+    while i < ll2.props.len() {
+        if ll2.props[i].name_id == PROP_SRC_W {
+            found_srcw = ll2.props[i].value
+        }
+        if ll2.props[i].name_id == PROP_FB_DAMAGE_CLIPS {
+            found_clips = ll2.props[i].value
+        }
+        i = i + 1
+    }
+    assert found_srcw == wlood.backend.drm.atomic.to_fp16(200.0) && found_clips == 44
+    // cursor hidden disables; visible zpos = layers+1
+    let cs = wlood.backend.drm.atomic.new_connector_state()
+    let cl = new_layer_props()
+    assert set_cursor_props(mut cl, cs, 3)
+    assert cl.disabled
+    cs.cursor_visible = true
+    cs.cursor_fb_id = 8
+    cs.cursor_w = 64
+    cs.cursor_h = 64
+    cs.cursor_x = 10
+    cs.cursor_y = 20
+    cs.has_cursor_hotspot = true
+    cs.hotspot_x = 4
+    cs.hotspot_y = 6
+    let cl2 = new_layer_props()
+    assert set_cursor_props(mut cl2, cs, 3)
+    assert cl2.props[0].name_id == PROP_ZPOS && cl2.props[0].value == 4
+    assert cl2.props[cl2.props.len() - 2].name_id == PROP_HOTSPOT_X
+    // registration gating
+    let inits: Vec<u32> = std.Vec.new()
+    inits.push(0)
+    inits.push(50)
+    inits.push(50)
+    let has: Vec<bool> = std.Vec.new()
+    has.push(false)
+    has.push(false)
+    has.push(true)
+    let reg = planes_to_register(inits.clone(), has, 50)
+    assert reg.len() == 1 && reg[0] == 1
+    let created = planes_created_at_init(inits)
+    assert created.len() == 1 && created[0] == 0
+    // feedback
+    let needs: Vec<bool> = std.Vec.new()
+    needs.push(true)
+    needs.push(false)
+    let (acc, fbk) = layer_feedback(needs.clone(), false, true)
+    assert !acc[0] && acc[1] && fbk[0] && !fbk[1]
+    let (acc2, fbk2) = layer_feedback(needs, true, true)
+    assert !acc2[0] && !fbk2[0]
+    let (acc3, fbk3) = layer_feedback(needs_required(), false, false)
+    assert acc3.len() == 1 && !fbk3[0]
+    // candidate union
+    let s1 = wlood.render.drm_format_set.new_set()
+    wlood.render.drm_format_set.set_add(mut s1, wlood.render.drm_fourcc.XRGB8888, 0)
+    let s2 = wlood.render.drm_format_set.new_set()
+    wlood.render.drm_format_set.set_add(mut s2, wlood.render.drm_fourcc.ARGB8888, 0)
+    let sets: Vec<wlood.render.drm_format_set.DrmFormatSet> = std.Vec.new()
+    sets.push(s1)
+    sets.push(s2)
+    let cands: Vec<bool> = std.Vec.new()
+    cands.push(true)
+    cands.push(false)
+    let uni = candidate_format_union(sets, cands)
+    assert wlood.render.drm_format_set.set_has(uni, wlood.render.drm_fourcc.XRGB8888, 0)
+    assert !wlood.render.drm_format_set.set_has(uni, wlood.render.drm_fourcc.ARGB8888, 0)
+    assert commit_flags(0, true, true, false) == (wlood.backend.drm.atomic.ATOMIC_TEST_ONLY | wlood.backend.drm.atomic.ATOMIC_ALLOW_MODESET)
+    assert cursor_scanout_ok(true, false)
+    assert !cursor_scanout_ok(true, true)
+    assert cursor_scanout_ok(false, true)
+}
+
+fn needs_required() -> Vec<bool> {
+    let v: Vec<bool> = std.Vec.new()
+    v.push(true)
+    v
+}

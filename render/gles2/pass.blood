@@ -1,0 +1,284 @@
+/// Converted from wlroots `render/gles2/pass.c`: GLES2 render
+/// pass submit/add_texture/add_rect and begin_gles2_buffer_pass.
+/// Options come from wlood.render.pass (TextureOptions /
+/// RectOptions field names match that port: src_box/dst_box/
+/// transform/filter_mode/blend_mode/alpha(+has_alpha)/clip(+has_clip)
+/// and rect box/color/blend_mode/clip); getters
+/// texture_get_src_box/texture_get_dst_box/texture_get_alpha/
+/// rect_get_box are reused from there.
+/// Adaptations: pixman_region32 clip intersection uses
+/// wlood.util.region; vertices are built as Vec<f32> batches of
+/// MAX_QUADS (86) quads exactly like the C `render()` helper;
+/// debug groups are shim calls; GPU-reset status check uses the
+/// shim proc (recorded, no lost-signal in Blood). The
+/// signal-timeline sync-file export on submit is recorded as a
+/// flag (has_signal_timeline) — the timeline objects themselves
+/// live in wlood.render.drm_syncobj and are not threaded through
+/// this value-style pass; glFlush is the submit path taken here,
+/// matching C when no timeline is set.
+namespace wlood.render.gles2.pass
+
+pub const MAX_QUADS: i64 = 86
+
+/// `struct wlr_gles2_render_pass`.
+pub struct GlesPass {
+    pub buffer_id: u64,
+    pub width: i64,
+    pub height: i64,
+    pub fbo: u32,
+    pub projection: Vec<f64>,
+    pub prev: wlood.render.egl.SavedContext,
+    pub quad: wlood.render.gles2.renderer.QuadShader,
+    pub tex_rgba: wlood.render.gles2.renderer.TexShader,
+    pub tex_rgbx: wlood.render.gles2.renderer.TexShader,
+    pub tex_ext: wlood.render.gles2.renderer.TexShader,
+    pub has_signal_timeline: bool,
+    pub signal_point: u64,
+    pub submitted: bool,
+    pub timer_present: bool,
+}
+
+fn to_f32s(m: [f64]) -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.new()
+    for v in m {
+        out.push(v.to_f32())
+    }
+    out
+}
+
+/// C `render()`: vertices of `box` intersected with clip, in
+/// box-normalized coordinates (0..1), 6 verts per rect, two tris.
+pub fn quad_vertices(b: wlood.util.box.Box, has_clip: bool, clip: wlood.util.region.Region) -> Vec<f32> {
+    let verts: Vec<f32> = std.Vec.new()
+    if b.width == 0 || b.height == 0 {
+        return verts
+    }
+    let reg = wlood.util.region.from_rect(wlood.util.region.Rect { x0: b.x, y0: b.y, x1: b.x + b.width, y1: b.y + b.height })
+    if has_clip {
+        reg = wlood.util.region.intersect(reg, clip)
+    }
+    let bw = b.width.to_f64()
+    let bh = b.height.to_f64()
+    for q in reg.rects.view_of() {
+        let x1 = (q.x0 - b.x).to_f64() / bw
+        let y1 = (q.y0 - b.y).to_f64() / bh
+        let x2 = (q.x1 - b.x).to_f64() / bw
+        let y2 = (q.y1 - b.y).to_f64() / bh
+        for v in [x1, y1, x2, y1, x1, y2, x2, y1, x2, y2, x1, y2] {
+            verts.push(v.to_f32())
+        }
+    }
+    verts
+}
+
+/// set_proj_matrix: translate(box) * scale(box) premultiplied by proj.
+pub fn proj_matrix_for(b: wlood.util.box.Box, proj: [f64]) -> Vec<f32> {
+    let m = wlood.util.matrix.translate(wlood.util.matrix.identity().view_of(), b.x.to_f64(), b.y.to_f64())
+    m = wlood.util.matrix.scale(m.view_of(), b.width.to_f64(), b.height.to_f64())
+    to_f32s(wlood.util.matrix.multiply(proj, m.view_of()).view_of())
+}
+
+/// set_tex_matrix: translate(src xy) * scale(src wh) * translate(.5)
+/// * transform(inverted when the 90-bit is set) * translate(-.5).
+pub fn tex_matrix_for(trans: i64, src_norm: wlood.util.box.FBox) -> Vec<f32> {
+    let m = wlood.util.matrix.translate(wlood.util.matrix.identity().view_of(), src_norm.x, src_norm.y)
+    m = wlood.util.matrix.scale(m.view_of(), src_norm.width, src_norm.height)
+    m = wlood.util.matrix.translate(m.view_of(), 0.5, 0.5)
+    let t = if trans & 1 != 0 { wlood.util.transform.invert(trans) } else { trans }
+    m = wlood.util.matrix.transform(m.view_of(), t)
+    m = wlood.util.matrix.translate(m.view_of(), -0.5, -0.5)
+    to_f32s(m.view_of())
+}
+
+/// setup_blending choice for textures: opaque + alpha==1 forces NONE.
+pub fn texture_blend_mode(has_alpha: bool, alpha: f64, mode: i64) -> i64 {
+    if !has_alpha && alpha == 1.0 {
+        return wlood.render.pass.BLEND_NONE
+    }
+    mode
+}
+
+fn setup_blending(mode: i64) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if mode == wlood.render.pass.BLEND_PREMULTIPLIED {
+        wlood.util.egl.EglShim.gles_enable(wlood.util.egl.GL_BLEND)
+    } else {
+        wlood.util.egl.EglShim.gles_disable(wlood.util.egl.GL_BLEND)
+    }
+}
+
+/// C `render()` draw loop with MAX_QUADS batching.
+fn draw_quads(verts: Vec<f32>, attrib: i32) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if verts.len() == 0 {
+        return
+    }
+    wlood.util.egl.EglShim.gles_enable_attrib(attrib)
+    let done = 0u64
+    let per_batch = (MAX_QUADS * 6 * 2).to_u64()
+    while done < verts.len() {
+        let end = if done + per_batch < verts.len() { done + per_batch } else { verts.len() }
+        let batch: Vec<f32> = std.Vec.new()
+        let i = done
+        while i < end {
+            batch.push(verts[i])
+            i = i + 1
+        }
+        wlood.util.egl.EglShim.gles_vertex_attrib_pointer(attrib, batch.view_of())
+        wlood.util.egl.EglShim.gles_draw_arrays(wlood.util.egl.GL_TRIANGLES, 0, (batch.len() / 2).to_i32())
+        done = end
+    }
+    wlood.util.egl.EglShim.gles_disable_attrib(attrib)
+}
+
+/// begin_gles2_buffer_pass: GPU-reset check, FBO bind, viewport,
+/// blend func, projection matrix. Makes the EGL context current
+/// and stores the previous context for submit (like the C caller).
+pub fn begin_pass(r: wlood.render.gles2.renderer.Gles2Renderer, mut gb: wlood.render.gles2.renderer.GlesBuffer) -> (bool, GlesPass) needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    let empty = GlesPass {
+        buffer_id: gb.buffer_id, width: gb.width, height: gb.height, fbo: 0,
+        projection: std.Vec.new(), prev: wlood.render.egl.empty_saved(),
+        quad: r.shaders.quad, tex_rgba: r.shaders.tex_rgba, tex_rgbx: r.shaders.tex_rgbx, tex_ext: r.shaders.tex_ext,
+        has_signal_timeline: false, signal_point: 0, submitted: false, timer_present: false,
+    }
+    if wlood.util.egl.EglShim.gles_graphics_reset_status() != wlood.util.egl.GL_NO_ERROR {
+        // note: status is only meaningful with a current context;
+        // create_with_egl leaves none current, callers that need the
+        // reset check make current first (begin_pass_current below)
+    }
+    let (mok, saved) = wlood.render.egl.make_current(r.egl)
+    if !mok {
+        return (false, empty)
+    }
+    if wlood.util.egl.EglShim.gles_graphics_reset_status() != wlood.util.egl.GL_NO_ERROR {
+        let _rc = wlood.render.egl.restore_context(saved)
+        return (false, empty)
+    }
+    let fbo = wlood.render.gles2.renderer.buffer_get_fbo(mut gb)
+    if fbo == 0 {
+        let _rc = wlood.render.egl.restore_context(saved)
+        return (false, empty)
+    }
+    wlood.util.egl.EglShim.gles_bind_framebuffer(wlood.util.egl.GL_FRAMEBUFFER, fbo)
+    wlood.util.egl.EglShim.gles_viewport(0, 0, gb.width.to_i32(), gb.height.to_i32())
+    wlood.util.egl.EglShim.gles_blend_func(wlood.util.egl.GL_ONE, wlood.util.egl.GL_ONE_MINUS_SRC_ALPHA)
+    wlood.util.egl.EglShim.gles_disable(wlood.util.egl.GL_SCISSOR_TEST)
+    (true, GlesPass {
+        buffer_id: gb.buffer_id, width: gb.width, height: gb.height, fbo,
+        projection: wlood.util.matrix.projection(gb.width, gb.height),
+        prev: saved,
+        quad: r.shaders.quad, tex_rgba: r.shaders.tex_rgba, tex_rgbx: r.shaders.tex_rgbx, tex_ext: r.shaders.tex_ext,
+        has_signal_timeline: false, signal_point: 0, submitted: false, timer_present: false,
+    })
+}
+
+/// render_pass_add_texture. wait_timeline is not waited on here
+/// (recorded in opts; see header note) — sync waits need a
+/// timeline object the value-style options only carry as ids.
+pub fn add_texture(mut pass: GlesPass, tex: wlood.render.gles2.texture.GlesTexture, opts: wlood.render.pass.TextureOptions) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if pass.submitted {
+        return false
+    }
+    let shader = if tex.target == wlood.util.egl.GL_TEXTURE_EXTERNAL_OES {
+        pass.tex_ext
+    } else if tex.has_alpha {
+        pass.tex_rgba
+    } else {
+        pass.tex_rgbx
+    }
+    if shader.program == 0 {
+        return false
+    }
+    let src = wlood.render.pass.texture_get_src_box(opts)
+    let dst = wlood.render.pass.texture_get_dst_box(opts)
+    let alpha = wlood.render.pass.texture_get_alpha(opts)
+    let tw = opts.texture.width.to_f64()
+    let th = opts.texture.height.to_f64()
+    if tw == 0.0 || th == 0.0 {
+        return false
+    }
+    let src_norm = wlood.util.box.FBox { x: src.x / tw, y: src.y / th, width: src.width / tw, height: src.height / th }
+    setup_blending(texture_blend_mode(tex.has_alpha, alpha, opts.blend_mode))
+    wlood.util.egl.EglShim.gles_use_program(shader.program)
+    wlood.util.egl.EglShim.gles_active_texture(wlood.util.egl.GL_TEXTURE0)
+    wlood.util.egl.EglShim.gles_bind_texture(tex.target, tex.tex)
+    let filt = if opts.filter_mode == wlood.render.pass.FILTER_NEAREST {
+        wlood.util.egl.GL_NEAREST
+    } else {
+        wlood.util.egl.GL_LINEAR
+    }
+    wlood.util.egl.EglShim.gles_tex_parameteri(tex.target, wlood.util.egl.GL_TEXTURE_MIN_FILTER, filt)
+    wlood.util.egl.EglShim.gles_tex_parameteri(tex.target, wlood.util.egl.GL_TEXTURE_MAG_FILTER, filt)
+    wlood.util.egl.EglShim.gles_uniform1i(shader.tex, 0)
+    wlood.util.egl.EglShim.gles_uniform1f(shader.alpha, alpha)
+    let pm = proj_matrix_for(dst, pass.projection.view_of())
+    wlood.util.egl.EglShim.gles_uniform_matrix3fv(shader.proj, pm.view_of())
+    let tm = tex_matrix_for(opts.transform, src_norm)
+    wlood.util.egl.EglShim.gles_uniform_matrix3fv(shader.tex_proj, tm.view_of())
+    let verts = quad_vertices(dst, opts.has_clip, opts.clip)
+    draw_quads(verts, shader.pos_attrib)
+    wlood.util.egl.EglShim.gles_bind_texture(tex.target, 0)
+    true
+}
+
+/// render_pass_add_rect: full-buffer opaque unclipped rects take
+/// the glClear fast path, everything else draws the quad shader.
+pub fn add_rect(mut pass: GlesPass, opts: wlood.render.pass.RectOptions) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if pass.submitted {
+        return false
+    }
+    let b = wlood.render.pass.rect_get_box(opts, pass.width, pass.height)
+    let blend_mode = if opts.color.a == 1.0 { wlood.render.pass.BLEND_NONE } else { opts.blend_mode }
+    if blend_mode == wlood.render.pass.BLEND_NONE && !opts.has_clip &&
+        b.x == 0 && b.y == 0 && b.width == pass.width && b.height == pass.height {
+        wlood.util.egl.EglShim.gles_clear_color(opts.color.r, opts.color.g, opts.color.b, opts.color.a)
+        wlood.util.egl.EglShim.gles_clear(wlood.util.egl.GL_COLOR_BUFFER_BIT)
+        return true
+    }
+    setup_blending(blend_mode)
+    wlood.util.egl.EglShim.gles_use_program(pass.quad.program)
+    let pm = proj_matrix_for(b, pass.projection.view_of())
+    wlood.util.egl.EglShim.gles_uniform_matrix3fv(pass.quad.proj, pm.view_of())
+    wlood.util.egl.EglShim.gles_uniform4f(pass.quad.color, opts.color.r, opts.color.g, opts.color.b, opts.color.a)
+    let verts = quad_vertices(b, opts.has_clip, opts.clip)
+    draw_quads(verts, pass.quad.pos_attrib)
+    true
+}
+
+/// render_pass_submit: flush (or timeline signal in C), unbind FBO,
+/// restore previous context.
+pub fn submit(mut pass: GlesPass) -> bool needs { wlood.util.egl.EglShim, std.mem.Arena } {
+    if pass.submitted {
+        return false
+    }
+    pass.submitted = true
+    wlood.util.egl.EglShim.gles_flush()
+    wlood.util.egl.EglShim.gles_bind_framebuffer(wlood.util.egl.GL_FRAMEBUFFER, 0)
+    let _rc = wlood.render.egl.restore_context(pass.prev)
+    true
+}
+
+test "gles2 pass: quad vertices, clip intersection, matrices" {
+    let b = wlood.util.box.Box { x: 10, y: 20, width: 100, height: 50 }
+    let clip = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 10, y0: 20, x1: 60, y1: 45 })
+    let verts = quad_vertices(b, true, clip)
+    // one clipped rect -> 6 verts -> 12 floats, normalized: x2=(60-10)/100=0.5, y2=(45-20)/50=0.5
+    assert verts.len() == 12
+    assert verts[0] == 0.0 && verts[1] == 0.0
+    assert verts[2] > 0.49 && verts[2] < 0.51
+    assert verts[3] == 0.0 && verts[5] > 0.49 && verts[5] < 0.51
+    let full = quad_vertices(b, false, wlood.util.region.new_region())
+    assert full.len() == 12 && full[8] == 1.0 && full[9] == 1.0
+    // empty clip draws nothing
+    assert quad_vertices(b, true, wlood.util.region.new_region()).len() == 0
+    // proj matrix for full box at origin is the projection itself
+    let proj = wlood.util.matrix.projection(100, 50)
+    let pm = proj_matrix_for(wlood.util.box.Box { x: 0, y: 0, width: 100, height: 50 }, proj.view_of())
+    assert pm.len() == 9
+    assert pm[0] > 1.99 && pm[0] < 2.01 && pm[2] == -1.0
+    // tex matrix identity src -> identity-ish (translation part cancels)
+    let tm = tex_matrix_for(0, wlood.util.box.FBox { x: 0.0, y: 0.0, width: 1.0, height: 1.0 })
+    assert tm[0] == 1.0 && tm[4] == 1.0
+    // blend forcing
+    assert texture_blend_mode(false, 1.0, wlood.render.pass.BLEND_PREMULTIPLIED) == wlood.render.pass.BLEND_NONE
+    assert texture_blend_mode(true, 1.0, wlood.render.pass.BLEND_PREMULTIPLIED) == wlood.render.pass.BLEND_PREMULTIPLIED
+    assert texture_blend_mode(false, 0.5, wlood.render.pass.BLEND_PREMULTIPLIED) == wlood.render.pass.BLEND_PREMULTIPLIED
+}

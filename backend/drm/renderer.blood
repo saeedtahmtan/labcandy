@@ -1,0 +1,197 @@
+/// Converted from wlroots `backend/drm/renderer.c`: multi-GPU
+/// (secondary GPU) renderer/surface lifecycle records:
+/// init validation (dmabuf texture support, allocator),
+/// surface reuse/finish, blit size + point sequencing, and
+/// plane render-format picking (ARGB8888 preferred, opaque
+/// substitute, modifier intersection). Real GL/Vulkan
+/// renderer creation lives in render/wlr_renderer ports;
+/// here renderer presence is a record flag.
+namespace wlood.backend.drm.renderer
+
+pub struct DrmRendererRec {
+    pub present: bool,
+    pub has_allocator: bool,
+    pub render_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub texture_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub timeline: bool,
+    pub drm_fd: i32,
+}
+
+pub fn new_renderer_rec() -> DrmRendererRec {
+    DrmRendererRec {
+        present: false, has_allocator: false,
+        render_formats: wlood.render.drm_format_set.new_set(),
+        texture_formats: wlood.render.drm_format_set.new_set(),
+        timeline: false, drm_fd: -1,
+    }
+}
+
+pub struct DrmSurface {
+    pub has_swapchain: bool,
+    pub width: i64,
+    pub height: i64,
+    pub format: u32,
+    pub has_timeline: bool,
+    pub point: u64,
+    pub has_renderer: bool,
+}
+
+pub fn new_surface() -> DrmSurface {
+    DrmSurface { has_swapchain: false, width: 0, height: 0, format: 0, has_timeline: false, point: 0, has_renderer: false }
+}
+
+/// init_drm_renderer validation (C): renderer must exist,
+/// must support dmabuf texture formats, allocator must exist.
+pub fn init_decision(renderer_ok: bool, dmabuf_texture_ok: bool, allocator_ok: bool) -> bool {
+    renderer_ok && dmabuf_texture_ok && allocator_ok
+}
+
+pub fn apply_init(mut r: DrmRendererRec, renderer_ok: bool, dmabuf_texture_ok: bool, allocator_ok: bool, render_formats: wlood.render.drm_format_set.DrmFormatSet, texture_formats: wlood.render.drm_format_set.DrmFormatSet, timeline: bool, drm_fd: i32) -> bool {
+    if !init_decision(renderer_ok, dmabuf_texture_ok, allocator_ok) {
+        r.present = false
+        r.has_allocator = false
+        return false
+    }
+    r.present = true
+    r.has_allocator = true
+    r.render_formats = wlood.render.drm_format_set.set_copy(render_formats)
+    r.texture_formats = wlood.render.drm_format_set.set_copy(texture_formats)
+    r.timeline = timeline
+    r.drm_fd = drm_fd
+    true
+}
+
+pub fn finish_renderer(mut r: DrmRendererRec) {
+    r.present = false
+    r.has_allocator = false
+    r.render_formats = wlood.render.drm_format_set.new_set()
+    r.texture_formats = wlood.render.drm_format_set.new_set()
+}
+
+/// finish_drm_surface.
+pub fn finish_surface(mut s: DrmSurface) {
+    s.has_swapchain = false
+    s.width = 0
+    s.height = 0
+    s.format = 0
+    s.has_timeline = false
+    s.point = 0
+    s.has_renderer = false
+}
+
+/// init_drm_surface (C): reuse when size matches; timeline
+/// only with renderer timeline feature + drm fd.
+pub fn init_surface(mut s: DrmSurface, r: DrmRendererRec, width: i64, height: i64, format: u32, swapchain_ok: bool) -> bool {
+    if s.has_swapchain && s.width == width && s.height == height {
+        return true
+    }
+    finish_surface(mut s)
+    if !swapchain_ok {
+        return false
+    }
+    s.has_swapchain = true
+    s.width = width
+    s.height = height
+    s.format = format
+    if r.timeline && r.drm_fd >= 0 {
+        s.has_timeline = true
+    }
+    s.has_renderer = true
+    true
+}
+
+/// drm_surface_blit sequencing (C): size must match, point
+/// increments per blit; returns new point or -1 sentinel via ok.
+pub fn blit_point(s: DrmSurface, buffer_w: i64, buffer_h: i64) -> (bool, u64) {
+    if s.width != buffer_w || s.height != buffer_h {
+        return (false, s.point)
+    }
+    (true, s.point + 1)
+}
+
+/// drm_plane_pick_render_format (C): ARGB8888 preferred,
+/// opaque substitute if plane lacks it, must exist in both
+/// render and plane sets, modifiers must intersect non-empty.
+pub fn pick_render_format(plane_formats: wlood.render.drm_format_set.DrmFormatSet, render_formats: wlood.render.drm_format_set.DrmFormatSet, render_formats_ok: bool) -> (bool, u32, wlood.render.drm_format_set.DrmFormat) {
+    let empty = wlood.render.drm_format_set.format_init(0)
+    if !render_formats_ok {
+        return (false, 0, empty)
+    }
+    let format = wlood.render.drm_fourcc.ARGB8888
+    let (has_plane_argb, _) = wlood.render.drm_format_set.set_get(plane_formats, format)
+    if !has_plane_argb {
+        format = wlood.render.pixel_format_table.opaque_substitute(format)
+        if format == 0 {
+            return (false, 0, empty)
+        }
+    }
+    let (has_render, render_fmt) = wlood.render.drm_format_set.set_get(render_formats, format)
+    if !has_render {
+        return (false, format, empty)
+    }
+    let (has_plane, plane_fmt) = wlood.render.drm_format_set.set_get(plane_formats, format)
+    if !has_plane {
+        return (false, format, empty)
+    }
+    let inter = wlood.render.drm_format_set.format_intersect(plane_fmt, render_fmt)
+    if inter.modifiers.len() == 0 {
+        return (false, format, empty)
+    }
+    (true, format, inter)
+}
+
+test "renderer: init decision, surface reuse/timeline, blit point, format pick" {
+    let r = new_renderer_rec()
+    assert !init_decision(false, true, true)
+    assert !init_decision(true, false, true)
+    assert !init_decision(true, true, false)
+    assert init_decision(true, true, true)
+    let render_set = wlood.render.drm_format_set.new_set()
+    wlood.render.drm_format_set.set_add(mut render_set, wlood.render.drm_fourcc.ARGB8888, 0)
+    wlood.render.drm_format_set.set_add(mut render_set, wlood.render.drm_fourcc.XRGB8888, 0)
+    let ok = apply_init(mut r, true, true, true, render_set.clone(), render_set.clone(), true, 7)
+    assert ok && r.present && r.has_allocator && r.timeline && r.drm_fd == 7
+    finish_renderer(mut r)
+    assert !r.present && !r.has_allocator
+    // surface init + reuse
+    r.present = true
+    r.timeline = true
+    r.drm_fd = 7
+    let s = new_surface()
+    assert init_surface(mut s, r, 800, 600, wlood.render.drm_fourcc.XRGB8888, true)
+    assert s.has_swapchain && s.has_timeline && s.has_renderer && s.width == 800
+    let pt = s.point
+    assert init_surface(mut s, r, 800, 600, wlood.render.drm_fourcc.ARGB8888, true)
+    assert s.point == pt && s.format == wlood.render.drm_fourcc.XRGB8888
+    assert !init_surface(mut s, r, 1024, 768, wlood.render.drm_fourcc.XRGB8888, false)
+    assert !s.has_swapchain
+    // no timeline without fd
+    init_surface(mut s, r, 800, 600, wlood.render.drm_fourcc.XRGB8888, true)
+    r.drm_fd = -1
+    r.timeline = false
+    finish_surface(mut s)
+    init_surface(mut s, r, 800, 600, wlood.render.drm_fourcc.XRGB8888, true)
+    assert s.has_swapchain && !s.has_timeline
+    // blit sequencing
+    let (bok, npt) = blit_point(s, 800, 600)
+    assert bok && npt == s.point + 1
+    let (bok2, _) = blit_point(s, 1024, 768)
+    assert !bok2
+    // format pick: ARGB in both
+    let plane_set = wlood.render.drm_format_set.new_set()
+    wlood.render.drm_format_set.set_add(mut plane_set, wlood.render.drm_fourcc.ARGB8888, 0)
+    let (pok, pfmt, inter) = pick_render_format(plane_set, render_set.clone(), true)
+    assert pok && pfmt == wlood.render.drm_fourcc.ARGB8888 && inter.modifiers.len() == 1
+    // no ARGB in plane -> opaque substitute XRGB8888
+    let plane_set2 = wlood.render.drm_format_set.new_set()
+    wlood.render.drm_format_set.set_add(mut plane_set2, wlood.render.drm_fourcc.XRGB8888, 0)
+    let (pok2, pfmt2, _) = pick_render_format(plane_set2, render_set.clone(), true)
+    assert pok2 && pfmt2 == wlood.render.drm_fourcc.XRGB8888
+    // modifier mismatch -> empty intersection fails
+    let plane_set3 = wlood.render.drm_format_set.new_set()
+    wlood.render.drm_format_set.set_add(mut plane_set3, wlood.render.drm_fourcc.ARGB8888, 12345)
+    let (pok3, _, _) = pick_render_format(plane_set3, render_set.clone(), true)
+    assert !pok3
+    let (pok4, _, _) = pick_render_format(plane_set, render_set.clone(), false)
+    assert !pok4
+}

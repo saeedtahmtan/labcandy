@@ -1,0 +1,91 @@
+/// Converted from wlroots `backend/drm/monitor.c`: the DRM
+/// backend monitor watches the session for newly added DRM
+/// cards and hotplugs a secondary DRM backend into the multi
+/// backend; session destroy, primary-DRM destroy, or multi
+/// destroy tears the monitor down. Listener callbacks become
+/// explicit record-returning handlers (Blood has no stored
+/// closures; callers dispatch by the returned action).
+namespace wlood.backend.drm.monitor
+
+pub const ACTION_NONE: i64 = 0
+pub const ACTION_OPEN_AND_ADD: i64 = 1
+pub const ACTION_DESTROY_MONITOR: i64 = 2
+pub const ACTION_ADD_FAILED: i64 = 3
+
+pub struct Monitor {
+    pub session_seat: str,
+    pub multi_present: bool,
+    pub primary_present: bool,
+    pub destroyed: bool,
+    pub backends_added: u64,
+}
+
+pub fn new_monitor(session_seat: str) -> Monitor {
+    Monitor { session_seat: session_seat.clone(), multi_present: true, primary_present: true, destroyed: false, backends_added: 0 }
+}
+
+/// drm_backend_monitor_destroy.
+pub fn destroy_monitor(mut m: Monitor) {
+    m.destroyed = true
+    m.multi_present = false
+    m.primary_present = false
+}
+
+/// handle_add_drm_card: open-if-KMS the new card, create a
+/// child DRM backend (parented to primary), add to multi,
+/// start it. Failure at any step destroys the child and
+/// reports ADD_FAILED (C logs + wlr_backend_destroy(child)).
+pub fn handle_add_drm_card(mut m: Monitor, path: str, open_kms_ok: bool, create_ok: bool, multi_add_ok: bool, start_ok: bool) -> (i64, str) {
+    if m.destroyed {
+        return (ACTION_NONE, "".clone())
+    }
+    if !open_kms_ok {
+        return (ACTION_ADD_FAILED, path.clone())
+    }
+    if !create_ok {
+        return (ACTION_ADD_FAILED, path.clone())
+    }
+    if !multi_add_ok {
+        return (ACTION_ADD_FAILED, path.clone())
+    }
+    if !start_ok {
+        return (ACTION_ADD_FAILED, path.clone())
+    }
+    m.backends_added = m.backends_added + 1
+    (ACTION_OPEN_AND_ADD, path.clone())
+}
+
+/// handle_session_destroy / handle_primary_drm_destroy /
+/// handle_multi_destroy: all destroy the monitor.
+pub fn handle_destroy(mut m: Monitor, source: i64) -> i64 {
+    // source: 1=session, 2=primary drm, 3=multi.
+    if source >= 1 && source <= 3 && !m.destroyed {
+        destroy_monitor(mut m)
+        return ACTION_DESTROY_MONITOR
+    }
+    ACTION_NONE
+}
+
+test "monitor: add-card pipeline success and each failure step, destroy sources" {
+    let m = new_monitor("seat0".clone())
+    assert m.multi_present && m.primary_present && !m.destroyed
+    let (a1, p1) = handle_add_drm_card(mut m, "/dev/dri/card1".clone(), true, true, true, true)
+    assert a1 == ACTION_OPEN_AND_ADD && p1 == "/dev/dri/card1" && m.backends_added == 1
+    let (a2, _) = handle_add_drm_card(mut m, "/dev/dri/card2".clone(), false, true, true, true)
+    assert a2 == ACTION_ADD_FAILED && m.backends_added == 1
+    let (a3, _) = handle_add_drm_card(mut m, "/dev/dri/card2".clone(), true, false, true, true)
+    assert a3 == ACTION_ADD_FAILED
+    let (a4, _) = handle_add_drm_card(mut m, "/dev/dri/card2".clone(), true, true, false, true)
+    assert a4 == ACTION_ADD_FAILED
+    let (a5, _) = handle_add_drm_card(mut m, "/dev/dri/card2".clone(), true, true, true, false)
+    assert a5 == ACTION_ADD_FAILED && m.backends_added == 1
+    assert handle_destroy(mut m, 1) == ACTION_DESTROY_MONITOR
+    assert m.destroyed && !m.multi_present && !m.primary_present
+    assert handle_destroy(mut m, 2) == ACTION_NONE
+    let (a6, _) = handle_add_drm_card(mut m, "/dev/dri/card3".clone(), true, true, true, true)
+    assert a6 == ACTION_NONE
+    let m2 = new_monitor("seat0".clone())
+    assert handle_destroy(mut m2, 3) == ACTION_DESTROY_MONITOR
+    let m3 = new_monitor("seat0".clone())
+    assert handle_destroy(mut m3, 99) == ACTION_NONE && !m3.destroyed
+}

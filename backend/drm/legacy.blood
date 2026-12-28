@@ -1,0 +1,297 @@
+/// Converted from wlroots `backend/drm/legacy.c`: legacy KMS
+/// path (SetCrtc/page-flip/SetCursor/DPMS property), test
+/// restrictions (no scaling/crop, fb parameter stability),
+/// gamma LUT fill/set. Hardware calls go through the shim;
+/// the commit plan is built as a record first (testable).
+namespace wlood.backend.drm.legacy
+
+pub const DPMS_ON: u64 = 0
+pub const DPMS_OFF: u64 = 3
+
+pub const ST_BUFFER: u64 = 1 << 0
+
+/// legacy_fb_props_match over dmabuf attrs.
+pub fn fb_props_match(a: wlood.types.buffer.buffer.DmabufAttrs, b: wlood.types.buffer.buffer.DmabufAttrs) -> bool {
+    if a.width != b.width || a.height != b.height || a.format != b.format || a.modifier != b.modifier || a.planes.len() != b.planes.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.planes.len() {
+        if a.planes[i].stride != b.planes[i].stride || a.planes[i].offset != b.planes[i].offset {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// legacy_crtc_test: buffer size must equal pending mode,
+/// src box must be the whole buffer, and (non-modeset) fb
+/// parameters must match the previous fb.
+pub fn crtc_test(committed: u64, buffer_w: i64, buffer_h: i64, pending_w: i64, pending_h: i64, src_x: f64, src_y: f64, src_w: f64, src_h: f64, modeset: bool, has_prev_fb: bool, prev: wlood.types.buffer.buffer.DmabufAttrs, pending: wlood.types.buffer.buffer.DmabufAttrs) -> bool {
+    if (committed & ST_BUFFER) != 0 {
+        if buffer_w != pending_w || buffer_h != pending_h {
+            return false
+        }
+        if src_x != 0.0 || src_y != 0.0 || src_w != buffer_w.to_f64() || src_h != buffer_h.to_f64() {
+            return false
+        }
+        if !modeset && has_prev_fb {
+            if !fb_props_match(prev, pending) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// fill_empty_gamma_table: linear ramp 0..0xffff (C divides by
+/// size-1; size 1 would div-zero in C assert path -> all zero).
+pub fn fill_empty_gamma(size: u64) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < size {
+        let v = if size <= 1 { 0 } else { (65535u64 * i / (size - 1)).to_u32() }
+        out.push(v)
+        i = i + 1
+    }
+    out
+}
+
+/// Split a 3x1D LUT (r,g,b concatenated) into channels.
+pub fn gamma_channels(lut: Vec<u32>, size: u64) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let r: Vec<u32> = std.Vec.new()
+    let g: Vec<u32> = std.Vec.new()
+    let b: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < size {
+        if i < lut.len() {
+            r.push(lut[i])
+        }
+        if i + size < lut.len() {
+            g.push(lut[i + size])
+        }
+        if i + 2 * size < lut.len() {
+            b.push(lut[i + 2 * size])
+        }
+        i = i + 1
+    }
+    (r, g, b)
+}
+
+/// Legacy commit plan (record form of legacy_crtc_commit).
+pub struct LegacyPlan {
+    pub do_modeset: bool,
+    pub dpms: u64,
+    pub fb_id: u32,
+    pub connector_id: u32,
+    pub crtc_id: u32,
+    pub vrr_enabled: bool,
+    pub page_flip: bool,
+    pub cursor_visible: bool,
+    pub cursor_fb_handle: u32,
+    pub cursor_w: i64,
+    pub cursor_h: i64,
+    pub cursor_x: i64,
+    pub cursor_y: i64,
+}
+
+pub fn plan_commit(st: wlood.backend.drm.atomic.ConnectorState, modeset: bool, page_flip_event: bool) -> LegacyPlan {
+    LegacyPlan {
+        do_modeset: modeset,
+        dpms: if st.active { DPMS_ON } else { DPMS_OFF },
+        fb_id: if st.active { st.primary_fb_id } else { 0 },
+        connector_id: st.connector_id,
+        crtc_id: st.crtc_id,
+        vrr_enabled: st.vrr_enabled,
+        page_flip: st.active && page_flip_event,
+        cursor_visible: st.active && st.cursor_visible,
+        cursor_fb_handle: st.cursor_fb_id,
+        cursor_w: st.cursor_w,
+        cursor_h: st.cursor_h,
+        cursor_x: st.cursor_x,
+        cursor_y: st.cursor_y,
+    }
+}
+
+/// legacy_commit test-only short-circuit (C returns true
+/// after tests when test_only).
+pub fn commit_record(states_ok: Vec<bool>, test_only: bool) -> bool {
+    let i = 0u64
+    while i < states_ok.len() {
+        if !states_ok[i] {
+            return false
+        }
+        i = i + 1
+    }
+    if test_only {
+        return true
+    }
+    true
+}
+
+/// Hardware: SetCrtc modeset (+DPMS property), cursor
+/// set/move via fb handle lookup, page flip. Gated fd>=0.
+pub fn apply_hardware(fd: i32, plan: LegacyPlan, dpms_prop: u32, has_mode: bool, mode_packed: Vec<i64>, vrr_prop: u32, crtc_prop_type: u32) -> bool needs { wlood.util.drm.DrmShim } {
+    if fd < 0 {
+        return false
+    }
+    if plan.do_modeset {
+        if dpms_prop != 0 {
+            let rc = wlood.util.drm.DrmShim.drm_connector_set_property(fd, plan.connector_id, dpms_prop, plan.dpms)
+            if rc != 0 {
+                return false
+            }
+        }
+        let conns: Vec<u32> = std.Vec.new()
+        if plan.fb_id != 0 || plan.dpms == DPMS_ON {
+            conns.push(plan.connector_id)
+        }
+        let mode_arg: Vec<i64> = if has_mode { mode_packed.clone() } else { mode_packed.clone() }
+        let mp: Vec<i64> = std.Vec.new()
+        let i = 0u64
+        while i < mode_arg.len() {
+            mp.push(mode_arg[i])
+            i = i + 1
+        }
+        while mp.len() < 12 {
+            mp.push(0)
+        }
+        let nconns = conns.len().to_i32()
+        let rc = wlood.util.drm.DrmShim.drm_set_crtc(fd, plan.crtc_id, plan.fb_id, 0, 0, mut conns.view_of_mut(), nconns, mut mp.view_of_mut(), if has_mode { 1 } else { 0 })
+        if rc != 0 {
+            return false
+        }
+    }
+    if vrr_prop != 0 {
+        let rc = wlood.util.drm.DrmShim.drm_object_set_property(fd, plan.crtc_id, crtc_prop_type, vrr_prop, if plan.vrr_enabled { 1 } else { 0 })
+        if rc != 0 {
+            return false
+        }
+    }
+    if plan.cursor_visible {
+        let out: Vec<u64> = std.Vec.new()
+        out.push(0)
+        out.push(0)
+        out.push(0)
+        out.push(0)
+        let rc0 = wlood.util.drm.DrmShim.drm_get_fb_handle(fd, plan.cursor_fb_handle, mut out.view_of_mut())
+        if rc0 != 0 {
+            return false
+        }
+        let handle = out[0].to_u32()
+        let rc = wlood.util.drm.DrmShim.drm_set_cursor(fd, plan.crtc_id, handle, out[1].to_u32(), out[2].to_u32())
+        let _closed = wlood.util.drm.DrmShim.drm_close_handle(fd, handle)
+        if rc != 0 {
+            return false
+        }
+        let rc2 = wlood.util.drm.DrmShim.drm_move_cursor(fd, plan.crtc_id, plan.cursor_x.to_i32(), plan.cursor_y.to_i32())
+        if rc2 != 0 {
+            return false
+        }
+    } else {
+        let rc = wlood.util.drm.DrmShim.drm_set_cursor(fd, plan.crtc_id, 0, 0, 0)
+        if rc != 0 {
+            return false
+        }
+    }
+    if plan.page_flip {
+        let rc = wlood.util.drm.DrmShim.drm_page_flip(fd, plan.crtc_id, plan.fb_id, 1, 0)
+        if rc != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// drm_legacy_crtc_set_gamma hardware path: empty size uses
+/// the linear table sized by legacy_gamma_size.
+pub fn set_gamma_hardware(fd: i32, crtc_id: u32, legacy_gamma_size: u64, lut: Vec<u32>) -> bool needs { wlood.util.drm.DrmShim } {
+    if fd < 0 {
+        return false
+    }
+    let size = lut.len()
+    let table = if size == 0 {
+        size = legacy_gamma_size
+        fill_empty_gamma(size)
+    } else {
+        lut.clone()
+    }
+    if size == 0 {
+        return false
+    }
+    let (r, g, b) = gamma_channels(table, size)
+    // Shim takes u16 slices; values are already clamped by construction.
+    let rr: Vec<u16> = std.Vec.new()
+    let gg: Vec<u16> = std.Vec.new()
+    let bb: Vec<u16> = std.Vec.new()
+    let i = 0u64
+    while i < size {
+        rr.push(if i < r.len() { r[i].to_u16() } else { 0 })
+        gg.push(if i < g.len() { g[i].to_u16() } else { 0 })
+        bb.push(if i < b.len() { b[i].to_u16() } else { 0 })
+        i = i + 1
+    }
+    let rc = wlood.util.drm.DrmShim.drm_crtc_set_gamma(fd, crtc_id, size.to_i32(), mut rr.view_of_mut(), mut gg.view_of_mut(), mut bb.view_of_mut())
+    rc == 0
+}
+
+fn dmabuf(w: i64, h: i64, fmt: u32, stride: u64) -> wlood.types.buffer.buffer.DmabufAttrs {
+    let planes: Vec<wlood.types.buffer.buffer.DmabufPlane> = std.Vec.new()
+    planes.push(wlood.types.buffer.buffer.DmabufPlane { fd: 1, offset: 0, stride })
+    wlood.types.buffer.buffer.DmabufAttrs { width: w, height: h, format: fmt, modifier: 0, planes }
+}
+
+test "legacy: fb match, crtc test rules, gamma table, plan" {
+    provide { wlood.util.drm.DrmShim } {
+        let a = dmabuf(1920, 1080, wlood.render.drm_fourcc.XRGB8888, 7680)
+        let b = dmabuf(1920, 1080, wlood.render.drm_fourcc.XRGB8888, 7680)
+        assert fb_props_match(a, b)
+        let c = dmabuf(1920, 1080, wlood.render.drm_fourcc.XRGB8888, 4096)
+        assert !fb_props_match(a, c)
+        let d = dmabuf(1280, 720, wlood.render.drm_fourcc.XRGB8888, 7680)
+        assert !fb_props_match(a, d)
+        // size mismatch rejected
+        assert !crtc_test(ST_BUFFER, 1280, 720, 1920, 1080, 0.0, 0.0, 1280.0, 720.0, false, false, a, a)
+        // crop rejected
+        assert !crtc_test(ST_BUFFER, 1920, 1080, 1920, 1080, 10.0, 0.0, 1920.0, 1080.0, false, false, a, a)
+        // fb param change rejected non-modeset, allowed modeset
+        assert !crtc_test(ST_BUFFER, 1920, 1080, 1920, 1080, 0.0, 0.0, 1920.0, 1080.0, false, true, a, c)
+        assert crtc_test(ST_BUFFER, 1920, 1080, 1920, 1080, 0.0, 0.0, 1920.0, 1080.0, true, true, a, c)
+        assert crtc_test(ST_BUFFER, 1920, 1080, 1920, 1080, 0.0, 0.0, 1920.0, 1080.0, false, true, a, b)
+        assert crtc_test(0, 0, 0, 0, 0, 99.0, 99.0, 1.0, 1.0, false, false, a, c)
+        // gamma ramp
+        let ramp = fill_empty_gamma(3)
+        assert ramp.len() == 3 && ramp[0] == 0 && ramp[1] == 32767 && ramp[2] == 65535
+        let empty1 = fill_empty_gamma(1)
+        assert empty1.len() == 1 && empty1[0] == 0
+        let lut: Vec<u32> = std.Vec.new()
+        lut.push(1)
+        lut.push(2)
+        lut.push(3)
+        lut.push(4)
+        lut.push(5)
+        lut.push(6)
+        let (r, g, bb) = gamma_channels(lut, 2)
+        assert r[0] == 1 && r[1] == 2 && g[0] == 3 && g[1] == 4 && bb[0] == 5 && bb[1] == 6
+        // plan: active -> DPMS on + page flip; inactive -> off, no flip
+        let st = wlood.backend.drm.atomic.new_connector_state()
+        st.active = true
+        st.primary_fb_id = 42
+        st.connector_id = 7
+        st.crtc_id = 8
+        let plan = plan_commit(st, true, true)
+        assert plan.do_modeset && plan.dpms == DPMS_ON && plan.fb_id == 42 && plan.page_flip
+        let st2 = wlood.backend.drm.atomic.new_connector_state()
+        let plan2 = plan_commit(st2, true, true)
+        assert plan2.dpms == DPMS_OFF && plan2.fb_id == 0 && !plan2.page_flip && !plan2.cursor_visible
+        let oks: Vec<bool> = std.Vec.new()
+        oks.push(true)
+        oks.push(true)
+        assert commit_record(oks.clone(), true)
+        let oks2: Vec<bool> = std.Vec.new()
+        oks2.push(true)
+        oks2.push(false)
+        assert !commit_record(oks2, false)
+    }
+}

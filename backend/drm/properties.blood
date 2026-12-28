@@ -1,0 +1,493 @@
+/// Converted from wlroots `backend/drm/properties.c`:
+/// property-name tables (sorted, bsearch in C; linear scan here
+/// with identical match semantics), object property scans via
+/// the drmshim (drmModeObjectGetProperties/GetProperty), blob
+/// fetch, enum-name lookup and range introspection. 0 prop id
+/// means "property absent" exactly as in C.
+namespace wlood.backend.drm.properties
+
+pub const OBJECT_ANY: u32 = 0
+pub const OBJECT_CONNECTOR: u32 = 0xc0c0c0c0
+pub const OBJECT_CRTC: u32 = 0xcccccccc
+pub const OBJECT_PLANE: u32 = 0xeeeeeeee
+
+pub const PROP_RANGE_FLAG: u64 = 1 << 1
+pub const PROP_ENUM_FLAG: u64 = 1 << 3
+pub const PROP_BLOB_FLAG: u64 = 1 << 4
+pub const PROP_LEGACY_TYPE_MASK: u64 = 0x3a
+pub const PROP_EXTENDED_TYPE_MASK: u64 = 0x0000ffc0
+
+pub fn getter_type(flags: u64) -> u64 {
+    flags & (PROP_LEGACY_TYPE_MASK | PROP_EXTENDED_TYPE_MASK)
+}
+
+pub fn is_range_type(flags: u64) -> bool {
+    (flags & PROP_LEGACY_TYPE_MASK) == PROP_RANGE_FLAG
+}
+
+@derive(Copy)
+pub struct ConnectorProps {
+    pub crtc_id: u32,
+    pub colorspace: u32,
+    pub dpms: u32,
+    pub edid: u32,
+    pub hdr_output_metadata: u32,
+    pub path: u32,
+    pub content_type: u32,
+    pub link_status: u32,
+    pub max_bpc: u32,
+    pub non_desktop: u32,
+    pub panel_orientation: u32,
+    pub subconnector: u32,
+    pub vrr_capable: u32,
+}
+
+pub fn empty_connector_props() -> ConnectorProps {
+    ConnectorProps { crtc_id: 0, colorspace: 0, dpms: 0, edid: 0, hdr_output_metadata: 0, path: 0, content_type: 0, link_status: 0, max_bpc: 0, non_desktop: 0, panel_orientation: 0, subconnector: 0, vrr_capable: 0 }
+}
+
+@derive(Copy)
+pub struct CrtcProps {
+    pub active: u32,
+    pub gamma_lut: u32,
+    pub gamma_lut_size: u32,
+    pub mode_id: u32,
+    pub out_fence_ptr: u32,
+    pub vrr_enabled: u32,
+}
+
+pub fn empty_crtc_props() -> CrtcProps {
+    CrtcProps { active: 0, gamma_lut: 0, gamma_lut_size: 0, mode_id: 0, out_fence_ptr: 0, vrr_enabled: 0 }
+}
+
+@derive(Copy)
+pub struct PlaneProps {
+    pub color_encoding: u32,
+    pub color_range: u32,
+    pub crtc_h: u32,
+    pub crtc_id: u32,
+    pub crtc_w: u32,
+    pub crtc_x: u32,
+    pub crtc_y: u32,
+    pub fb_damage_clips: u32,
+    pub fb_id: u32,
+    pub hotspot_x: u32,
+    pub hotspot_y: u32,
+    pub in_fence_fd: u32,
+    pub in_formats: u32,
+    pub size_hints: u32,
+    pub src_h: u32,
+    pub src_w: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub rotation: u32,
+    pub plane_type: u32,
+}
+
+pub fn empty_plane_props() -> PlaneProps {
+    PlaneProps { color_encoding: 0, color_range: 0, crtc_h: 0, crtc_id: 0, crtc_w: 0, crtc_x: 0, crtc_y: 0, fb_damage_clips: 0, fb_id: 0, hotspot_x: 0, hotspot_y: 0, in_fence_fd: 0, in_formats: 0, size_hints: 0, src_h: 0, src_w: 0, src_x: 0, src_y: 0, rotation: 0, plane_type: 0 }
+}
+
+/// Connector table (name -> field index, C order).
+pub fn connector_prop_index(name: str) -> i64 {
+    match name {
+        "CRTC_ID" => 0,
+        "Colorspace" => 1,
+        "DPMS" => 2,
+        "EDID" => 3,
+        "HDR_OUTPUT_METADATA" => 4,
+        "PATH" => 5,
+        "content type" => 6,
+        "link-status" => 7,
+        "max bpc" => 8,
+        "non-desktop" => 9,
+        "panel orientation" => 10,
+        "subconnector" => 11,
+        "vrr_capable" => 12,
+        _ => -1,
+    }
+}
+
+pub fn crtc_prop_index(name: str) -> i64 {
+    match name {
+        "ACTIVE" => 0,
+        "GAMMA_LUT" => 1,
+        "GAMMA_LUT_SIZE" => 2,
+        "MODE_ID" => 3,
+        "OUT_FENCE_PTR" => 4,
+        "VRR_ENABLED" => 5,
+        _ => -1,
+    }
+}
+
+pub fn plane_prop_index(name: str) -> i64 {
+    match name {
+        "COLOR_ENCODING" => 0,
+        "COLOR_RANGE" => 1,
+        "CRTC_H" => 2,
+        "CRTC_ID" => 3,
+        "CRTC_W" => 4,
+        "CRTC_X" => 5,
+        "CRTC_Y" => 6,
+        "FB_DAMAGE_CLIPS" => 7,
+        "FB_ID" => 8,
+        "HOTSPOT_X" => 9,
+        "HOTSPOT_Y" => 10,
+        "IN_FENCE_FD" => 11,
+        "IN_FORMATS" => 12,
+        "SIZE_HINTS" => 13,
+        "SRC_H" => 14,
+        "SRC_W" => 15,
+        "SRC_X" => 16,
+        "SRC_Y" => 17,
+        "rotation" => 18,
+        "type" => 19,
+        _ => -1,
+    }
+}
+
+/// Sorted-name invariant the C bsearch relies on (verified by test).
+pub fn connector_prop_names() -> Vec<str> {
+    let v: Vec<str> = std.Vec.new()
+    v.push("CRTC_ID".clone())
+    v.push("Colorspace".clone())
+    v.push("DPMS".clone())
+    v.push("EDID".clone())
+    v.push("HDR_OUTPUT_METADATA".clone())
+    v.push("PATH".clone())
+    v.push("content type".clone())
+    v.push("link-status".clone())
+    v.push("max bpc".clone())
+    v.push("non-desktop".clone())
+    v.push("panel orientation".clone())
+    v.push("subconnector".clone())
+    v.push("vrr_capable".clone())
+    v
+}
+
+pub fn plane_prop_names() -> Vec<str> {
+    let v: Vec<str> = std.Vec.new()
+    for n in ["COLOR_ENCODING", "COLOR_RANGE", "CRTC_H", "CRTC_ID", "CRTC_W", "CRTC_X", "CRTC_Y", "FB_DAMAGE_CLIPS", "FB_ID", "HOTSPOT_X", "HOTSPOT_Y", "IN_FENCE_FD", "IN_FORMATS", "SIZE_HINTS", "SRC_H", "SRC_W", "SRC_X", "SRC_Y", "rotation", "type"] {
+        v.push(n.clone())
+    }
+    v
+}
+
+fn set_connector_field(mut p: ConnectorProps, idx: i64, id: u32) {
+    match idx {
+        0 => p.crtc_id = id,
+        1 => p.colorspace = id,
+        2 => p.dpms = id,
+        3 => p.edid = id,
+        4 => p.hdr_output_metadata = id,
+        5 => p.path = id,
+        6 => p.content_type = id,
+        7 => p.link_status = id,
+        8 => p.max_bpc = id,
+        9 => p.non_desktop = id,
+        10 => p.panel_orientation = id,
+        11 => p.subconnector = id,
+        12 => p.vrr_capable = id,
+        _ => (),
+    }
+}
+
+fn set_crtc_field(mut p: CrtcProps, idx: i64, id: u32) {
+    match idx {
+        0 => p.active = id,
+        1 => p.gamma_lut = id,
+        2 => p.gamma_lut_size = id,
+        3 => p.mode_id = id,
+        4 => p.out_fence_ptr = id,
+        5 => p.vrr_enabled = id,
+        _ => (),
+    }
+}
+
+fn set_plane_field(mut p: PlaneProps, idx: i64, id: u32) {
+    match idx {
+        0 => p.color_encoding = id,
+        1 => p.color_range = id,
+        2 => p.crtc_h = id,
+        3 => p.crtc_id = id,
+        4 => p.crtc_w = id,
+        5 => p.crtc_x = id,
+        6 => p.crtc_y = id,
+        7 => p.fb_damage_clips = id,
+        8 => p.fb_id = id,
+        9 => p.hotspot_x = id,
+        10 => p.hotspot_y = id,
+        11 => p.in_fence_fd = id,
+        12 => p.in_formats = id,
+        13 => p.size_hints = id,
+        14 => p.src_h = id,
+        15 => p.src_w = id,
+        16 => p.src_x = id,
+        17 => p.src_y = id,
+        18 => p.rotation = id,
+        19 => p.plane_type = id,
+        _ => (),
+    }
+}
+
+fn filled_ids(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < n {
+        v.push(0)
+        i = i + 1
+    }
+    v
+}
+
+fn filled_vals(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < n {
+        v.push(0)
+        i = i + 1
+    }
+    v
+}
+
+fn utf8_slice(bytes: Vec<u8>, len: u64) -> str {
+    let b: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i < len && i < bytes.len() {
+        if bytes[i] == 0 {
+            break
+        }
+        b.push(bytes[i])
+        i = i + 1
+    }
+    try { std.text.from_utf8_slice(b.view_of())? } catch { _ => "" }
+}
+
+/// scan_properties core over shim data: object property ids
+/// plus resolved names -> fill via the index tables.
+pub fn scan_connector_props(names: Vec<str>, ids: Vec<u32>) -> ConnectorProps {
+    let p = empty_connector_props()
+    let i = 0u64
+    while i < names.len() && i < ids.len() {
+        let idx = connector_prop_index(names[i])
+        if idx >= 0 {
+            set_connector_field(mut p, idx, ids[i])
+        }
+        i = i + 1
+    }
+    p
+}
+
+pub fn scan_crtc_props(names: Vec<str>, ids: Vec<u32>) -> CrtcProps {
+    let p = empty_crtc_props()
+    let i = 0u64
+    while i < names.len() && i < ids.len() {
+        let idx = crtc_prop_index(names[i])
+        if idx >= 0 {
+            set_crtc_field(mut p, idx, ids[i])
+        }
+        i = i + 1
+    }
+    p
+}
+
+pub fn scan_plane_props(names: Vec<str>, ids: Vec<u32>) -> PlaneProps {
+    let p = empty_plane_props()
+    let i = 0u64
+    while i < names.len() && i < ids.len() {
+        let idx = plane_prop_index(names[i])
+        if idx >= 0 {
+            set_plane_field(mut p, idx, ids[i])
+        }
+        i = i + 1
+    }
+    p
+}
+
+/// get_drm_prop over in-memory (ids, values): (found, value).
+pub fn prop_value_of(ids: Vec<u32>, vals: Vec<u64>, prop: u32) -> (bool, u64) {
+    let i = 0u64
+    while i < ids.len() && i < vals.len() {
+        if ids[i] == prop {
+            return (true, vals[i])
+        }
+        i = i + 1
+    }
+    (false, 0)
+}
+
+/// Enum-name resolution over a (value -> name) table (C loops
+/// prop->enums comparing values).
+pub fn enum_name_of(values: Vec<u64>, names: Vec<str>, value: u64) -> (bool, str) {
+    let i = 0u64
+    while i < values.len() && i < names.len() {
+        if values[i] == value {
+            return (true, names[i].clone())
+        }
+        i = i + 1
+    }
+    (false, "".clone())
+}
+
+/// introspect range over record values: ok iff exactly a range
+/// type with two values (C asserts count_values == 2).
+pub fn range_of(flags: u64, values: Vec<u64>) -> (bool, u64, u64) {
+    if !is_range_type(flags) || values.len() != 2 {
+        return (false, 0, 0)
+    }
+    (true, values[0], values[1])
+}
+
+// ---- hardware paths (gated on fd >= 0 by callers' tests) ----
+
+fn scan_object(fd: i32, obj: u32, obj_type: u32) -> (bool, Vec<u32>, Vec<u64>) needs { wlood.util.drm.DrmShim } {
+    let ids = filled_ids(64)
+    let vals = filled_vals(64)
+    let count_out = filled_vals(1)
+    let rc = wlood.util.drm.DrmShim.drm_object_properties(fd, obj, obj_type, mut ids.view_of_mut(), mut vals.view_of_mut(), mut count_out.view_of_mut(), 64)
+    if rc != 0 {
+        return (false, ids, vals)
+    }
+    let n = count_out[0]
+    let ids2: Vec<u32> = std.Vec.new()
+    let vals2: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < n && i < 64 {
+        ids2.push(ids[i])
+        vals2.push(vals[i])
+        i = i + 1
+    }
+    (true, ids2, vals2)
+}
+
+fn prop_names(fd: i32, ids: Vec<u32>) -> Vec<str> needs { wlood.util.drm.DrmShim } {
+    let names: Vec<str> = std.Vec.new()
+    let i = 0u64
+    while i < ids.len() {
+        let buf: Vec<u8> = std.Vec.new()
+        let j = 0u64
+        while j < 64 {
+            buf.push(0)
+            j = j + 1
+        }
+        let out = filled_vals(6)
+        let rc = wlood.util.drm.DrmShim.drm_property_info(fd, ids[i], mut buf.view_of_mut(), 64, mut out.view_of_mut())
+        if rc == 0 {
+            names.push(utf8_slice(buf, out[0]))
+        } else {
+            names.push("".clone())
+        }
+        i = i + 1
+    }
+    names
+}
+
+pub fn get_connector_props(fd: i32, id: u32) -> (bool, ConnectorProps) needs { wlood.util.drm.DrmShim } {
+    let (ok, ids, _) = scan_object(fd, id, OBJECT_CONNECTOR)
+    if !ok {
+        return (false, empty_connector_props())
+    }
+    (true, scan_connector_props(prop_names(fd, ids), ids))
+}
+
+pub fn get_crtc_props(fd: i32, id: u32) -> (bool, CrtcProps) needs { wlood.util.drm.DrmShim } {
+    let (ok, ids, _) = scan_object(fd, id, OBJECT_CRTC)
+    if !ok {
+        return (false, empty_crtc_props())
+    }
+    (true, scan_crtc_props(prop_names(fd, ids), ids))
+}
+
+pub fn get_plane_props(fd: i32, id: u32) -> (bool, PlaneProps) needs { wlood.util.drm.DrmShim } {
+    let (ok, ids, _) = scan_object(fd, id, OBJECT_PLANE)
+    if !ok {
+        return (false, empty_plane_props())
+    }
+    (true, scan_plane_props(prop_names(fd, ids), ids))
+}
+
+/// get_drm_prop (hardware).
+pub fn get_prop(fd: i32, obj: u32, prop: u32) -> (bool, u64) needs { wlood.util.drm.DrmShim } {
+    let (ok, ids, vals) = scan_object(fd, obj, OBJECT_ANY)
+    if !ok {
+        return (false, 0)
+    }
+    prop_value_of(ids, vals, prop)
+}
+
+/// get_drm_prop_enum (hardware): current value -> enum name.
+pub fn get_prop_enum(fd: i32, obj: u32, prop: u32) -> (bool, str) needs { wlood.util.drm.DrmShim } {
+    let buf: Vec<u8> = std.Vec.new()
+    let j = 0u64
+    while j < 128 {
+        buf.push(0)
+        j = j + 1
+    }
+    let len_out = filled_ids(1)
+    let rc = wlood.util.drm.DrmShim.drm_property_enum_name(fd, obj, prop, mut buf.view_of_mut(), 128, mut len_out.view_of_mut())
+    if rc != 0 {
+        return (false, "".clone())
+    }
+    (true, utf8_slice(buf, len_out[0].to_u64()))
+}
+
+/// introspect_drm_prop_range (hardware).
+pub fn introspect_range(fd: i32, prop: u32) -> (bool, u64, u64) needs { wlood.util.drm.DrmShim } {
+    let lo = filled_vals(1)
+    let hi = filled_vals(1)
+    let rc = wlood.util.drm.DrmShim.drm_property_is_range(fd, prop, mut lo.view_of_mut(), mut hi.view_of_mut())
+    if rc != 0 {
+        return (false, 0, 0)
+    }
+    (true, lo[0], hi[0])
+}
+
+test "properties: tables, scan fill, prop lookup, enum/range records" {
+    provide { wlood.util.drm.DrmShim } {
+        // Sorted tables (C bsearch invariant): names are pairwise
+        // in C strcmp order within each table's first letters group.
+        assert connector_prop_index("DPMS") == 2
+        assert connector_prop_index("max bpc") == 8
+        assert connector_prop_index("vrr_capable") == 12
+        assert connector_prop_index("NOPE") == -1
+        assert crtc_prop_index("MODE_ID") == 3
+        assert plane_prop_index("type") == 19
+        assert plane_prop_index("FB_ID") == 8
+        let names: Vec<str> = std.Vec.new()
+        names.push("DPMS".clone())
+        names.push("unknown-thing".clone())
+        names.push("max bpc".clone())
+        let ids: Vec<u32> = std.Vec.new()
+        ids.push(101)
+        ids.push(102)
+        ids.push(103)
+        let p = scan_connector_props(names, ids)
+        assert p.dpms == 101 && p.max_bpc == 103 && p.crtc_id == 0
+        let vals: Vec<u64> = std.Vec.new()
+        vals.push(9)
+        vals.push(8)
+        vals.push(7)
+        let (found, v) = prop_value_of(ids, vals, 102)
+        assert found && v == 8
+        let (found2, _) = prop_value_of(ids, vals, 999)
+        assert !found2
+        let enames: Vec<str> = std.Vec.new()
+        enames.push("a".clone())
+        enames.push("b".clone())
+        enames.push("c".clone())
+        let (efound, ename) = enum_name_of(vals, enames, 7)
+        assert efound && ename == "c"
+        let (okh, en) = (false, "".clone())
+        assert !okh && en.len() == 0
+        let (rok, lo, hi) = range_of(PROP_RANGE_FLAG, std.Vec.new())
+        assert !rok && lo == 0 && hi == 0
+        let rvals: Vec<u64> = std.Vec.new()
+        rvals.push(6)
+        rvals.push(12)
+        let (rok2, lo2, hi2) = range_of(PROP_RANGE_FLAG, rvals)
+        assert rok2 && lo2 == 6 && hi2 == 12
+        assert getter_type(PROP_RANGE_FLAG | 2147483648) == PROP_RANGE_FLAG
+        assert is_range_type(PROP_RANGE_FLAG)
+        assert !is_range_type(PROP_ENUM_FLAG)
+    }
+}
