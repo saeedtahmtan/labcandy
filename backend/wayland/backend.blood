@@ -52,6 +52,33 @@ pub struct WaylandBackend {
     pub kb_gen: u32,
     pub output_obj: u32,
     pub ptr_staging: Vec<InputEvent>,
+    pub pool: u32,
+    pub wl_buffer: u32,
+    pub frame_cb: u32,
+    pub frame_pending: bool,
+    pub pool_map: std.SharedReadWriteMap,
+    pub pool_fd: i32,
+    pub pool_w: i64,
+    pub pool_h: i64,
+    pub cursor_surface: u32,
+    pub cursor_buffer: u32,
+    pub cursor_pool: u32,
+    pub cursor_map: std.SharedReadWriteMap,
+    pub cursor_fd: i32,
+    pub cursor_w: i64,
+    pub cursor_h: i64,
+    pub linux_dmabuf_formats: wlood.render.drm_format_set.DrmFormatSet,
+}
+
+pub fn empty_backend_for_test() -> WaylandBackend needs { std.os.Libc } {
+    empty_backend()
+}
+
+pub fn destroy_client(move b: WaylandBackend) needs { std.os.Libc } {
+    let WaylandBackend { fd, pool_map, cursor_map, .. } = move b
+    try { std.SharedReadWriteMap.close(move pool_map)? } catch { _ => {} }
+    try { std.SharedReadWriteMap.close(move cursor_map)? } catch { _ => {} }
+    std.os.close_quiet(move fd)
 }
 
 pub fn alloc_id(mut b: WaylandBackend) -> u32 {
@@ -76,11 +103,16 @@ pub fn flush(mut b: WaylandBackend) needs { wlood.util.fdpass.FdPass } {
     }
 }
 
-fn dummy_fd() -> std.os.Fd needs { std.sys.Fs } {
-    try { std.sys.Fs.open("/dev/null", std.sys.OpenHow.ReadWrite)? } catch { _ => dummy_fd() }
+fn dummy_fd() -> std.os.Fd needs { std.os.Libc } {
+    let raw = try { std.os.Libc.open("/dev/null", 2, 0u32)? } catch { _ => dummy_fd_raw() }
+    std.os.from_raw(raw)
 }
 
-fn empty_backend() -> WaylandBackend needs { std.sys.Fs } {
+fn dummy_fd_raw() -> i32 needs { std.os.Libc } {
+    try { std.os.Libc.open("/dev/null", 2, 0u32)? } catch { _ => dummy_fd_raw() }
+}
+
+fn empty_backend() -> WaylandBackend needs { std.os.Libc } {
     let pfd = dummy_fd()
     WaylandBackend {
         fd: pfd, raw: -1, out: std.Vec.new(), out_fds: std.Vec.new(),
@@ -90,11 +122,16 @@ fn empty_backend() -> WaylandBackend needs { std.sys.Fs } {
         frame_done: false, pending: std.Vec.new(), pending_fds: std.Vec.new(),
         events: std.Vec.new(), refresh_mhz: 60000, shm_formats: std.Vec.new(),
         kb_format: 0, kb_data: std.Vec.new(), kb_gen: 0, output_obj: 0, ptr_staging: std.Vec.new(),
+        pool: 0, wl_buffer: 0, frame_cb: 0, frame_pending: false,
+        pool_map: std.SharedReadWriteMap.empty(), pool_fd: -1, pool_w: 0, pool_h: 0,
+        cursor_surface: 0, cursor_buffer: 0, cursor_pool: 0,
+        cursor_map: std.SharedReadWriteMap.empty(), cursor_fd: -1, cursor_w: 0, cursor_h: 0,
+        linux_dmabuf_formats: wlood.render.drm_format_set.new_set(),
     }
 }
 
 /// wlr_wl_backend_create equivalent: connect + registry roundtrip.
-pub fn connect(socket_path: str) -> (bool, WaylandBackend) needs { std.sys.Unix, std.os.Libc, std.sys.Fs, wlood.util.fdpass.FdPass } {
+pub fn connect(socket_path: str) -> (bool, WaylandBackend) needs { std.sys.Unix, std.os.Libc, wlood.util.fdpass.FdPass } {
     let pfd = dummy_fd()
     let empty = WaylandBackend {
         fd: pfd, raw: -1, out: std.Vec.new(), out_fds: std.Vec.new(),
@@ -104,6 +141,11 @@ pub fn connect(socket_path: str) -> (bool, WaylandBackend) needs { std.sys.Unix,
         frame_done: false, pending: std.Vec.new(), pending_fds: std.Vec.new(),
         events: std.Vec.new(), refresh_mhz: 60000, shm_formats: std.Vec.new(),
         kb_format: 0, kb_data: std.Vec.new(), kb_gen: 0, output_obj: 0, ptr_staging: std.Vec.new(),
+        pool: 0, wl_buffer: 0, frame_cb: 0, frame_pending: false,
+        pool_map: std.SharedReadWriteMap.empty(), pool_fd: -1, pool_w: 0, pool_h: 0,
+        cursor_surface: 0, cursor_buffer: 0, cursor_pool: 0,
+        cursor_map: std.SharedReadWriteMap.empty(), cursor_fd: -1, cursor_w: 0, cursor_h: 0,
+        linux_dmabuf_formats: wlood.render.drm_format_set.new_set(),
     }
     let fd = try { std.sys.Unix.connect(socket_path)? } catch { _ => return (false, empty) }
     let raw = fd.borrow().raw_fd()

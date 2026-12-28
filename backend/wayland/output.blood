@@ -1,0 +1,272 @@
+/// Converted from wlroots `backend/wayland/output.c` (core):
+/// test_buffer format gating, shm import (pool+buffer),
+/// present via attach+damage_buffer+frame callback+commit,
+/// frame wait via event dispatch, cursor set/move.
+/// DMABUF import (zwp_linux_buffer_params) and presentation
+/// feedback land with the dmabuf/presentation protocol files;
+/// output layers (wl_surface layers) are modeled by present
+/// of a single full-surface buffer here.
+namespace wlood.backend.wayland.output
+
+/// test_buffer: dmabuf formats vs shm formats (C output.c).
+pub fn test_buffer(b: wlood.backend.wayland.backend.WaylandBackend, buf: wlood.types.buffer.buffer.Buffer) -> bool {
+    let (has_dmabuf, dmabuf) = wlood.types.buffer.buffer.get_dmabuf(buf)
+    if has_dmabuf {
+        return wlood.render.drm_format_set.set_has(b.linux_dmabuf_formats, dmabuf.format, dmabuf.modifier)
+    }
+    let (has_shm, shm) = wlood.types.buffer.buffer.get_shm(buf)
+    if has_shm {
+        // wlroots adds INVALID modifier for every shm format
+        for f in b.shm_formats.view_of() {
+            if f == shm.format {
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+fn pool_path() -> str needs { std.sys.Host, std.sys.Signals } {
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR")
+    let dir = match runtime {
+        .Some(d) => d.clone(),
+        .None => "/tmp".clone(),
+    }
+    "${dir}/wlood-wl-pool"
+}
+
+/// Create (or recreate at new size) the output shm pool+buffer.
+/// Mirrors import_shm's pool creation for our own framebuffer:
+/// allocate file, mmap, wl_shm.create_pool (fd ancillary),
+/// wl_shm_pool.create_buffer.
+pub fn ensure_pool(mut b: wlood.backend.wayland.backend.WaylandBackend, w: i64, h: i64) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Host, std.sys.Signals, std.sys.Net, std.Unsafe, wlood.util.fdpass.FdPass } {
+    if b.pool != 0 && b.pool_w == w && b.pool_h == h {
+        return true
+    }
+    let size = (w * h * 4).to_u64()
+    let path = pool_path()
+    let file = try { std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWriteCreateTrunc)? } catch { _ => return false }
+    try { std.sys.Fs.truncate(file, size)? } catch { _ => {} }
+    let raw = file.borrow().raw_fd()
+    let map = try { std.sys.mmap_shm_rw_fd(file)? } catch { _ => std.SharedReadWriteMap.empty() }
+    std.os.close_quiet(move file)
+    if b.pool_fd >= 0 {
+        std.os.close_quiet(std.os.from_raw(b.pool_fd))
+    }
+    b.pool_fd = raw
+    let old_map = std.mem.replace(mut b.pool_map, map)
+    try { std.SharedReadWriteMap.close(move old_map)? } catch { _ => {} }
+    b.pool = wlood.backend.wayland.backend.alloc_id(mut b)
+    let at = wlood.backend.wayland.backend.begin_req(mut b, b.shm, 0)
+    wlood.util.wire.push_u32(mut b.out, b.pool)
+    wlood.util.wire.push_i32(mut b.out, size.to_i64().to_i32())
+    wlood.backend.wayland.backend.finish_req(mut b, at, b.shm, 0)
+    b.out_fds.push(raw)
+    wlood.backend.wayland.backend.flush(mut b)
+    b.wl_buffer = wlood.backend.wayland.backend.alloc_id(mut b)
+    let at2 = wlood.backend.wayland.backend.begin_req(mut b, b.pool, 0)
+    wlood.util.wire.push_u32(mut b.out, b.wl_buffer)
+    wlood.util.wire.push_i32(mut b.out, 0)
+    wlood.util.wire.push_i32(mut b.out, w.to_i32())
+    wlood.util.wire.push_i32(mut b.out, h.to_i32())
+    wlood.util.wire.push_i32(mut b.out, (w * 4).to_i32())
+    wlood.util.wire.push_u32(mut b.out, 1) // WL_SHM_FORMAT_XRGB8888
+    wlood.backend.wayland.backend.finish_req(mut b, at2, b.pool, 0)
+    // pool object itself can be destroyed after buffer creation
+    let at3 = wlood.backend.wayland.backend.begin_req(mut b, b.pool, 1)
+    wlood.backend.wayland.backend.finish_req(mut b, at3, b.pool, 1)
+    wlood.backend.wayland.backend.flush(mut b)
+    b.pool_w = w
+    b.pool_h = h
+    true
+}
+
+/// Copy frame texels into the pool mapping (ARGB8888 u32 LE).
+pub fn copy_frame_into_pool(mut b: wlood.backend.wayland.backend.WaylandBackend, pixels: [u32], w: i64, h: i64) {
+    let handle = b.pool_map.handle()
+    let pin_opt = handle.try_pin()
+    match move pin_opt {
+        .Some(pin) => {
+            let stride = (w * 4).to_u64()
+            let y = 0i64
+            while y < h {
+                let x = 0i64
+                while x < w {
+                    let at = (y * w + x).to_u64()
+                    if at < pixels.len() {
+                        let _ok = pin.store_u32_le(y.to_u64() * stride + x.to_u64() * 4, pixels[at])
+                    }
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            pin.fence_release()
+            std.SharedRwPin.release(move pin)
+        }
+        .None => {}
+    }
+}
+
+/// Present a frame: attach + damage + frame callback + commit
+/// (output_commit core, single-layer path).
+pub fn present(mut b: wlood.backend.wayland.backend.WaylandBackend, pixels: [u32], w: i64, h: i64, damage: wlood.util.region.Rect) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Host, std.sys.Signals, std.sys.Net, std.Unsafe, wlood.util.fdpass.FdPass } {
+    if !ensure_pool(mut b, w, h) {
+        return false
+    }
+    copy_frame_into_pool(mut b, pixels, w, h)
+    let at = wlood.backend.wayland.backend.begin_req(mut b, b.surface, 1)
+    wlood.util.wire.push_u32(mut b.out, b.wl_buffer)
+    wlood.util.wire.push_i32(mut b.out, 0)
+    wlood.util.wire.push_i32(mut b.out, 0)
+    wlood.backend.wayland.backend.finish_req(mut b, at, b.surface, 1)
+    let dmg_opcode: u16 = if b.comp_ver >= 4 { 9 } else { 2 }
+    let dx0 = if damage.x0 < 0 { 0 } else { damage.x0 }
+    let dy0 = if damage.y0 < 0 { 0 } else { damage.y0 }
+    let dx1 = if damage.x1 > w { w } else { damage.x1 }
+    let dy1 = if damage.y1 > h { h } else { damage.y1 }
+    let at2 = wlood.backend.wayland.backend.begin_req(mut b, b.surface, dmg_opcode)
+    wlood.util.wire.push_i32(mut b.out, dx0.to_i32())
+    wlood.util.wire.push_i32(mut b.out, dy0.to_i32())
+    wlood.util.wire.push_i32(mut b.out, (dx1 - dx0).to_i32())
+    wlood.util.wire.push_i32(mut b.out, (dy1 - dy0).to_i32())
+    wlood.backend.wayland.backend.finish_req(mut b, at2, b.surface, dmg_opcode)
+    b.frame_cb = wlood.backend.wayland.backend.alloc_id(mut b)
+    let at3 = wlood.backend.wayland.backend.begin_req(mut b, b.surface, 3)
+    wlood.util.wire.push_u32(mut b.out, b.frame_cb)
+    wlood.backend.wayland.backend.finish_req(mut b, at3, b.surface, 3)
+    let at4 = wlood.backend.wayland.backend.begin_req(mut b, b.surface, 6)
+    wlood.backend.wayland.backend.finish_req(mut b, at4, b.surface, 6)
+    wlood.backend.wayland.backend.flush(mut b)
+    b.frame_pending = true
+    b.frame_done = false
+    true
+}
+
+/// Wait for the frame callback (surface_frame_callback in C
+/// fires output frame event; here blocking poll loop).
+pub fn wait_frame(mut b: wlood.backend.wayland.backend.WaylandBackend) -> bool needs { std.os.Libc, wlood.util.fdpass.FdPass } {
+    let guard = 0u64
+    while !b.frame_done && guard < 100000 {
+        let ready = std.os.term_poll(b.raw, 1, 5)
+        if ready > 0 {
+            wlood.backend.wayland.backend.poll_events(mut b)
+        }
+        guard = guard + 1
+    }
+    let done = b.frame_done
+    b.frame_pending = false
+    done
+}
+
+/// output_set_cursor: create cursor surface+buffer once, then
+/// wl_pointer.set_cursor with the latest serial.
+pub fn set_cursor(mut b: wlood.backend.wayland.backend.WaylandBackend, pixels: [u32], w: i64, h: i64, hot_x: i64, hot_y: i64, has: bool) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Host, std.sys.Signals, std.Unsafe, wlood.util.fdpass.FdPass } {
+    if b.seat_ptr == 0 {
+        return false
+    }
+    if !has {
+        let at = wlood.backend.wayland.backend.begin_req(mut b, b.seat_ptr, 0)
+        wlood.util.wire.push_u32(mut b.out, b.last_serial)
+        wlood.util.wire.push_u32(mut b.out, 0)
+        wlood.util.wire.push_i32(mut b.out, 0)
+        wlood.util.wire.push_i32(mut b.out, 0)
+        wlood.backend.wayland.backend.finish_req(mut b, at, b.seat_ptr, 0)
+        wlood.backend.wayland.backend.flush(mut b)
+        return true
+    }
+    if w <= 0 || h <= 0 || w > 256 || h > 256 {
+        return false
+    }
+    if b.cursor_surface == 0 {
+        b.cursor_surface = wlood.backend.wayland.backend.alloc_id(mut b)
+        let at = wlood.backend.wayland.backend.begin_req(mut b, b.compositor, 0)
+        wlood.util.wire.push_u32(mut b.out, b.cursor_surface)
+        wlood.backend.wayland.backend.finish_req(mut b, at, b.compositor, 0)
+        wlood.backend.wayland.backend.flush(mut b)
+    }
+    if w != b.cursor_w || h != b.cursor_h || b.cursor_buffer == 0 {
+        let size = (w * h * 4).to_u64()
+        let path = "${pool_path()}-cursor"
+        let file = try { std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWriteCreateTrunc)? } catch { _ => return false }
+        try { std.sys.Fs.truncate(file, size)? } catch { _ => {} }
+        let raw = file.borrow().raw_fd()
+        let map = try { std.sys.mmap_shm_rw_fd(file)? } catch { _ => std.SharedReadWriteMap.empty() }
+        std.os.close_quiet(move file)
+        if b.cursor_fd >= 0 {
+            std.os.close_quiet(std.os.from_raw(b.cursor_fd))
+        }
+        b.cursor_fd = raw
+        let old_map = std.mem.replace(mut b.cursor_map, map)
+        try { std.SharedReadWriteMap.close(move old_map)? } catch { _ => {} }
+        b.cursor_pool = wlood.backend.wayland.backend.alloc_id(mut b)
+        let atp = wlood.backend.wayland.backend.begin_req(mut b, b.shm, 0)
+        wlood.util.wire.push_u32(mut b.out, b.cursor_pool)
+        wlood.util.wire.push_i32(mut b.out, size.to_i64().to_i32())
+        wlood.backend.wayland.backend.finish_req(mut b, atp, b.shm, 0)
+        b.out_fds.push(raw)
+        wlood.backend.wayland.backend.flush(mut b)
+        b.cursor_buffer = wlood.backend.wayland.backend.alloc_id(mut b)
+        let atb = wlood.backend.wayland.backend.begin_req(mut b, b.cursor_pool, 0)
+        wlood.util.wire.push_u32(mut b.out, b.cursor_buffer)
+        wlood.util.wire.push_i32(mut b.out, 0)
+        wlood.util.wire.push_i32(mut b.out, w.to_i32())
+        wlood.util.wire.push_i32(mut b.out, h.to_i32())
+        wlood.util.wire.push_i32(mut b.out, (w * 4).to_i32())
+        wlood.util.wire.push_u32(mut b.out, 0)
+        wlood.backend.wayland.backend.finish_req(mut b, atb, b.cursor_pool, 0)
+        wlood.backend.wayland.backend.flush(mut b)
+        b.cursor_w = w
+        b.cursor_h = h
+    }
+    // copy texels into cursor map
+    let handle = b.cursor_map.handle()
+    let pin_opt = handle.try_pin()
+    match move pin_opt {
+        .Some(pin) => {
+            let stride = (w * 4).to_u64()
+            let i = 0u64
+            while i < pixels.len() && i < (w * h).to_u64() {
+                let _ok = pin.store_u32_le(i * 4, pixels[i])
+                let _ = stride
+                i = i + 1
+            }
+            pin.fence_release()
+            std.SharedRwPin.release(move pin)
+        }
+        .None => {}
+    }
+    let at = wlood.backend.wayland.backend.begin_req(mut b, b.cursor_surface, 1)
+    wlood.util.wire.push_u32(mut b.out, b.cursor_buffer)
+    wlood.util.wire.push_i32(mut b.out, 0)
+    wlood.util.wire.push_i32(mut b.out, 0)
+    wlood.backend.wayland.backend.finish_req(mut b, at, b.cursor_surface, 1)
+    let at2 = wlood.backend.wayland.backend.begin_req(mut b, b.cursor_surface, 6)
+    wlood.backend.wayland.backend.finish_req(mut b, at2, b.cursor_surface, 6)
+    wlood.backend.wayland.backend.flush(mut b)
+    let at3 = wlood.backend.wayland.backend.begin_req(mut b, b.seat_ptr, 0)
+    wlood.util.wire.push_u32(mut b.out, b.last_serial)
+    wlood.util.wire.push_u32(mut b.out, b.cursor_surface)
+    wlood.util.wire.push_i32(mut b.out, hot_x.to_i32())
+    wlood.util.wire.push_i32(mut b.out, hot_y.to_i32())
+    wlood.backend.wayland.backend.finish_req(mut b, at3, b.seat_ptr, 0)
+    wlood.backend.wayland.backend.flush(mut b)
+    true
+}
+
+/// output_move_cursor: host tracks the pointer; nothing to send.
+pub fn move_cursor() -> bool {
+    true
+}
+
+test "wayland output: test_buffer gates on shm formats" {
+    provide { std.os.Libc } {
+    let b = wlood.backend.wayland.backend.empty_backend_for_test()
+    b.shm_formats.push(wlood.render.drm_fourcc.XRGB8888)
+    let buf = wlood.types.buffer.buffer.init_buffer(1, wlood.types.buffer.buffer.BufferKind.Shm, 4, 4, wlood.render.drm_fourcc.XRGB8888, 16, wlood.util.mem.filled_vec(64, 0))
+    assert test_buffer(b, buf)
+    let buf2 = wlood.types.buffer.buffer.init_buffer(2, wlood.types.buffer.buffer.BufferKind.Shm, 4, 4, wlood.render.drm_fourcc.ABGR8888, 16, wlood.util.mem.filled_vec(64, 0))
+    assert !test_buffer(b, buf2)
+    wlood.backend.wayland.backend.destroy_client(move b)
+    }
+}

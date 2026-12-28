@@ -32,7 +32,7 @@ glue modules are marked `extra`.
 | `backend/multi/backend.c` | `backend/multi/backend.blood` | converted: sub-backend fan-out, caps intersection + timeline feature refresh, drm-fd passthrough, add/remove |
 | `backend/session/session.c` | `backend/session/session.blood` | pending |
 | `backend/wayland/backend.c` | `backend/wayland/backend.blood` | converted (core): connect/registry binds with wlroots version clamps, toplevel create + SERVER_SIDE decoration, configure ack, event dispatch core (dmabuf/presentation/tablet globals pending their files) |
-| `backend/wayland/output.c` | `backend/wayland/output.blood` | pending |
+| `backend/wayland/output.c` | `backend/wayland/output.blood` | converted (core): test_buffer gating, shm pool import/present with damage+frame callback, wait_frame, set/move cursor (dmabuf import + presentation feedback pending) |
 | `backend/wayland/pointer.c` | `backend/wayland/pointer.blood` | converted: wl_pointer events staged until frame, enter/leave/motion/button/axis forwarding |
 | `backend/wayland/seat.c` | `backend/wayland/seat.blood` | converted (keyboard half): keymap capture via ancillary fd + pread, enter/leave/key/modifiers events |
 | `backend/wayland/tablet_v2.c` | `backend/wayland/tablet_v2.blood` | pending |
