@@ -1,0 +1,327 @@
+/// Converted from wlroots `types/wlr_output_layout.c`:
+/// output layout list with manual/auto placement
+/// (reconfigure), point/intersection queries, closest point,
+/// center/adjacent/farthest output selection. Outputs are
+/// referenced by name (Blood has no pointers; entries own a
+/// snapshot Output value refreshed on add/reconfigure inputs
+/// via `add`/`update_output`).
+namespace wlood.types.wlr_output_layout
+
+pub const DIRECTION_UP: i64 = 1 << 0
+pub const DIRECTION_DOWN: i64 = 1 << 1
+pub const DIRECTION_LEFT: i64 = 1 << 2
+pub const DIRECTION_RIGHT: i64 = 1 << 3
+
+pub struct LayoutOutput {
+    pub output: wlood.types.output.output.Output,
+    pub x: i64,
+    pub y: i64,
+    pub auto_configured: bool,
+}
+
+pub struct OutputLayout {
+    pub outputs: Vec<LayoutOutput>,
+}
+
+pub fn create_layout() -> OutputLayout {
+    OutputLayout { outputs: std.Vec.new() }
+}
+
+pub fn destroy_layout(mut l: OutputLayout) {
+    l.outputs = std.Vec.new()
+}
+
+/// output_layout_output_get_box: logical size (mode/scale,
+/// swapped for odd transforms) at layout position.
+pub fn entry_box(e: LayoutOutput) -> wlood.util.box.Box {
+    let m = wlood.types.output.output.current_mode(e.output)
+    let scale = if e.output.scale > 0.0 { e.output.scale } else { 1.0 }
+    let w = (m.width.to_f64() / scale + 0.5).to_i64()
+    let h = (m.height.to_f64() / scale + 0.5).to_i64()
+    if (e.output.transform % 2) != 0 {
+        let tmp = w
+        w = h
+        h = tmp
+    }
+    wlood.util.box.Box { x: e.x, y: e.y, width: w, height: h }
+}
+
+/// output_layout_reconfigure: autos flow right of the
+/// rightmost manual output, starting at its (max_x, max_x_y).
+pub fn reconfigure(mut l: OutputLayout) {
+    let max_x: i64 = -9223372036854775807
+    let max_x_y: i64 = -9223372036854775807
+    for e in l.outputs.view_of() {
+        if e.auto_configured {
+            continue
+        }
+        let b = entry_box(e)
+        if b.x + b.width > max_x {
+            max_x = b.x + b.width
+            max_x_y = b.y
+        }
+    }
+    if max_x == -9223372036854775807 {
+        max_x = 0
+        max_x_y = 0
+    }
+    let i = 0u64
+    while i < l.outputs.len() {
+        if l.outputs[i].auto_configured {
+            let b = entry_box(l.outputs[i])
+            l.outputs[i].x = max_x
+            l.outputs[i].y = max_x_y
+            max_x = max_x + b.width
+        }
+        i = i + 1
+    }
+}
+
+pub fn get_index(l: OutputLayout, name: str) -> i64 {
+    let i = 0u64
+    while i < l.outputs.len() {
+        if l.outputs[i].output.name == name {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn add_entry(mut l: OutputLayout, move output: wlood.types.output.output.Output, x: i64, y: i64, auto: bool) {
+    let name = output.name.clone()
+    let idx = get_index(l, name)
+    if idx >= 0 {
+        let i = idx.to_u64()
+        l.outputs[i].output = output
+        l.outputs[i].x = x
+        l.outputs[i].y = y
+        l.outputs[i].auto_configured = auto
+    } else {
+        l.outputs.push(LayoutOutput { output, x, y, auto_configured: auto })
+    }
+    reconfigure(mut l)
+}
+
+/// wlr_output_layout_add (manual position).
+pub fn add(mut l: OutputLayout, move output: wlood.types.output.output.Output, x: i64, y: i64) {
+    add_entry(mut l, move output, x, y, false)
+}
+
+/// wlr_output_layout_add_auto.
+pub fn add_auto(mut l: OutputLayout, move output: wlood.types.output.output.Output) {
+    add_entry(mut l, move output, 0, 0, true)
+}
+
+/// Refresh a stored output snapshot (call on output commit
+/// with scale/transform/mode changes, like handle_output_commit).
+pub fn update_output(mut l: OutputLayout, move output: wlood.types.output.output.Output) {
+    let name = output.name.clone()
+    let idx = get_index(l, name)
+    if idx >= 0 {
+        let i = idx.to_u64()
+        let auto = l.outputs[i].auto_configured
+        let (x, y) = if auto { (0i64, 0i64) } else { (l.outputs[i].x, l.outputs[i].y) }
+        add_entry(mut l, move output, x, y, auto)
+    }
+}
+
+pub fn remove(mut l: OutputLayout, name: str) {
+    let idx = get_index(l, name)
+    if idx >= 0 {
+        let i = idx.to_u64()
+        let last = l.outputs.len() - 1
+        l.outputs[i] = LayoutOutput {
+            output: wlood.types.output.output.clone_output(l.outputs[last].output),
+            x: l.outputs[last].x, y: l.outputs[last].y, auto_configured: l.outputs[last].auto_configured,
+        }
+        l.outputs = l.outputs.slice(0, last)
+        reconfigure(mut l)
+    }
+}
+
+pub fn contains_point(l: OutputLayout, reference: str, lx: f64, ly: f64) -> bool {
+    if reference.len() > 0 {
+        let idx = get_index(l, reference)
+        if idx < 0 {
+            return false
+        }
+        return wlood.util.box.contains_point(entry_box(l.outputs[idx.to_u64()]), lx, ly)
+    }
+    let (hit, _) = output_at(l, lx, ly)
+    hit
+}
+
+pub fn intersects(l: OutputLayout, reference: str, target: wlood.util.box.Box) -> bool {
+    if reference.len() == 0 {
+        for e in l.outputs.view_of() {
+            if wlood.util.box.intersects(entry_box(e), target) {
+                return true
+            }
+        }
+        return false
+    }
+    let idx = get_index(l, reference)
+    if idx < 0 {
+        return false
+    }
+    wlood.util.box.intersects(entry_box(l.outputs[idx.to_u64()]), target)
+}
+
+/// wlr_output_layout_output_at: (found, output name).
+pub fn output_at(l: OutputLayout, lx: f64, ly: f64) -> (bool, str) {
+    for e in l.outputs.view_of() {
+        if wlood.util.box.contains_point(entry_box(e), lx, ly) {
+            return (true, e.output.name.clone())
+        }
+    }
+    (false, "".clone())
+}
+
+/// wlr_output_layout_output_coords: layout -> output-local.
+pub fn output_coords(l: OutputLayout, reference: str, lx: f64, ly: f64) -> (f64, f64) {
+    let idx = get_index(l, reference)
+    if idx >= 0 {
+        let e = l.outputs[idx.to_u64()]
+        return (lx - e.x.to_f64(), ly - e.y.to_f64())
+    }
+    (lx, ly)
+}
+
+/// wlr_output_layout_closest_point (reference "" = any output).
+pub fn closest_point(l: OutputLayout, reference: str, lx: f64, ly: f64) -> (f64, f64) {
+    let min_x = lx
+    let min_y = ly
+    let min_distance = 1.7976931348623157e308
+    for e in l.outputs.view_of() {
+        if reference.len() > 0 && reference != e.output.name {
+            continue
+        }
+        let (ox, oy) = wlood.util.box.closest_point(entry_box(e), lx, ly)
+        let dist = (lx - ox) * (lx - ox) + (ly - oy) * (ly - oy)
+        if dist != dist {
+            dist = 1.7976931348623157e308
+        }
+        if dist < min_distance {
+            min_x = ox
+            min_y = oy
+            min_distance = dist
+        }
+    }
+    (min_x, min_y)
+}
+
+/// wlr_output_layout_get_box: reference "" = whole layout extents.
+pub fn get_box(l: OutputLayout, reference: str) -> wlood.util.box.Box {
+    if reference.len() > 0 {
+        let idx = get_index(l, reference)
+        if idx >= 0 {
+            return entry_box(l.outputs[idx.to_u64()])
+        }
+        return wlood.util.box.empty_box()
+    }
+    if l.outputs.len() == 0 {
+        return wlood.util.box.empty_box()
+    }
+    let min_x: i64 = 9223372036854775807
+    let min_y: i64 = 9223372036854775807
+    let max_x: i64 = -9223372036854775807
+    let max_y: i64 = -9223372036854775807
+    for e in l.outputs.view_of() {
+        let b = entry_box(e)
+        if b.x < min_x { min_x = b.x }
+        if b.y < min_y { min_y = b.y }
+        if b.x + b.width > max_x { max_x = b.x + b.width }
+        if b.y + b.height > max_y { max_y = b.y + b.height }
+    }
+    wlood.util.box.Box { x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y }
+}
+
+pub fn get_center_output(l: OutputLayout) -> (bool, str) {
+    if l.outputs.len() == 0 {
+        return (false, "".clone())
+    }
+    let ext = get_box(l, "")
+    let cx = ext.width.to_f64() / 2.0 + ext.x.to_f64()
+    let cy = ext.height.to_f64() / 2.0 + ext.y.to_f64()
+    let (dx, dy) = closest_point(l, "", cx, cy)
+    output_at(l, dx, dy)
+}
+
+fn output_in_direction(l: OutputLayout, direction: i64, reference: str, ref_lx: f64, ref_ly: f64, nearest: bool) -> (bool, str) {
+    let ref_box = get_box(l, reference)
+    if wlood.util.box.is_empty(ref_box) {
+        return (false, "".clone())
+    }
+    let best: f64 = 1.7976931348623157e308
+    if !nearest {
+        best = 0.0
+    }
+    let found = false
+    let found_name = "".clone()
+    for e in l.outputs.view_of() {
+        if e.output.name == reference {
+            continue
+        }
+        let b = entry_box(e)
+        let m = false
+        if (direction & DIRECTION_LEFT) != 0 {
+            m = (b.x + b.width <= ref_box.x) || m
+        }
+        if (direction & DIRECTION_RIGHT) != 0 {
+            m = (b.x >= ref_box.x + ref_box.width) || m
+        }
+        if (direction & DIRECTION_UP) != 0 {
+            m = (b.y + b.height <= ref_box.y) || m
+        }
+        if (direction & DIRECTION_DOWN) != 0 {
+            m = (b.y >= ref_box.y + ref_box.height) || m
+        }
+        if !m {
+            continue
+        }
+        let (x, y) = closest_point(l, e.output.name.clone(), ref_lx, ref_ly)
+        let dist = (x - ref_lx) * (x - ref_lx) + (y - ref_ly) * (y - ref_ly)
+        if (nearest && dist < best) || (!nearest && dist > best) {
+            best = dist
+            found = true
+            found_name = e.output.name.clone()
+        }
+    }
+    (found, found_name)
+}
+
+pub fn adjacent_output(l: OutputLayout, direction: i64, reference: str, ref_lx: f64, ref_ly: f64) -> (bool, str) {
+    output_in_direction(l, direction, reference, ref_lx, ref_ly, true)
+}
+
+pub fn farthest_output(l: OutputLayout, direction: i64, reference: str, ref_lx: f64, ref_ly: f64) -> (bool, str) {
+    output_in_direction(l, direction, reference, ref_lx, ref_ly, false)
+}
+
+test "output_layout: auto placement, queries, direction" {
+    let l = create_layout()
+    let a = wlood.types.output.output.new_output("A")
+    wlood.types.output.output.set_custom_mode(mut a, 1920, 1080, 60000)
+    let b = wlood.types.output.output.new_output("B")
+    wlood.types.output.output.set_custom_mode(mut b, 1280, 720, 60000)
+    add(mut l, move a, 0, 0)
+    add_auto(mut l, move b)
+    // auto output flows right of manual A at its y
+    let ib = get_index(l, "B")
+    assert l.outputs[ib.to_u64()].x == 1920
+    assert contains_point(l, "", 2000.0, 100.0)
+    assert contains_point(l, "A", 100.0, 100.0)
+    let (found, name) = output_at(l, 2000.0, 100.0)
+    assert found && name == "B"
+    let ext = get_box(l, "")
+    assert ext.width == 1920 + 1280
+    let (cf, cname) = get_center_output(l)
+    assert cf && (cname == "A" || cname == "B")
+    let (af, aname) = adjacent_output(l, DIRECTION_RIGHT, "A", 100.0, 100.0)
+    assert af && aname == "B"
+    let (ff, fname) = farthest_output(l, DIRECTION_RIGHT, "A", 100.0, 100.0)
+    assert ff && fname == "B"
+    remove(mut l, "A")
+    assert get_index(l, "A") == -1 && l.outputs.len() == 1
+}

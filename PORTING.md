@@ -111,7 +111,7 @@ glue modules are marked `extra`.
 | `types/output/swapchain.c` | `types/output/swapchain.blood` | pending |
 | `types/scene/drag_icon.c` | `types/scene/drag_icon.blood` | pending |
 | `types/scene/layer_shell_v1.c` | `types/scene/layer_shell_v1.blood` | pending |
-| `types/scene/output_layout.c` | `types/scene/output_layout.blood` | pending |
+| `types/scene/output_layout.c` | `types/scene/output_layout.blood` | converted: scene-output layout binding + position sync on layout change |
 | `types/scene/subsurface_tree.c` | `types/scene/subsurface_tree.blood` | pending |
 | `types/scene/surface.c` | `types/scene/surface.blood` | pending |
 | `types/scene/wlr_scene.c` | `types/scene/scene.blood` | see scene.c above |
@@ -156,7 +156,7 @@ glue modules are marked `extra`.
 | `types/wlr_linux_dmabuf_v1.c` | `types/wlr_linux_dmabuf_v1.blood` | pending |
 | `types/wlr_linux_drm_syncobj_v1.c` | `types/wlr_linux_drm_syncobj_v1.blood` | pending |
 | `types/wlr_output_layer.c` | `types/wlr_output_layer.blood` | pending |
-| `types/wlr_output_layout.c` | `types/wlr_output_layout.blood` | pending |
+| `types/wlr_output_layout.c` | `types/wlr_output_layout.blood` | converted: reconfigure auto-placement, contains/intersects/output_at/coords/closest_point/get_box/center/adjacent/farthest |
 | `types/wlr_output_management_v1.c` | `types/wlr_output_management_v1.blood` | pending |
 | `types/wlr_output_power_management_v1.c` | `types/wlr_output_power_management_v1.blood` | pending |
 | `types/wlr_output_swapchain_manager.c` | `types/wlr_output_swapchain_manager.blood` | pending |

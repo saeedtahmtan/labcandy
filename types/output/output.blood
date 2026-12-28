@@ -6,6 +6,7 @@
 /// those events are driven from, mirroring wlr_output fields.
 namespace wlood.types.output.output
 
+@derive(Copy)
 pub struct Mode {
     pub width: i64,
     pub height: i64,
@@ -40,6 +41,17 @@ pub fn new_output(name: str) -> Output {
         modes: std.Vec.new(), current_mode: -1, scale: 1.0, transform: 0,
         enabled: true, commit_seq: 0, frame_pending: false, frame_delay_us: 16666,
         phys_width_mm: 0, phys_height_mm: 0, subpixel: 0, destroyed: false,
+    }
+}
+
+pub fn clone_output(o: Output) -> Output {
+    Output {
+        name: o.name.clone(), description: o.description.clone(), make: o.make.clone(),
+        model: o.model.clone(), serial: o.serial.clone(), modes: o.modes.clone(),
+        current_mode: o.current_mode, scale: o.scale, transform: o.transform,
+        enabled: o.enabled, commit_seq: o.commit_seq, frame_pending: o.frame_pending,
+        frame_delay_us: o.frame_delay_us, phys_width_mm: o.phys_width_mm,
+        phys_height_mm: o.phys_height_mm, subpixel: o.subpixel, destroyed: o.destroyed,
     }
 }
 

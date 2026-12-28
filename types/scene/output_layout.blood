@@ -1,0 +1,94 @@
+/// Converted from wlroots `types/scene/output_layout.c`:
+/// binds a wlr_output_layout to a scene: each layout output
+/// gets a scene-output entry whose position follows layout
+/// coords on layout change. Our Scene has a single root ring
+/// today, so entries record positions for the multi-output
+/// scene split (`apply` writes them into the entry table the
+/// renderer offsets per-output damage by).
+namespace wlood.types.scene.output_layout
+
+pub struct Solo {
+    pub output_name: str,
+    pub x: i64,
+    pub y: i64,
+}
+
+pub struct SceneOutputLayout {
+    pub entries: Vec<Solo>,
+}
+
+pub fn attach() -> SceneOutputLayout {
+    SceneOutputLayout { entries: std.Vec.new() }
+}
+
+pub fn find_entry(sol: SceneOutputLayout, name: str) -> i64 {
+    let i = 0u64
+    while i < sol.entries.len() {
+        if sol.entries[i].output_name == name {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// wlr_scene_output_layout_add_output: register (dedup by
+/// scene output) and sync its position from the layout entry.
+pub fn add_output(mut sol: SceneOutputLayout, layout: wlood.types.wlr_output_layout.OutputLayout, name: str) {
+    if find_entry(sol, name) >= 0 {
+        return
+    }
+    let idx = wlood.types.wlr_output_layout.get_index(layout, name)
+    if idx < 0 {
+        return
+    }
+    let e = layout.outputs[idx.to_u64()]
+    sol.entries.push(Solo { output_name: name.clone(), x: e.x, y: e.y })
+}
+
+/// Layout change handler: re-sync all positions from layout.
+pub fn apply_layout_change(mut sol: SceneOutputLayout, layout: wlood.types.wlr_output_layout.OutputLayout) {
+    let i = 0u64
+    while i < sol.entries.len() {
+        let name = sol.entries[i].output_name.clone()
+        let idx = wlood.types.wlr_output_layout.get_index(layout, name)
+        if idx >= 0 {
+            sol.entries[i].x = layout.outputs[idx.to_u64()].x
+            sol.entries[i].y = layout.outputs[idx.to_u64()].y
+        }
+        i = i + 1
+    }
+}
+
+pub fn remove_output(mut sol: SceneOutputLayout, name: str) {
+    let idx = find_entry(sol, name)
+    if idx >= 0 {
+        let i = idx.to_u64()
+        let last = sol.entries.len() - 1
+        sol.entries[i] = Solo { output_name: sol.entries[last].output_name.clone(), x: sol.entries[last].x, y: sol.entries[last].y }
+        sol.entries = sol.entries.slice(0, last)
+    }
+}
+
+pub fn destroy(mut sol: SceneOutputLayout) {
+    sol.entries = std.Vec.new()
+}
+
+test "scene output_layout: attach/sync/remove" {
+    let layout = wlood.types.wlr_output_layout.create_layout()
+    let a = wlood.types.output.output.new_output("A")
+    wlood.types.output.output.set_custom_mode(mut a, 800, 600, 60000)
+    wlood.types.wlr_output_layout.add(mut layout, move a, 100, 50)
+    let sol = attach()
+    add_output(mut sol, layout, "A")
+    add_output(mut sol, layout, "A")
+    assert sol.entries.len() == 1 && sol.entries[0].x == 100 && sol.entries[0].y == 50
+    // move in layout, then apply change
+    let a2 = wlood.types.output.output.new_output("A")
+    wlood.types.output.output.set_custom_mode(mut a2, 800, 600, 60000)
+    wlood.types.wlr_output_layout.add(mut layout, move a2, 300, 60)
+    apply_layout_change(mut sol, layout)
+    assert sol.entries[0].x == 300
+    remove_output(mut sol, "A")
+    assert sol.entries.len() == 0
+}
