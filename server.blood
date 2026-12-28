@@ -153,6 +153,7 @@ pub struct Client {
     pub drag_dx: i64
     pub drag_dy: i64
     pub blit_scratch: Vec<u8>
+    pub refresh_mhz: u32
 }
 
 pub fn new_client() -> Client needs { std.os.Libc } {
@@ -181,6 +182,7 @@ pub fn new_client() -> Client needs { std.os.Libc } {
         drag_dx: 0,
         drag_dy: 0,
         blit_scratch: std.Vec.new(),
+        refresh_mhz: 60000,
     }
     push_object(mut c, 1, Obj.Display)
     c
@@ -508,7 +510,7 @@ fn send_output_events(mut c: Client, output: u32, version: u32) {
     wlood.wire.put_u32(mut c.out, 3)
     wlood.wire.put_i32(mut c.out, 1280)
     wlood.wire.put_i32(mut c.out, 720)
-    wlood.wire.put_i32(mut c.out, 60000)
+    wlood.wire.put_i32(mut c.out, c.refresh_mhz.to_i32())
     emit_end(mut c, at, output, 1)
     if version >= 2 {
         at = emit_begin(mut c, output, 3) // scale
@@ -2494,9 +2496,9 @@ pub fn render_into(mut c: Client, mut frame: wlood.scene.Frame, font: wlood.font
                 }
                 let copied = map.copy_out(b.offset, mut c.blit_scratch.items.slice_mut(b.offset, need))
                 if copied + b.offset >= need {
-                    wlood.scene.blit_bytes(mut frame, c.blit_scratch.view_of(), b.offset, b.stride, b.width.to_u64(), b.height.to_u64(), ex, ey)
+                    wlood.scene.blit_bytes(mut frame, c.blit_scratch.view_of(), b.offset, b.stride, b.width.to_u64(), b.height.to_u64(), ex, ey, if s.parent == 0 { 12.0 } else { 0.0 })
                 } else {
-                    wlood.scene.blit(mut frame, map, b.stride, b.width.to_u64(), b.height.to_u64(), ex, ey, 0.0)
+                    wlood.scene.blit(mut frame, map, b.stride, b.width.to_u64(), b.height.to_u64(), ex, ey, if s.parent == 0 { 12.0 } else { 0.0 })
                 }
                 put_back(mut c, b.pool, Obj.Pool(map))
             }

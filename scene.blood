@@ -56,6 +56,14 @@ pub fn fill_rect(mut f: Frame, x0: i64, y0: i64, x1: i64, y1: i64, color: u32) {
     }
 }
 
+pub fn fill_rect_blend(mut f: Frame, x0: i64, y0: i64, x1: i64, y1: i64, color: u32, alpha: f64) {
+    for py in y0..y1 {
+        for px in x0..x1 {
+            blend_pixel(mut f, px, py, color, alpha)
+        }
+    }
+}
+
 pub fn set_pixel(mut f: Frame, x: i64, y: i64, color: u32) {
     if x < f.clip_x0 || y < f.clip_y0 || x >= f.clip_x1 || y >= f.clip_y1 {
         return
@@ -81,8 +89,16 @@ pub fn get_pixel(f: Frame, x: i64, y: i64) -> u32 {
 /// as the decoration) so client corners never poke past the frame.
 /// Source pixels are read one by one for now.
 pub fn blit(mut f: Frame, src: std.SharedReadMap, stride: u64, width: u64, height: u64, dx: i64, dy: i64, radius: f64) {
-    // Plain copy (SDF corner clipping removed with the SDF pass;
-    // `radius` is ignored). Prefer blit_bytes for hot paths.
+    // Plain copy plus arc coverage in the two bottom corner
+    // squares only (top corners sit under the titlebar squarely).
+    // sqrt evaluations: at most 2*radius^2 pixels per window.
+    let r = if radius > width.to_f64() / 2.0 {
+        width.to_f64() / 2.0
+    } else if radius > height.to_f64() / 2.0 {
+        height.to_f64() / 2.0
+    } else {
+        radius
+    }
     for row in 0..height {
         let py0 = dy + row.to_i64()
         if py0 < f.clip_y0 || py0 >= f.clip_y1 {
@@ -94,16 +110,44 @@ pub fn blit(mut f: Frame, src: std.SharedReadMap, stride: u64, width: u64, heigh
                 continue
             }
             let p = src.load_u32_le(row * stride + col * 4)
-            if p >> 24 != 0 {
-                set_pixel(mut f, px, py0, p)
+            if p >> 24 == 0 {
+                continue
             }
+            if r > 0.0 && py0.to_f64() > dy.to_f64() + height.to_f64() - r {
+                let center_x = dx.to_f64() + r
+                if px.to_f64() > dx.to_f64() + width.to_f64() - r {
+                    center_x = dx.to_f64() + width.to_f64() - r
+                }
+                let in_corner_x = px.to_f64() < dx.to_f64() + r || px.to_f64() >= dx.to_f64() + width.to_f64() - r
+                if in_corner_x {
+                    let ddx = px.to_f64() + 0.5 - center_x
+                    let ddy = py0.to_f64() + 0.5 - (dy.to_f64() + height.to_f64() - r)
+                    let dist = std.f64.sqrt(ddx * ddx + ddy * ddy)
+                    let cov = clamp01(0.5 - (dist - r))
+                    if cov <= 0.0 {
+                        continue
+                    }
+                    if cov < 1.0 {
+                        blend_pixel(mut f, px, py0, p, cov)
+                        continue
+                    }
+                }
+            }
+            set_pixel(mut f, px, py0, p)
         }
     }
 }
 
 /// Like blit, but from an in-memory byte slice (bulk-copied from
 /// the pool SHM by the caller), at byte offset `base`.
-pub fn blit_bytes(mut f: Frame, src: [u8], base: u64, stride: u64, width: u64, height: u64, dx: i64, dy: i64) {
+pub fn blit_bytes(mut f: Frame, src: [u8], base: u64, stride: u64, width: u64, height: u64, dx: i64, dy: i64, radius_in: f64) {
+    let radius = if radius_in > width.to_f64() / 2.0 {
+        width.to_f64() / 2.0
+    } else if radius_in > height.to_f64() / 2.0 {
+        height.to_f64() / 2.0
+    } else {
+        radius_in
+    }
     for row in 0..height {
         let py0 = dy + row.to_i64()
         if py0 < f.clip_y0 || py0 >= f.clip_y1 {
@@ -119,9 +163,30 @@ pub fn blit_bytes(mut f: Frame, src: [u8], base: u64, stride: u64, width: u64, h
                 continue
             }
             let p = src[at].to_u32() | src[at + 1].to_u32() << 8 | src[at + 2].to_u32() << 16 | src[at + 3].to_u32() << 24
-            if p >> 24 != 0 {
-                set_pixel(mut f, px, py0, p)
+            if p >> 24 == 0 {
+                continue
             }
+            if radius > 0.0 && py0.to_f64() > dy.to_f64() + height.to_f64() - radius {
+                let center_x = dx.to_f64() + radius
+                if px.to_f64() > dx.to_f64() + width.to_f64() - radius {
+                    center_x = dx.to_f64() + width.to_f64() - radius
+                }
+                let in_corner_x = px.to_f64() < dx.to_f64() + radius || px.to_f64() >= dx.to_f64() + width.to_f64() - radius
+                if in_corner_x {
+                    let ddx = px.to_f64() + 0.5 - center_x
+                    let ddy = py0.to_f64() + 0.5 - (dy.to_f64() + height.to_f64() - radius)
+                    let dist = std.f64.sqrt(ddx * ddx + ddy * ddy)
+                    let cov = clamp01(0.5 - (dist - radius))
+                    if cov <= 0.0 {
+                        continue
+                    }
+                    if cov < 1.0 {
+                        blend_pixel(mut f, px, py0, p, cov)
+                        continue
+                    }
+                }
+            }
+            set_pixel(mut f, px, py0, p)
         }
     }
 }
@@ -342,13 +407,63 @@ pub struct Decoration {
 }
 
 pub fn draw_decoration(mut f: Frame, x: i64, y: i64, width: i64, height: i64, d: Decoration) {
-    // Flat titlebar + border only. (The SDF shadow/rounded-corner
-    // pass was removed: it cost ~500k SDF evaluations per redraw
-    // and bought nothing visible. `shadow`/`radius` are ignored.)
-    fill_rect(mut f, x - 1, y - d.titlebar_height - 1, x + width + 1, y, d.titlebar)
-    fill_rect(mut f, x - 1, y, x, y + height + 1, d.border)
-    fill_rect(mut f, x + width, y, x + width + 1, y + height + 1, d.border)
-    fill_rect(mut f, x - 1, y + height, x + width + 1, y + height + 1, d.border)
+    // Flat titlebar + border with arc-covered corners. The full
+    // SDF band pass is gone; distance math runs only inside the
+    // four radius-sized corner squares (~4*r^2 pixels), the rest
+    // is plain fill_rect. A 1px top glare line and faint inner
+    // edge highlights borrow the "liquid glass" cue cheaply.
+    let bw = d.border_width
+    let outer_w = (width + 2 * bw) / 2
+    let outer_h = (d.titlebar_height + height + 2 * bw) / 2
+    let r = if d.radius.to_i64() > outer_w {
+        outer_w
+    } else if d.radius.to_i64() > outer_h {
+        outer_h
+    } else {
+        d.radius.to_i64()
+    }
+    let x0 = x - bw
+    let x1 = x + width + bw
+    let y0 = y - d.titlebar_height - bw
+    let y1 = y + height + bw
+    // Titlebar (minus corner squares) and top strip.
+    fill_rect(mut f, x0 + r, y0, x1 - r, y, d.titlebar)
+    fill_rect(mut f, x0, y0 + r, x1, y, d.titlebar)
+    // Side borders between corner rows.
+    fill_rect(mut f, x0, y0 + r, x, y1 - r, d.border)
+    fill_rect(mut f, x + width, y0 + r, x1, y1 - r, d.border)
+    // Bottom strip (minus corner squares).
+    fill_rect(mut f, x0 + r, y1 - r, x1 - r, y1, d.border)
+    // Corner arcs: TL/TR titlebar color, BL/BR border color.
+    let corners = [
+        (x0, y0, x0 + r, y0 + r, d.titlebar),
+        (x1 - r, y0, x1, y0 + r, d.titlebar),
+        (x0, y1 - r, x0 + r, y1, d.border),
+        (x1 - r, y1 - r, x1, y1, d.border),
+    ]
+    for (cx0, cy0, cx1, cy1, color) in corners {
+        let ccx = if cx0 == x0 { (x0 + r).to_f64() } else { (x1 - r).to_f64() }
+        let ccy = if cy0 == y0 { (y0 + r).to_f64() } else { (y1 - r).to_f64() }
+        let py = cy0
+        while py < cy1 {
+            let px = cx0
+            while px < cx1 {
+                let ddx = px.to_f64() + 0.5 - ccx
+                let ddy = py.to_f64() + 0.5 - ccy
+                let dist = std.f64.sqrt(ddx * ddx + ddy * ddy)
+                let cov = clamp01(0.5 - (dist - r.to_f64()))
+                if cov > 0.0 {
+                    blend_pixel(mut f, px, py, color, cov)
+                }
+                px = px + 1
+            }
+            py = py + 1
+        }
+    }
+    // Glare/highlight cues (1px lines, blended).
+    fill_rect_blend(mut f, x0 + r, y0, x1 - r, y0 + 1, 0xffffffff, 0.35)
+    fill_rect_blend(mut f, x, y - 1, x + width, y, 0xffffffff, 0.18)
+    fill_rect_blend(mut f, x, y, x + 1, y + height, 0xffffffff, 0.12)
 }
 
 test "blit and decoration write pixels" {

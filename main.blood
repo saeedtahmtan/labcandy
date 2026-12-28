@@ -170,7 +170,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 surface: 0, buffer: 0, xdg_surface: 0, toplevel: 0, comp_version: 0, connected: false, next_id: 10,
                 seat: 0, kb: 0, ptr: 0, events: std.Vec.new(),
                 keymap_format: 0, keymap_data: std.Vec.new(), keymap_gen: 0,
-                shm: 0, cursor_w: 0, cursor_h: 0,
+                shm: 0, output_obj: 0, refresh_mhz: 60000, cursor_w: 0, cursor_h: 0,
                 cursor_surface: 0, cursor_buffer: 0, cursor_map: std.SharedReadWriteMap.empty(), last_serial: 0,
             }
         }
@@ -230,7 +230,7 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
     let font = wlood.font.load_with_setting(font_setting)
     let frame = wlood.scene.new(wlood.server.OUTPUT_W, wlood.server.OUTPUT_H)
     let present_timer = std.time.Timer.start()
-    let last_present_ms = 0u64
+    let last_present_ns = 0u64
     loop (conns: Vec<Conn> = std.Vec.new()) {
         let work_done = false
         // Accept a new guest without blocking existing ones.
@@ -248,6 +248,7 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 oi = oi + 1
             }
             cl.placed_count = placed_offset
+            cl.refresh_mhz = nested.refresh_mhz
             let new_rank = 1u64
             let rki = 0u64
             while rki < conns.len() {
@@ -416,7 +417,9 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
             }
             dmi = dmi + 1
         }
-        let due = damages.len() > 0 && (last_present_ms == 0 || present_timer.elapsed_ms() - last_present_ms >= 8)
+        let frame_ns = 1000000000000u64 / nested.refresh_mhz.to_u64()
+        let due = damages.len() > 0 && (last_present_ns == 0 || present_timer.elapsed_ns() - last_present_ns >= frame_ns)
+        damages = merge_damages(mut damages)
         if due {
             for r in damages.view_of() {
                 wlood.scene.set_clip(mut frame, r.x0, r.y0, r.x1, r.y1)
@@ -448,10 +451,10 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 if r.x1 > bx1 { bx1 = r.x1 }
                 if r.y1 > by1 { by1 = r.y1 }
             }
-            // Full upload for now: partial damage_buffer presents
-            // weren't reliably displayed by the WSLg host. Internal
-            // rendering above is still damage-clipped.
-            wlood.nested.present(mut nested, frame)
+            // Upload only the merged damage bbox: partial presents
+            // work fine (the earlier blank window was the object-id
+            // gap killing the host connection, not partial damage).
+            wlood.nested.present_rect(mut nested, frame, bx0, by0, bx1 - bx0, by1 - by0)
             let mi = 0u64
             while mi < conns.len() {
                 if !conns[mi].dead {
@@ -460,7 +463,7 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 }
                 mi = mi + 1
             }
-            last_present_ms = present_timer.elapsed_ms()
+            last_present_ns = present_timer.elapsed_ns()
         } else if damages.len() > 0 {
             // Throttled: damage stays pending (shown rects not yet
             // marked) and is presented on a later iteration.
@@ -491,6 +494,36 @@ fn cleanup_conn(mut c: Conn) -> Vec<wlood.server.WinRect> needs { std.os.Libc } 
     c.pending = std.Vec.new()
     c.pending_fds = std.Vec.new()
     rects
+}
+
+/// Merge overlapping/touching damage rects (union), so a drag
+/// touching old+new rects renders+presents once over their bbox.
+fn merge_damages(mut damages: Vec<wlood.server.WinRect>) -> Vec<wlood.server.WinRect> {
+    let i = 0u64
+    while i < damages.len() {
+        let j = i + 1
+        while j < damages.len() {
+            let a = damages[i]
+            let b = damages[j]
+            if a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1 {
+                if b.x0 < a.x0 { damages[i].x0 = b.x0 }
+                if b.y0 < a.y0 { damages[i].y0 = b.y0 }
+                if b.x1 > a.x1 { damages[i].x1 = b.x1 }
+                if b.y1 > a.y1 { damages[i].y1 = b.y1 }
+                damages[j] = wlood.server.WinRect { x0: 0, y0: 0, x1: -1, y1: -1 }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let out: Vec<wlood.server.WinRect> = std.Vec.new()
+    for r in damages.view_of() {
+        if r.x1 >= r.x0 && r.y1 >= r.y0 {
+            out.push(r)
+        }
+        let _ = r
+    }
+    out
 }
 
 /// Client indices sorted ascending by stack rank (last = topmost).

@@ -47,6 +47,8 @@ pub struct Nested {
     pub ptr: u32
     pub events: Vec<InputEvent>
     pub shm: u32
+    pub output_obj: u32
+    pub refresh_mhz: u32
     pub cursor_w: u32
     pub cursor_h: u32
     pub cursor_surface: u32
@@ -89,7 +91,7 @@ fn flush(mut n: Nested) needs { wlood.fdpass.FdPass } {
 /// Read one chunk of host events and parse registry globals until
 /// the sync callback lands. Returns the (compositor, shm, xdg, seat)
 /// global names and versions.
-fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) needs { wlood.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) needs { wlood.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     // wl_display.get_registry(2), then wl_display.sync(3).
     let at = begin_req(mut n, 1, 1)
     wlood.wire.put_u32(mut n.out, 2)
@@ -108,6 +110,8 @@ fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32
     let seat_version = 0u32
     let deco_name = 0u32
     let deco_version = 0u32
+    let output_name = 0u32
+    let output_version = 0u32
     let buf = std.buf.filled(65536, 0u8)
     let fd_buf = std.buf.filled(28, 0i32)
     let nfds_out = std.buf.filled(1, 0u32)
@@ -151,6 +155,10 @@ fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32
                         deco_name = name
                         deco_version = version
                     }
+                    if iface == b"wl_output" {
+                        output_name = name
+                        output_version = version
+                    }
                 }
                 if hh.object == 3 && hh.opcode == 0 {
                     done = true // wl_callback.done: roundtrip complete
@@ -163,7 +171,7 @@ fn handshake(mut n: Nested) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32
     }
     // Bind what we will use, at the advertised versions (binding
     // above the advertised version is a fatal protocol error).
-    (compositor_name, shm_name, xdg_name, seat_name, compositor_version, shm_version, xdg_version, seat_version, deco_name, deco_version)
+    (compositor_name, shm_name, xdg_name, seat_name, compositor_version, shm_version, xdg_version, seat_version, deco_name, deco_version, output_name, output_version)
 }
 
 fn bind_global(mut n: Nested, registry: u32, name: u32, iface: [u8], version: u32, id: u32) {
@@ -212,6 +220,8 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         ptr: 0,
         events: std.Vec.new(),
         shm: 0,
+        output_obj: 0,
+        refresh_mhz: 60000,
         cursor_w: 0,
         cursor_h: 0,
         cursor_surface: 0,
@@ -220,7 +230,7 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         last_serial: 0,
     }
     errdefer close(move n)
-    let (compositor_name, shm_name, xdg_name, seat_name, comp_ver, shm_ver, xdg_ver, seat_ver, deco_name, deco_ver) = handshake(mut n)?
+    let (compositor_name, shm_name, xdg_name, seat_name, comp_ver, shm_ver, xdg_ver, seat_ver, deco_name, deco_ver, output_name, output_ver) = handshake(mut n)?
     if compositor_name == 0 || shm_name == 0 {
         fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: socket_path.clone() }
     }
@@ -294,6 +304,15 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         wlood.wire.put_u32(mut n.out, serial)
         finish_req(mut n, at4, xdg_surface, 4)
         flush(mut n)
+    }
+    if output_name != 0 {
+        // Bind wl_output to learn the host refresh rate; present
+        // pacing (and the refresh advertised to guests) follows it.
+        let out_id = alloc_id(mut n)
+        let out_bound_ver = if output_ver > 3 { 3 } else { output_ver }
+        bind_global(mut n, 2, output_name, b"wl_output", out_bound_ver, out_id)
+        flush(mut n)
+        n.output_obj = out_id
     }
     // Acquire pointer/keyboard from the host seat (wl_seat requests:
     // get_pointer=0, get_keyboard=1) so host input lands on us.
@@ -626,11 +645,24 @@ pub fn present_rect(mut n: Nested, frame: wlood.scene.Frame, x: i64, y: i64, w: 
             let row = y0
             while row < y1 {
                 let col = x0
-                while col < x1 {
+                // Odd leading pixel (u64 stores need 8-byte steps).
+                if col % 2 != 0 && col < x1 {
                     let si = (row.to_u64() * fw + col.to_u64()) * 4
                     let px = pixels[si].to_u32() | pixels[si + 1].to_u32() << 8 | pixels[si + 2].to_u32() << 16 | pixels[si + 3].to_u32() << 24
                     let _ok = pin.store_u32_le((row.to_u64() * fw + col.to_u64()) * 4, px)
                     col = col + 1
+                }
+                while col + 1 < x1 {
+                    let si = (row.to_u64() * fw + col.to_u64()) * 4
+                    let lo = pixels[si].to_u64() | pixels[si + 1].to_u64() << 8 | pixels[si + 2].to_u64() << 16 | pixels[si + 3].to_u64() << 24
+                    let hi = pixels[si + 4].to_u64() | pixels[si + 5].to_u64() << 8 | pixels[si + 6].to_u64() << 16 | pixels[si + 7].to_u64() << 24
+                    let _ok = pin.store_u64_le(si, lo | hi << 32)
+                    col = col + 2
+                }
+                if col < x1 {
+                    let si = (row.to_u64() * fw + col.to_u64()) * 4
+                    let px = pixels[si].to_u32() | pixels[si + 1].to_u32() << 8 | pixels[si + 2].to_u32() << 16 | pixels[si + 3].to_u32() << 24
+                    let _ok = pin.store_u32_le(si, px)
                 }
                 row = row + 1
             }
@@ -772,6 +804,15 @@ pub fn poll_events(mut n: Nested) needs { wlood.fdpass.FdPass, std.os.Libc, std.
                         std.Vec.push(mut n.events, InputEvent { kind: 9, x: latched.to_i32(), y: locked.to_i32(), button: group, state: depressed, time: 0, key: 0, surface: n.surface })
                     }
                     // opcode 0 (keymap) and >4 (repeat_info): ignore.
+                } else if n.output_obj != 0 && hh.object == n.output_obj && hh.opcode == 1 {
+                    // wl_output.mode(flags, width, height, refresh_mhz)
+                    let flags = wlood.wire.read_u32(mut r) ?? 0
+                    let _mw = wlood.wire.read_i32(mut r) ?? 0
+                    let _mh = wlood.wire.read_i32(mut r) ?? 0
+                    let refr = wlood.wire.read_u32(mut r) ?? 0
+                    if flags & 1 != 0 && refr > 0 {
+                        n.refresh_mhz = refr
+                    }
                 } else if n.xdg_surface != 0 && hh.object == n.xdg_surface && hh.opcode == 0 {
                     // xdg_surface.configure(serial): ack to stay well-behaved.
                     let serial = wlood.wire.read_u32(mut r) ?? 0
