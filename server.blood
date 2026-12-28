@@ -1809,6 +1809,21 @@ fn first_top_surface(c: Client) -> u32 {
     0
 }
 
+fn send_ptr_frame(mut c: Client, ptr_obj: u32) {
+    let at = emit_begin(mut c, ptr_obj, 5) // wl_pointer.frame (v5+)
+    emit_end(mut c, at, ptr_obj, 5)
+}
+
+fn send_kb_modifiers_zero(mut c: Client, kb_obj: u32) {
+    let at = emit_begin(mut c, kb_obj, 3) // wl_keyboard.modifiers
+    wlood.wire.put_u32(mut c.out, next_serial(mut c))
+    wlood.wire.put_u32(mut c.out, 0)
+    wlood.wire.put_u32(mut c.out, 0)
+    wlood.wire.put_u32(mut c.out, 0)
+    wlood.wire.put_u32(mut c.out, 0)
+    emit_end(mut c, at, kb_obj, 3)
+}
+
 /// Forward one normalized nested-host input event (see
 /// wlood.nested.InputEvent kinds) to this client's seat objects.
 pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
@@ -1839,6 +1854,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             wlood.wire.put_fixed(mut c.out, ev.x - fx(sx))
             wlood.wire.put_fixed(mut c.out, ev.y - fx(sy))
             emit_end(mut c, at, ptr_obj, 0)
+            send_ptr_frame(mut c, ptr_obj)
         }
         if kb_obj != 0 {
             let at = emit_begin(mut c, kb_obj, 0)
@@ -1846,6 +1862,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             wlood.wire.put_u32(mut c.out, surf)
             wlood.wire.put_u32(mut c.out, 0) // keys: empty array
             emit_end(mut c, at, kb_obj, 0)
+            send_kb_modifiers_zero(mut c, kb_obj)
         }
     } else if ev.kind == 2 {
         // pointer leave
@@ -1854,6 +1871,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, c.ptr_surface)
             emit_end(mut c, at, ptr_obj, 3)
+            send_ptr_frame(mut c, ptr_obj)
         }
         if kb_obj != 0 && c.kb_surface != 0 {
             let at = emit_begin(mut c, kb_obj, 1)
@@ -1876,6 +1894,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             wlood.wire.put_fixed(mut c.out, ev.x - fx(sx))
             wlood.wire.put_fixed(mut c.out, ev.y - fx(sy))
             emit_end(mut c, at, ptr_obj, 1)
+            send_ptr_frame(mut c, ptr_obj)
         }
     } else if ev.kind == 4 {
         // pointer button(serial, time, button, state)
@@ -1886,6 +1905,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             wlood.wire.put_u32(mut c.out, ev.button)
             wlood.wire.put_u32(mut c.out, ev.state)
             emit_end(mut c, at, ptr_obj, 2)
+            send_ptr_frame(mut c, ptr_obj)
         }
     } else if ev.kind == 5 {
         // pointer axis (value is raw fixed in ev.x, axis in ev.button)
@@ -1895,6 +1915,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             wlood.wire.put_u32(mut c.out, ev.button)
             wlood.wire.put_fixed(mut c.out, ev.x)
             emit_end(mut c, at, ptr_obj, 4)
+            send_ptr_frame(mut c, ptr_obj)
         }
     } else if ev.kind == 8 {
         // keyboard key: self-focus if pointer hit-testing never did
@@ -1907,6 +1928,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
                 wlood.wire.put_u32(mut c.out, surf)
                 wlood.wire.put_u32(mut c.out, 0)
                 emit_end(mut c, at0, kb_obj, 0)
+                send_kb_modifiers_zero(mut c, kb_obj)
             }
         }
         if kb_obj != 0 && c.kb_surface != 0 {
@@ -1940,6 +1962,7 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
                 wlood.wire.put_u32(mut c.out, surf)
                 wlood.wire.put_u32(mut c.out, 0)
                 emit_end(mut c, at, kb_obj, 0)
+                send_kb_modifiers_zero(mut c, kb_obj)
             }
         }
     } else if ev.kind == 7 {
