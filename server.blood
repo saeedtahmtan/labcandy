@@ -2109,19 +2109,9 @@ pub fn client_cursor_state(mut c: Client) -> (bool, u32, Vec<u32>, u32, u32, i32
             return (false, 0u32, empty, 0u32, 0u32, 0i32, 0i32)
         }
     }
-    // Sparse cursors (e.g. kitty's text I-beam: a thin line on a
-    // transparent canvas) are nearly invisible. Treat <1/8 opaque
-    // as "no cursor" so callers fall back to a solid arrow.
-    let total = b.width.to_u64() * b.height.to_u64()
-    let opaque = 0u64
-    for px in pixels.view_of() {
-        if px >> 24 >= 0x80 {
-            opaque = opaque + 1
-        }
-    }
-    if opaque * 4 < total {
-        return (false, 0u32, empty, 0u32, 0u32, 0i32, 0i32)
-    }
+    // Client cursor shown as-is (kitty's sparse I-beam included),
+    // like wlroots: the client chose this shape for this surface.
+    let _ = pixels.view_of()
     (true, buffer_id, pixels, b.width.to_u32(), b.height.to_u32(), chx, chy)
 }
 
