@@ -1,0 +1,24 @@
+/// Converted from wlroots `render/dmabuf_fallback.c` (built
+/// without sync_file ioctl support): all entry points report
+/// unavailable, logging like the C fallback.
+namespace wlood.render.dmabuf_fallback
+
+pub fn check_sync_file_import_export() -> bool {
+    false
+}
+
+pub fn import_sync_file(lg: wlood.util.log.Logger, dmabuf_fd: i32, flags: u32, sync_file_fd: i32) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = (dmabuf_fd, flags, sync_file_fd)
+    wlood.util.log.log_msg(lg, wlood.util.log.ERROR, "DMA-BUF sync_file import IOCTL not available on this system")?
+    false
+}
+
+pub fn export_sync_file(lg: wlood.util.log.Logger, dmabuf_fd: i32, flags: u32) -> i32 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = (dmabuf_fd, flags)
+    wlood.util.log.log_msg(lg, wlood.util.log.ERROR, "DMA-BUF sync_file export IOCTL not available on this system")?
+    -1
+}
+
+test "dmabuf fallback: sync_file always unavailable" {
+    assert !check_sync_file_import_export()
+}

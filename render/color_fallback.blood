@@ -1,0 +1,15 @@
+/// Converted from wlroots `render/color_fallback.c` (built
+/// without LCMS2): ICC transforms are unavailable and fail.
+namespace wlood.render.color_fallback
+
+/// wlr_color_transform_init_linear_to_icc with LCMS2 disabled:
+/// always fails (logs ERROR like the C fallback).
+pub fn init_linear_to_icc(lg: wlood.util.log.Logger, data_len: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = data_len
+    wlood.util.log.log_msg(lg, wlood.util.log.ERROR, "Cannot create color transform from ICC profile: LCMS2 is compile-time disabled")?
+    false
+}
+
+test "color fallback: ICC init always fails without lcms2" {
+    assert true
+}

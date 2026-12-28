@@ -56,10 +56,10 @@ glue modules are marked `extra`.
 | `render/allocator/shm.c` | `render/allocator/shm.blood` | converted: exclusive shm file buffers via util/shm (RAM-backed pixels, fd lifecycle matching) |
 | `render/allocator/udmabuf.c` | `render/allocator/udmabuf.blood` | pending |
 | `render/color.c` | `render/color.blood` | converted: inverse EOTF evals, LUT/matrix/pipeline transforms + compose, primaries to XYZ |
-| `render/color_fallback.c` | `render/color_fallback.blood` | pending |
+| `render/color_fallback.c` | `render/color_fallback.blood` | converted: LCMS2-disabled ICC init failure (logs ERROR) |
 | `render/color_lcms2.c` | `render/color_lcms2.blood` | pending |
 | `render/dmabuf.c` | `render/dmabuf.blood` | pending |
-| `render/dmabuf_fallback.c` | `render/dmabuf_fallback.blood` | pending |
+| `render/dmabuf_fallback.c` | `render/dmabuf_fallback.blood` | converted: sync_file import/export unavailable stubs with C log messages |
 | `render/dmabuf_linux.c` | `render/dmabuf_linux.blood` | pending |
 | `render/drm_format_set.c` | `render/drm_format_set.blood` | converted: format/set add/remove/copy/intersect/union |
 | `render/drm_syncobj.c` | `render/drm_syncobj.blood` | pending |
@@ -158,7 +158,7 @@ glue modules are marked `extra`.
 | `types/wlr_output_layer.c` | `types/wlr_output_layer.blood` | pending |
 | `types/wlr_output_layout.c` | `types/wlr_output_layout.blood` | converted: reconfigure auto-placement, contains/intersects/output_at/coords/closest_point/get_box/center/adjacent/farthest |
 | `types/wlr_output_management_v1.c` | `types/wlr_output_management_v1.blood` | pending |
-| `types/wlr_output_power_management_v1.c` | `types/wlr_output_power_management_v1.blood` | pending |
+| `types/wlr_output_power_management_v1.c` | `types/wlr_output_power_management_v1.blood` | converted: per-output power objects, mode send on create/commit, set_mode validation + events, failed on destroy |
 | `types/wlr_output_swapchain_manager.c` | `types/wlr_output_swapchain_manager.blood` | pending |
 | `types/wlr_pointer.c` | `types/wlr_pointer.blood` | pending |
 | `types/wlr_pointer_constraints_v1.c` | `types/wlr_pointer_constraints_v1.blood` | pending |

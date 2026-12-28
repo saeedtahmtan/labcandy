@@ -1,0 +1,116 @@
+/// Converted from wlroots
+/// `types/wlr_output_power_management_v1.c`: per-output power
+/// objects (mode event on create/commit-enabled-change,
+/// failed event on output destroy), set_mode requests emit
+/// the manager set_mode signal (recorded here as pending
+/// events for the compositor to consume). Modes:
+/// zwlr_output_power_v1_mode off=0, on=1.
+namespace wlood.types.wlr_output_power_management_v1
+
+pub const MODE_OFF: i64 = 0
+pub const MODE_ON: i64 = 1
+
+pub struct OutputPower {
+    pub output_name: str,
+    pub mode: i64,
+    pub inert: bool,
+}
+
+pub struct SetModeEvent {
+    pub output_name: str,
+    pub mode: i64,
+}
+
+pub struct OutputPowerManager {
+    pub items: Vec<OutputPower>,
+    pub pending_events: Vec<SetModeEvent>,
+}
+
+pub fn new_manager() -> OutputPowerManager {
+    OutputPowerManager { items: std.Vec.new(), pending_events: std.Vec.new() }
+}
+
+pub fn find(mgr: OutputPowerManager, output_name: str) -> i64 {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].output_name == output_name && !mgr.items[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// manager get_output_power: creates object and sends
+/// current mode immediately. Returns (index, mode sent).
+pub fn get_output_power(mut mgr: OutputPowerManager, output_name: str, output_enabled: bool) -> (u64, i64) {
+    let mode = if output_enabled { MODE_ON } else { MODE_OFF }
+    let idx = find(mgr, output_name.clone())
+    if idx >= 0 {
+        return (idx.to_u64(), mgr.items[idx.to_u64()].mode)
+    }
+    let at = mgr.items.len()
+    mgr.items.push(OutputPower { output_name: output_name.clone(), mode, inert: false })
+    (at, mode)
+}
+
+/// output_power_handle_set_mode: validates mode (v1: 0/1),
+/// queues set_mode event. Returns false on invalid mode
+/// (C posts INVALID_MODE protocol error).
+pub fn set_mode(mut mgr: OutputPowerManager, idx: u64, mode: i64) -> bool {
+    if mgr.items[idx].inert {
+        return false
+    }
+    if mode != MODE_OFF && mode != MODE_ON {
+        return false
+    }
+    let name = mgr.items[idx].output_name.clone()
+    mgr.pending_events.push(SetModeEvent { output_name: name, mode })
+    true
+}
+
+/// Drain queued set_mode events (signal emission point).
+pub fn drain_events(mut mgr: OutputPowerManager) -> Vec<SetModeEvent> {
+    let out = mgr.pending_events.clone()
+    mgr.pending_events = std.Vec.new()
+    out
+}
+
+/// handle_output_commit: on ENABLED change, mode event fires.
+/// Returns mode to send when changed, else -1.
+pub fn on_output_commit(mut mgr: OutputPowerManager, idx: u64, enabled: bool) -> i64 {
+    if mgr.items[idx].inert {
+        return -1
+    }
+    let mode = if enabled { MODE_ON } else { MODE_OFF }
+    if mgr.items[idx].mode == mode {
+        return -1
+    }
+    mgr.items[idx].mode = mode
+    mode
+}
+
+/// handle_output_destroy: failed event + destroy. Returns
+/// true when a live object was destroyed (failed sent).
+pub fn on_output_destroyed(mut mgr: OutputPowerManager, output_name: str) -> bool {
+    let idx = find(mgr, output_name)
+    if idx < 0 {
+        return false
+    }
+    mgr.items[idx.to_u64()].inert = true
+    true
+}
+
+test "output power: create sends mode, set_mode validation, commit dedupe" {
+    let mgr = new_manager()
+    let (idx, mode) = get_output_power(mut mgr, "HDMI-A-1", true)
+    assert mode == MODE_ON
+    assert !set_mode(mut mgr, idx, 7)
+    assert set_mode(mut mgr, idx, MODE_OFF)
+    let events = drain_events(mut mgr)
+    assert events.len() == 1 && events[0].mode == MODE_OFF
+    assert on_output_commit(mut mgr, idx, true) == -1
+    assert on_output_commit(mut mgr, idx, false) == MODE_OFF
+    assert on_output_destroyed(mut mgr, "HDMI-A-1")
+    assert !set_mode(mut mgr, idx, MODE_ON)
+}
