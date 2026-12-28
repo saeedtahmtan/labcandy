@@ -1,0 +1,146 @@
+/// The scene: one software framebuffer everything is drawn into.
+///
+/// Clients contribute `wl_shm` buffers; the compositor draws its own
+/// decorations (window border and titlebar) around them in the same
+/// pass, so UI is never a separate window. Drawing is per-pixel
+/// software rendering for now — correct first, fast (damage tracking,
+/// row copies, GPU) later.
+namespace labcandy.scene
+
+/// An XRGB8888 framebuffer, row-major, no padding.
+pub struct Frame {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+pub fn new(width: u32, height: u32) -> Frame {
+    let f = Frame { width, height, pixels: std.Vec.with_capacity_u8(width.to_u64() * height.to_u64() * 4) }
+    for _ in 0..width.to_u64() * height.to_u64() {
+        std.Vec.push_u32_le(mut f.pixels, 0xff202028)
+    }
+    f
+}
+
+pub fn set_pixel(mut f: Frame, x: i64, y: i64, color: u32) {
+    if x < 0 || y < 0 || x >= f.width.to_i64() || y >= f.height.to_i64() {
+        return
+    }
+    let at = (y.to_u64() * f.width.to_u64() + x.to_u64()) * 4
+    std.Vec.put_u32_le(mut f.pixels, at, color)
+}
+
+pub fn get_pixel(f: Frame, x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= f.width.to_i64() || y >= f.height.to_i64() {
+        return 0
+    }
+    let at = (y.to_u64() * f.width.to_u64() + x.to_u64()) * 4
+    let p = f.pixels
+    p[at].to_u32() | p[at + 1].to_u32() << 8 | p[at + 2].to_u32() << 16 | p[at + 3].to_u32() << 24
+}
+
+/// Darken a pixel toward `shadow` by `alpha` (0..1): the soft window
+/// shadow, evaluated per pixel from the same distance field that
+/// draws the border.
+pub fn shade_pixel(mut f: Frame, x: i64, y: i64, shadow: u32, alpha: f64) {
+    if alpha <= 0.0 {
+        return
+    }
+    let c = get_pixel(f, x, y)
+    let t = (alpha * 255.0).to_u32()
+    let r = ((c >> 16 & 0xff) * (255 - t) + (shadow >> 16 & 0xff) * t) / 255
+    let g = ((c >> 8 & 0xff) * (255 - t) + (shadow >> 8 & 0xff) * t) / 255
+    let b = ((c & 0xff) * (255 - t) + (shadow & 0xff) * t) / 255
+    set_pixel(mut f, x, y, 0xff000000 | r << 16 | g << 8 | b)
+}
+
+/// Copy a client `wl_shm` buffer into the frame at (dx, dy).
+/// Source pixels are read one by one for now.
+pub fn blit(mut f: Frame, src: std.SharedReadMap, stride: u64, width: u64, height: u64, dx: i64, dy: i64) {
+    for row in 0..height {
+        for col in 0..width {
+            let px = src.load_u32_le(row * stride + col * 4)
+            set_pixel(mut f, dx + col.to_i64(), dy + row.to_i64(), px)
+        }
+    }
+}
+
+/// Signed distance to a rounded rectangle centered at (cx, cy) with
+/// half extents (hx, hy) and corner radius r. Negative inside.
+fn rounded_box_sdf(px: f64, py: f64, cx: f64, cy: f64, hx: f64, hy: f64, r: f64) -> f64 {
+    let qx = std.f64.abs(px - cx) - hx + r
+    let qy = std.f64.abs(py - cy) - hy + r
+    let ax = if qx > 0.0 { qx } else { 0.0 }
+    let ay = if qy > 0.0 { qy } else { 0.0 }
+    let outside = std.f64.sqrt(ax * ax + ay * ay)
+    let inside = if qx > qy { qx } else { qy }
+    let m = if inside < 0.0 { inside } else { 0.0 }
+    outside + m - r
+}
+
+/// Window decoration drawn by the compositor itself: layered soft
+/// shadow, border ring, and titlebar fill, all from one SDF pass
+/// over the decoration band (never a separate surface).
+pub struct Decoration {
+    pub border: u32
+    pub titlebar: u32
+    pub shadow: u32
+    pub border_width: i64
+    pub titlebar_height: i64
+    pub radius: f64
+}
+
+pub fn draw_decoration(mut f: Frame, x: i64, y: i64, width: i64, height: i64, d: Decoration) {
+    let bw = d.border_width.to_f64()
+    let top = y.to_f64() - d.titlebar_height.to_f64() - bw // outer top edge
+    let left = x.to_f64() - bw
+    let right = x.to_f64() + width.to_f64() + bw
+    let bottom = y.to_f64() + height.to_f64()
+    let cx = (left + right) / 2.0
+    let cy = (top + bottom) / 2.0
+    let hx = (right - left) / 2.0
+    let hy = (bottom - top) / 2.0
+    let r = d.radius
+    // Band: everything within 72px outside the border box.
+    let x0 = left.to_i64() - 72
+    let x1 = right.to_i64() + 72
+    let y0 = top.to_i64() - 72
+    let y1 = bottom.to_i64() + 72
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let dist = rounded_box_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, cx, cy, hx, hy, r)
+            if dist > 72.0 {
+                continue
+            }
+            if dist > 0.0 {
+                // Soft shadow: smoothstep falloff of the distance.
+                let t = 0.5 - dist / 96.0
+                if t > 1.0 { t = 1.0 }
+                if t < 0.0 { t = 0.0 }
+                let cov = t * t * (3.0 - 2.0 * t)
+                shade_pixel(mut f, px, py, d.shadow, cov * 0.45)
+                continue
+            }
+            // Inside the border box: titlebar fill above the client,
+            // border ring between the outer and inner rounded rects.
+            let in_titlebar = py.to_f64() < y.to_f64()
+            let inner = rounded_box_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, cx, cy, hx - bw, hy - bw, r - bw)
+            if in_titlebar && inner <= 0.0 {
+                set_pixel(mut f, px, py, d.titlebar)
+            } else if inner > 0.0 {
+                set_pixel(mut f, px, py, d.border)
+            }
+        }
+    }
+}
+
+test "blit and decoration write pixels" {
+    let f = new(16, 16)
+    set_pixel(mut f, 3, 4, 0xff112233)
+    assert get_pixel(f, 3, 4) == 0xff112233
+    draw_decoration(mut f, 8, 8, 4, 4, Decoration {
+        border: 0xffaaaaaa, titlebar: 0xffeeeeee, shadow: 0xff000000,
+        border_width: 1, titlebar_height: 2, radius: 2.0,
+    })
+    assert get_pixel(f, 8, 6) == 0xffeeeeee
+}

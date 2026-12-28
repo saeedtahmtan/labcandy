@@ -1,0 +1,100 @@
+/// labcandy — a macOS-like Wayland compositor in Blood.
+///
+/// One process, one scene: client surfaces and the compositor's own
+/// decorations are drawn together into a single framebuffer.
+/// See README.md for the architecture and roadmap.
+namespace labcandy
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    provide { std.sys.Host, labcandy.fdpass.FdPass, std.Unsafe, std.os.Libc } {
+        let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+        // Our own socket: LABCANDY_SOCKET (default wayland-1). Set it
+        // to something else when nested so we never steal the host's.
+        let sock_name = std.sys.Env.var("LABCANDY_SOCKET") ?? "wayland-1"
+        let path = "${runtime}/${sock_name}"
+        // Remove a stale socket from a previous run, then listen.
+        try { std.sys.Fs.remove(path)? } catch { _ => {} }
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer std.os.close_quiet(move listener)
+        std.sys.Stdio.write_out("labcandy: listening on ${path}\n")?
+        // Nested presentation: a client connection to the host
+        // compositor, used as our output when LABCANDY_HOST_SOCKET
+        // is set (e.g. $XDG_RUNTIME_DIR/wayland-0). Without it we
+        // run headless: frames render but are not shown.
+        let nested = match std.sys.Env.var("LABCANDY_HOST_SOCKET") {
+            .Some(host_path) => labcandy.nested.open(host_path, labcandy.server.OUTPUT_W, labcandy.server.OUTPUT_H)?,
+            .None => {
+                let (dummy_fd, other) = std.sys.Unix.pair()?
+                std.os.close_quiet(other)
+                labcandy.nested.Nested {
+                    fd: dummy_fd, out: std.Vec.new(), out_fds: std.Vec.new(),
+                    map: std.SharedReadWriteMap.empty(),
+                    width: labcandy.server.OUTPUT_W, height: labcandy.server.OUTPUT_H,
+                    surface: 0, buffer: 0, connected: false, next_id: 10,
+                }
+            }
+        }
+        defer labcandy.nested.close(move nested)
+        std.sys.Stdio.write_out("labcandy: nested output ${if nested.connected { "on" } else { "off (headless)" }}\n")?
+        loop {
+            let conn = std.sys.Unix.accept(listener)?
+            serve_client(move conn, mut nested)?
+        }
+    }
+    0
+}
+
+/// Serve one client until it disconnects: receive chunks (with any
+/// descriptors), dispatch every complete message, flush replies,
+/// and re-render the scene after commits.
+fn serve_client(move conn: std.os.Fd, mut nested: labcandy.nested.Nested) needs { std.sys.Host, labcandy.fdpass.FdPass, std.Unsafe, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let raw = conn.borrow().raw_fd()
+    defer std.os.close_quiet(move conn)
+    let client = labcandy.server.new_client()
+    defer labcandy.server.close_client(move client)
+    let frame = labcandy.scene.new(labcandy.server.OUTPUT_W, labcandy.server.OUTPUT_H)
+    let buf = std.buf.filled(262144, 0u8)
+    let fd_buf = std.buf.filled(28, 0i32)
+    loop {
+        let nfds_out = std.buf.filled(1, 0u32)
+        let n = labcandy.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
+        if n <= 0 {
+            break
+        }
+        let count = n.to_u64()
+        let fds = std.buf.view_of(fd_buf)
+        let have_fds = nfds_out.view_of()[0]
+        let fd_pos = 0u64
+        let at = 0u64
+        let view = std.buf.view_of(buf)
+        while at + 8 <= count {
+            let header = labcandy.wire.decode_header(view, at)
+            if header is .Some(h) {
+                if h.size.to_u64() < 8 || at + h.size.to_u64() > count {
+                    break // incomplete message: wait for more bytes
+                }
+                labcandy.server.dispatch(mut client, h, view[at + 8 .. at + h.size.to_u64()], fds[0..have_fds.to_u64()], mut fd_pos)?
+                at = at + h.size.to_u64()
+            } else {
+                break
+            }
+        }
+        if client.out.len() > 0 {
+            let _sent = labcandy.fdpass.FdPass.send_fds(raw, client.out.view_of(), client.out_fds.view_of())
+            client.out = std.Vec.new()
+            client.out_fds = std.Vec.new()
+        }
+        if client.dirty {
+            client.dirty = false
+            labcandy.server.render(mut client, mut frame)?
+            labcandy.nested.present(mut nested, frame)
+        }
+        if nfds_out.view_of()[0] > 0 {
+            // Descriptors not consumed by a request this round would
+            // leak; close the leftovers.
+            for i in fd_pos..have_fds.to_u64() {
+                std.os.close(std.os.from_raw(fds[i]))?
+            }
+        }
+    }
+}

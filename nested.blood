@@ -1,0 +1,234 @@
+/// Nested presentation: labcandy as a Wayland client of the host
+/// compositor it was started from.
+///
+/// The compositor renders everything into one software framebuffer
+/// (scene.blood). This module shows that framebuffer in a host
+/// window by committing it as a wl_shm buffer on a plain wl_surface
+/// — no xdg decoration of our own, the host window *is* our output.
+/// It is only used when LABCANDY_HOST_SOCKET names the host socket;
+/// without it labcandy runs headless (render-only, for tests).
+namespace labcandy.nested
+
+pub struct Nested {
+    pub fd: std.os.Fd
+    pub out: Vec<u8>
+    pub out_fds: Vec<i32>
+    pub map: std.SharedReadWriteMap
+    pub width: u32
+    pub height: u32
+    pub surface: u32
+    pub buffer: u32
+    pub connected: bool
+    pub next_id: u32
+}
+
+fn alloc_id(mut n: Nested) -> u32 {
+    // Ids 1..9 are reserved by the protocol (display = 1). Our
+    // objects start at 10 and only ever grow within one connection.
+    let id = n.next_id
+    n.next_id = n.next_id + 1
+    id
+}
+
+/// Append a request header; args are put_*'d next, then finish_req.
+fn begin_req(mut n: Nested, object: u32, opcode: u16) -> u64 {
+    labcandy.wire.begin(mut n.out, object, opcode)
+}
+
+fn finish_req(mut n: Nested, at: u64, object: u32, opcode: u16) {
+    labcandy.wire.finish(mut n.out, at, object, opcode)
+}
+
+/// Flush queued requests (with any pending descriptors) to the host.
+fn flush(mut n: Nested) needs { labcandy.fdpass.FdPass } {
+    if n.out.len() == 0 {
+        return
+    }
+    let raw = n.fd.borrow().raw_fd()
+    let _sent = labcandy.fdpass.FdPass.send_fds(raw, n.out.view_of(), n.out_fds.view_of())
+    n.out = std.Vec.new()
+    n.out_fds = std.Vec.new()
+}
+
+/// Read one chunk of host events and parse registry globals until
+/// the sync callback lands. Returns the (compositor, shm) globals.
+fn handshake(mut n: Nested) -> (u32, u32) needs { labcandy.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    // wl_display.get_registry(2), then wl_display.sync(3).
+    let at = begin_req(mut n, 1, 1)
+    labcandy.wire.put_u32(mut n.out, 2)
+    finish_req(mut n, at, 1, 1)
+    let at2 = begin_req(mut n, 1, 0)
+    labcandy.wire.put_u32(mut n.out, 3)
+    finish_req(mut n, at2, 1, 0)
+    flush(mut n)
+    let compositor_name = 0u32
+    let shm_name = 0u32
+    let compositor_version = 0u32
+    let shm_version = 0u32
+    let buf = std.buf.filled(65536, 0u8)
+    let fd_buf = std.buf.filled(28, 0i32)
+    let nfds_out = std.buf.filled(1, 0u32)
+    let raw = n.fd.borrow().raw_fd()
+    let done = false
+    while !done {
+        let count = labcandy.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
+        if count <= 0 {
+            break
+        }
+        let view = std.buf.view_of(buf)
+        let total = count.to_u64()
+        let at3 = 0u64
+        while at3 + 8 <= total {
+            let h = labcandy.wire.decode_header(view, at3)
+            if h is .Some(hh) {
+                let args = view[at3 + 8 .. at3 + hh.size.to_u64()]
+                let r = labcandy.wire.Reader { bytes: args, pos: 0 }
+                if hh.object == 2 && hh.opcode == 0 {
+                    // wl_registry.global(name, interface, version)
+                    let name = labcandy.wire.read_u32(mut r) ?? 0
+                    let iface = labcandy.wire.read_string(mut r) ?? b""
+                    let version = labcandy.wire.read_u32(mut r) ?? 0
+                    if iface == b"wl_compositor" {
+                        compositor_name = name
+                        compositor_version = version
+                    }
+                    if iface == b"wl_shm" {
+                        shm_name = name
+                        shm_version = version
+                    }
+                }
+                if hh.object == 3 && hh.opcode == 0 {
+                    done = true // wl_callback.done: roundtrip complete
+                }
+                at3 = at3 + hh.size.to_u64()
+            } else {
+                break
+            }
+        }
+    }
+    // Bind what we will use. Ids are allocated in order: the caller
+    // reads them back from the returned names via bind_global.
+    let _keep = (compositor_version, shm_version)
+    (compositor_name, shm_name)
+}
+
+fn bind_global(mut n: Nested, registry: u32, name: u32, iface: [u8], version: u32, id: u32) {
+    let at = begin_req(mut n, registry, 0)
+    labcandy.wire.put_u32(mut n.out, name)
+    labcandy.wire.put_u32(mut n.out, iface.len().to_u32() + 1)
+    labcandy.wire.put_string(mut n.out, iface)
+    labcandy.wire.put_u32(mut n.out, version)
+    labcandy.wire.put_u32(mut n.out, id)
+    finish_req(mut n, at, registry, 0)
+}
+
+/// Consume a half-open Nested on a failure path: close its socket
+/// and unmap its (possibly empty) framebuffer.
+pub fn close(move n: Nested) needs { std.os.Libc } {
+    let fd = move n.fd
+    std.os.close_quiet(move fd)
+    let m = move n.map
+    try { std.SharedReadWriteMap.close(move m)? } catch { std.os.Errno { .. } => {} }
+}
+
+/// Connect to the host compositor at `socket_path` and create the
+/// output surface plus its wl_shm buffer of `width` x `height`.
+pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { labcandy.fdpass.FdPass, std.sys.Unix, std.sys.Env, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let fd = std.sys.Unix.connect(socket_path)?
+    let n = Nested {
+        fd,
+        out: std.Vec.new(),
+        out_fds: std.Vec.new(),
+        map: std.SharedReadWriteMap.empty(),
+        width,
+        height,
+        surface: 0,
+        buffer: 0,
+        connected: false,
+        next_id: 10,
+    }
+    errdefer close(move n)
+    let (compositor_name, shm_name) = handshake(mut n)?
+    if compositor_name == 0 || shm_name == 0 {
+        fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: socket_path.clone() }
+    }
+    let compositor = alloc_id(mut n)
+    let shm = alloc_id(mut n)
+    bind_global(mut n, 2, compositor_name, b"wl_compositor", 4, compositor)
+    bind_global(mut n, 2, shm_name, b"wl_shm", 1, shm)
+    let surface = alloc_id(mut n)
+    let at = begin_req(mut n, compositor, 0)
+    labcandy.wire.put_u32(mut n.out, surface)
+    finish_req(mut n, at, compositor, 0)
+    flush(mut n)
+    // Backing file for the pool: any mmap-able fd works for wl_shm.
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let path = "${runtime}/labcandy-frame"
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    let size = width.to_u64() * height.to_u64() * 4
+    try { std.sys.Fs.truncate(file, size)? } catch { std.sys.IoError { .. } => {} }
+    let map = try { std.sys.mmap_shm_rw_fd(file)? } catch { std.sys.IoError { .. } => std.SharedReadWriteMap.empty() }
+    let pool = alloc_id(mut n)
+    let at2 = begin_req(mut n, shm, 0)
+    labcandy.wire.put_u32(mut n.out, pool)
+    labcandy.wire.put_i32(mut n.out, size.to_i64().to_i32())
+    finish_req(mut n, at2, shm, 0)
+    let raw = file.borrow().raw_fd()
+    std.Vec.push(mut n.out_fds, raw)
+    flush(mut n)
+    let buffer = alloc_id(mut n)
+    let at3 = begin_req(mut n, pool, 0)
+    labcandy.wire.put_u32(mut n.out, buffer)
+    labcandy.wire.put_i32(mut n.out, 0)
+    labcandy.wire.put_i32(mut n.out, width.to_i32())
+    labcandy.wire.put_i32(mut n.out, height.to_i32())
+    labcandy.wire.put_i32(mut n.out, (width * 4).to_i32())
+    labcandy.wire.put_u32(mut n.out, 0) // WL_SHM_FORMAT_ARGB8888
+    finish_req(mut n, at3, pool, 0)
+    flush(mut n)
+    std.os.close_quiet(move file)
+    let old_map = std.mem.replace(mut n.map, move map)
+    std.SharedReadWriteMap.close(move old_map)?
+    n.surface = surface
+    n.buffer = buffer
+    n.connected = true
+    n
+}
+
+/// Copy the compositor framebuffer into the host buffer, attach it,
+/// damage the whole surface and commit.
+pub fn present(mut n: Nested, frame: labcandy.scene.Frame) needs { labcandy.fdpass.FdPass } {
+    if !n.connected {
+        return
+    }
+    let handle = n.map.handle()
+    let pin_opt = handle.try_pin()
+    match move pin_opt {
+        .Some(pin) => {
+            let pixels = frame.pixels.view_of()
+            let count = frame.width.to_u64() * frame.height.to_u64()
+            for i in 0..count {
+                let at = i * 4
+                let px = pixels[at].to_u32() | pixels[at + 1].to_u32() << 8 | pixels[at + 2].to_u32() << 16 | pixels[at + 3].to_u32() << 24
+                let _ok = pin.store_u32_le(at, px)
+            }
+            pin.fence_release()
+            std.SharedRwPin.release(move pin)
+        }
+        .None => {},
+    }
+    let at = begin_req(mut n, n.surface, 1) // attach(buffer, 0, 0)
+    labcandy.wire.put_u32(mut n.out, n.buffer)
+    labcandy.wire.put_fixed(mut n.out, 0)
+    labcandy.wire.put_fixed(mut n.out, 0)
+    finish_req(mut n, at, n.surface, 1)
+    let at2 = begin_req(mut n, n.surface, 9) // damage_buffer(0,0,w,h)
+    labcandy.wire.put_i32(mut n.out, 0)
+    labcandy.wire.put_i32(mut n.out, 0)
+    labcandy.wire.put_i32(mut n.out, n.width.to_i32())
+    labcandy.wire.put_i32(mut n.out, n.height.to_i32())
+    finish_req(mut n, at2, n.surface, 9)
+    let at3 = begin_req(mut n, n.surface, 6) // commit
+    finish_req(mut n, at3, n.surface, 6)
+    flush(mut n)
+}

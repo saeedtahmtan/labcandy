@@ -1,0 +1,9 @@
+Package {
+    name: "labcandy"
+    version: "0.1.0"
+    entry: "labcandy.main"
+    ffi: Ffi {
+        symbols: ["labcandy_recv_fds", "labcandy_send_fds"]
+        linux: Link { c_sources: ["native/fdpass.c"] }
+    }
+}

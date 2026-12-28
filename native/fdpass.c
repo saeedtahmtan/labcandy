@@ -1,0 +1,79 @@
+/* fd passing for the Wayland socket: the one syscall surface Blood's
+ * stdlib does not wrap. Everything else (protocol, objects, rendering)
+ * is implemented in Blood itself; this file only moves bytes+fds. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <sys/msg.h>
+#include <sys/socket.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+
+/* Receive up to len bytes and up to maxfds descriptors.
+ * On success returns bytes read (>=0) and stores the descriptor count
+ * in *nfds_out. Returns -1 with errno preserved on error. */
+int64_t labcandy_recv_fds(int fd, uint8_t *buf, uint64_t len,
+                          int32_t *fds, uint64_t maxfds, uint32_t *nfds_out)
+{
+    char control[CMSG_SPACE(sizeof(int32_t) * 28)];
+    struct iovec iov = { .iov_base = buf, .iov_len = len };
+    struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = control,
+        .msg_controllen = sizeof(control),
+    };
+    ssize_t n;
+    do {
+        n = recvmsg(fd, &msg, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0)
+        return -1;
+
+    uint32_t count = 0;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+            uint64_t got = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int32_t);
+            int32_t *data = (int32_t *)CMSG_DATA(c);
+            for (uint64_t i = 0; i < got && count < maxfds; i++)
+                fds[count++] = data[i];
+            for (uint64_t i = count; i < got; i++)
+                close(data[i]); /* excess descriptors: drop them */
+        }
+    }
+    *nfds_out = count;
+    return (int64_t)n;
+}
+
+/* Send len bytes plus nfds descriptors (may be 0). Returns bytes
+ * written or -1 with errno preserved. Retries short writes for the
+ * data portion by looping in the caller (messages here are small). */
+int64_t labcandy_send_fds(int fd, const uint8_t *buf, uint64_t len,
+                          const int32_t *fds, uint64_t nfds)
+{
+    char control[CMSG_SPACE(sizeof(int32_t) * 28)];
+    struct iovec iov = { .iov_base = (void *)buf, .iov_len = len };
+    struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = control,
+        .msg_controllen = sizeof(control),
+    };
+    if (nfds > 0) {
+        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN((size_t)nfds * sizeof(int32_t));
+        memcpy(CMSG_DATA(c), fds, (size_t)nfds * sizeof(int32_t));
+        msg.msg_controllen = c->cmsg_len;
+    } else {
+        msg.msg_control = NULL;
+        msg.msg_controllen = 0;
+    }
+    ssize_t n;
+    do {
+        n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    return (int64_t)n;
+}

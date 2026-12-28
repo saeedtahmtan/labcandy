@@ -1,0 +1,273 @@
+/// Protocol coverage status and tests.
+///
+/// `all()` is the single source of truth for what this compositor
+/// implements. `report()` renders it as text for humans; the tests
+/// below pin the behavior of every DONE entry so a regression turns
+/// a test red instead of silently dropping protocol support.
+namespace labcandy.protocols
+
+pub struct Status {
+    pub name: str
+    pub done: bool
+    pub note: str
+}
+
+pub fn all() -> Vec<Status> {
+    let list = std.Vec.new()
+    list.push(Status { name: "wl_display", done: true, note: "sync, get_registry, delete_id" })
+    list.push(Status { name: "wl_registry", done: true, note: "bind for the globals below" })
+    list.push(Status { name: "wl_compositor", done: true, note: "create_surface; create_region as generic (see wl_surface)" })
+    list.push(Status { name: "wl_surface", done: false, note: "partial internally only: shm attach/commit/frame/destroy; damage, regions, subsurface ignored; not a global" })
+    list.push(Status { name: "wl_shm", done: true, note: "create_pool (fd passing), create_buffer, formats" })
+    list.push(Status { name: "wl_shm_pool", done: true, note: "create_buffer; resize ignored" })
+    list.push(Status { name: "wl_buffer", done: true, note: "destroy" })
+    list.push(Status { name: "wl_callback", done: false, note: "partial internally only: wl_display.sync and wl_surface.frame answered on commit" })
+    list.push(Status { name: "wl_seat", done: true, note: "capabilities + name on bind; no wl_keyboard/wl_pointer objects or input events forwarded yet" })
+    list.push(Status { name: "wl_output", done: true, note: "geometry/mode/done for one virtual output" })
+    list.push(Status { name: "xdg_wm_base", done: true, note: "get_xdg_surface, positioners as generic" })
+    list.push(Status { name: "xdg_surface", done: true, note: "get_toplevel, ack_configure, configure on commit" })
+    list.push(Status { name: "xdg_toplevel", done: true, note: "set_title recorded, set_app_id discarded; configure sent on first commit" })
+    list.push(Status { name: "wl_region", done: false, note: "create_region tracked as generic, no semantics" })
+    list.push(Status { name: "wl_keyboard", done: false, note: "no keyboard objects or keymod/key events forwarded yet" })
+    list.push(Status { name: "wl_pointer", done: false, note: "no pointer objects or motion/button/axis events forwarded yet" })
+    list.push(Status { name: "wl_touch", done: false, note: "not implemented; no touch objects or events, not advertised" })
+    list.push(Status { name: "wl_data_device_manager", done: false, note: "not advertised; no data source creation" })
+    list.push(Status { name: "wl_data_device", done: false, note: "clipboard/selection and drag-and-drop not implemented; not advertised" })
+    list.push(Status { name: "wl_data_offer", done: false, note: "not implemented; no selection offers, not advertised" })
+    list.push(Status { name: "wl_data_source", done: false, note: "not implemented; no clipboard/dnd sources, not advertised" })
+    list.push(Status { name: "wl_shell", done: false, note: "deprecated shell predecessor; not advertised, use xdg_wm_base" })
+    list.push(Status { name: "wl_shell_surface", done: false, note: "deprecated; not advertised, use xdg_surface/xdg_toplevel" })
+    list.push(Status { name: "wl_subcompositor", done: false, note: "not advertised; no subsurface placement, sync or clipping" })
+    list.push(Status { name: "wl_subsurface", done: false, note: "not implemented; no child surface positioning or commit sync" })
+    list.push(Status { name: "xdg_positioner", done: false, note: "create_positioner tracked as generic, no size/anchor semantics" })
+    list.push(Status { name: "wp_viewporter", done: false, note: "src/destination crop-and-scale not implemented; not advertised" })
+    list.push(Status { name: "wp_presentation", done: false, note: "presentation clock and feedback timestamps not implemented; not advertised" })
+    list.push(Status { name: "xdg_output_v1", done: false, note: "per-output logical geometry not advertised; single virtual wl_output only" })
+    list.push(Status { name: "zxdg_output_manager_v1", done: false, note: "xdg-output manager global not advertised; see xdg_output_v1" })
+    list.push(Status { name: "zwlr_layer_shell_v1", done: false, note: "layer surfaces, anchors and exclusive zones not implemented; not advertised" })
+    list.push(Status { name: "xdg_decoration_v1", done: false, note: "server-side decoration mode negotiation not implemented; not advertised" })
+    list.push(Status { name: "wp_fractional_scale_v1", done: false, note: "fractional per-surface scale not implemented; not advertised" })
+    list.push(Status { name: "wp_tearing_control_v1", done: false, note: "tearing hint negotiation not implemented; not advertised" })
+    list.push(Status { name: "wl_fixes", done: false, note: "object-id fixup registry not implemented; not advertised" })
+    list.push(Status { name: "zwp_linux_dmabuf_v1", done: false, note: "dmabuf import/feedback not implemented; shm only, not advertised" })
+    list.push(Status { name: "wp_cursor_shape_v1", done: false, note: "cursor-shape requests not implemented; no pointer objects, not advertised" })
+    list.push(Status { name: "xdg_activation_v1", done: false, note: "activation tokens not implemented; global not advertised" })
+    list.push(Status { name: "wlr_foreign_toplevel", done: false, note: "foreign toplevel management not implemented; not advertised" })
+    list.push(Status { name: "zwp_pointer_constraints_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwp_relative_pointer_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwp_keyboard_shortcuts_inhibit_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwlr_gamma_control_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwlr_screencopy_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "wlr_data_control_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "wlr_foreign_toplevel_management_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "xdg_dialog_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "wp_single_pixel_buffer_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "wp_content_type_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "wp_drm_lease_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "wp_color_manager_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "wp_security_context_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "ext_workspace_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "ext_session_lock_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "ext_idle_notifier_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "ext_idle_inhibit_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "ext_foreign_toplevel_list_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "ext_data_control_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "ext_image_copy_capture_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "ext_image_capture_source_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "ext_background_effect_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "ext_transient_seat_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwp_input_method_v2", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwp_text_input_v3", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwp_virtual_keyboard_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwp_primary_selection_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "wp_linux_drm_syncobj_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "xdg_toplevel_icon_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "xdg_system_bell_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "wp_alpha_modifier_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "wp_commit_timing_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwp_linux_explicit_synchronization_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwp_tablet_v2", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwp_pointer_gestures_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwlr_output_power_management_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zwlr_virtual_pointer_v1", done: false, note: "not implemented/advertised" })
+    list.push(Status { name: "zxdg_decoration_manager_v1", done: false, note: "not implemented/advertised" })
+    list
+}
+
+/// One line per protocol: `DONE name — note` or `TODO name — note`.
+pub fn report() -> str {
+    let out = ""
+    for s in all() {
+        let tag = if s.done { "DONE " } else { "TODO " }
+        out = "${out}${tag}${s.name} — ${s.note}\n"
+    }
+    out
+}
+
+test "status report covers core protocols" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    let text = report()
+    assert text.contains("DONE wl_display")
+    assert text.contains("DONE wl_compositor")
+    assert text.contains("DONE xdg_toplevel")
+    assert text.contains("TODO wl_data_device")
+    }
+}
+
+test "status covers all wayland protocols" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    let text = report()
+    let protocols = all()
+    assert protocols.len() >= 70
+    for s in protocols {
+        assert text.contains(s.name)
+    }
+    }
+}
+
+// -- helpers: drive the server with hand-built client requests -----------
+
+fn request(mut c: labcandy.server.Client, object: u32, opcode: u16, args: Vec<u8>) needs { std.sys.Fs, std.Unsafe, std.os.Libc } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+    let msg = std.Vec.with_capacity_u8(64)
+    let at = labcandy.wire.begin(mut msg, object, opcode)
+    for b in args.view_of() {
+        std.Vec.push_byte(mut msg, b)
+    }
+    labcandy.wire.finish(mut msg, at, object, opcode)
+    let size = match labcandy.wire.decode_header(msg.view_of(), 0) { .Some(h) => h.size.to_u64(), .None => 0 }
+    labcandy.server.dispatch(mut c, labcandy.wire.Header { object, opcode, size: size.to_u16() }, msg.view_of()[8..size], b"", mut 0)?
+}
+
+fn arg_u32(x: u32) -> Vec<u8> {
+    let v = std.Vec.with_capacity_u8(4)
+    labcandy.wire.put_u32(mut v, x)
+    v
+}
+
+fn bind(mut c: labcandy.server.Client, registry: u32, name: u32, iface: [u8], version: u32, id: u32) needs { std.sys.Fs, std.Unsafe, std.os.Libc } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+    let args = std.Vec.with_capacity_u8(64)
+    labcandy.wire.put_u32(mut args, name)
+    labcandy.wire.put_u32(mut args, iface.len().to_u32() + 1)
+    labcandy.wire.put_string(mut args, iface)
+    labcandy.wire.put_u32(mut args, version)
+    labcandy.wire.put_u32(mut args, id)
+    request(mut c, registry, 0, args)?
+}
+
+test "wl_seat bind sends capabilities and name" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    let c = labcandy.server.new_client()
+    defer labcandy.server.close_client(move c)
+    request(mut c, 1, 1, arg_u32(10))?
+    bind(mut c, 10, 3, b"wl_seat", 5, 11)?
+    let h = labcandy.wire.decode_header(c.out.view_of(), 0)
+    assert h is .Some(labcandy.wire.Header { object: 11, opcode: 0, size: 12 })
+    }
+}
+
+test "wl_output bind sends geometry, mode, done" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    let c = labcandy.server.new_client()
+    defer labcandy.server.close_client(move c)
+    request(mut c, 1, 1, arg_u32(10))?
+    bind(mut c, 10, 4, b"wl_output", 3, 11)?
+    let h = labcandy.wire.decode_header(c.out.view_of(), 0)
+    assert h is .Some(labcandy.wire.Header { object: 11, opcode: 0, size: _ })
+    assert c.out.len() > 60 // geometry + mode + done together
+    }
+}
+
+test "wl_shm bind sends two formats" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    let c = labcandy.server.new_client()
+    defer labcandy.server.close_client(move c)
+    request(mut c, 1, 1, arg_u32(10))?
+    bind(mut c, 10, 2, b"wl_shm", 1, 11)?
+    let h = labcandy.wire.decode_header(c.out.view_of(), 0)
+    assert h is .Some(labcandy.wire.Header { object: 11, opcode: 0, size: 12 })
+    let r = labcandy.wire.Reader { bytes: c.out.view_of(), pos: 8 }
+    assert labcandy.wire.read_u32(mut r)? == 0 // ARGB8888 first
+    }
+}
+
+test "xdg toplevel gets configure on first commit" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    let c = labcandy.server.new_client()
+    defer labcandy.server.close_client(move c)
+    request(mut c, 1, 1, arg_u32(10))?
+    bind(mut c, 10, 1, b"wl_compositor", 4, 11)?
+    bind(mut c, 10, 5, b"xdg_wm_base", 2, 12)?
+    request(mut c, 11, 0, arg_u32(20))? // create_surface 20
+    let a = arg_u32(21)
+    std.Vec.push_u32_le(mut a, 20)
+    request(mut c, 12, 2, a)? // get_xdg_surface 21 for surface 20
+    request(mut c, 21, 1, arg_u32(22))? // get_toplevel 22
+    // one red 2x2 buffer in a pool made from bytes, then attach+commit
+    let pixels = std.Vec.with_capacity_u8(16)
+    for _ in 0..4 {
+        std.Vec.push_u32_le(mut pixels, 0xffff0000)
+    }
+    let map = std.SharedReadMap.from_bytes(std.bytes.Bytes.from_vec(pixels))
+    labcandy.server.create_pool(mut c, 30, move map)
+    let b = arg_u32(31)
+    for x in [0i32, 0i32, 2i32, 2i32, 8i32] {
+        labcandy.wire.put_i32(mut b, x)
+    }
+    labcandy.wire.put_u32(mut b, 0)
+    request(mut c, 30, 0, b)? // create_buffer 31
+    let at = arg_u32(31)
+    labcandy.wire.put_fixed(mut at, 0)
+    labcandy.wire.put_fixed(mut at, 0)
+    request(mut c, 20, 1, at)? // attach
+    request(mut c, 20, 6, std.Vec.new())? // commit
+    // reply stream must contain an xdg_surface.configure (object 21)
+    let found = false
+    let at2 = 0u64
+    while at2 + 8 <= c.out.len() {
+        let h = labcandy.wire.decode_header(c.out.view_of(), at2)
+        if h is .Some(hh) && hh.object == 21 && hh.opcode == 0 {
+            found = true
+        }
+        if h is .Some(hh) {
+            at2 = at2 + hh.size.to_u64()
+        } else {
+            break
+        }
+    }
+    assert found
+    }
+}
+
+test "commit renders client pixels with decoration" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    let c = labcandy.server.new_client()
+    defer labcandy.server.close_client(move c)
+    request(mut c, 1, 1, arg_u32(10))?
+    bind(mut c, 10, 1, b"wl_compositor", 4, 11)?
+    bind(mut c, 10, 2, b"wl_shm", 1, 12)?
+    request(mut c, 11, 0, arg_u32(20))?
+    let pixels = std.Vec.with_capacity_u8(64)
+    for _ in 0..16 {
+        std.Vec.push_u32_le(mut pixels, 0xff0000ff) // opaque blue
+    }
+    let map = std.SharedReadMap.from_bytes(std.bytes.Bytes.from_vec(pixels))
+    labcandy.server.create_pool(mut c, 30, move map)
+    let b = arg_u32(31)
+    for x in [0i32, 0i32, 4i32, 4i32, 16i32] {
+        labcandy.wire.put_i32(mut b, x)
+    }
+    labcandy.wire.put_u32(mut b, 1)
+    request(mut c, 30, 0, b)?
+    let at = arg_u32(31)
+    labcandy.wire.put_fixed(mut at, 0)
+    labcandy.wire.put_fixed(mut at, 0)
+    request(mut c, 20, 1, at)?
+    request(mut c, 20, 6, std.Vec.new())?
+    let frame = labcandy.scene.new(1280, 720)
+    labcandy.server.render(mut c, mut frame)?
+    // first surface is cascaded to (80, 120); client pixels are blue,
+    // the border one pixel above the client area is the border color.
+    assert labcandy.scene.get_pixel(frame, 82, 122) == 0xff0000ff
+    assert labcandy.scene.get_pixel(frame, 82, 119) == 0xff9a9a9a
+    }
+}

@@ -1,0 +1,624 @@
+/// The display server core: Wayland objects and request dispatch.
+///
+/// One `Client` is one connected Wayland client with its object
+/// table. Requests mutate the table and queue replies; the caller
+/// (main) owns the socket and the framebuffer. Objects we do not
+/// model yet are tracked as `Generic` so clients can create and
+/// destroy them without erroring the connection.
+namespace labcandy.server
+
+@derive(Copy)
+pub struct SurfaceState {
+    pub buffer: u32
+    pub committed: u32
+    pub frame_cb: u32
+    pub x: i64
+    pub y: i64
+    pub placed: bool
+}
+
+@derive(Copy)
+pub struct PoolState {
+    pub size: i64
+}
+
+pub struct BufferState {
+    pub pool: u32
+    pub offset: u64
+    pub width: i64
+    pub height: i64
+    pub stride: u64
+    pub format: u32
+}
+
+pub struct ToplevelState {
+    pub xdg_surface: u32
+    pub title: Vec<u8>
+    pub sent_configure: bool
+}
+
+pub enum Obj {
+    Gone
+    Display
+    Registry
+    Callback { serial: u32 }
+    Compositor
+    Shm
+    Seat
+    Output
+    XdgWmBase
+    Surface(SurfaceState)
+    Pool(std.SharedReadMap)
+    Buffer(BufferState)
+    XdgSurface { surface: u32, toplevel: u32 }
+    Toplevel(ToplevelState)
+    Generic
+}
+
+pub struct Entry {
+    pub id: u32
+    pub obj: Obj
+}
+
+pub struct Client {
+    pub entries: Vec<Entry>
+    pub out: Vec<u8>
+    pub out_fds: Vec<i32>
+    pub serial: u32
+    pub dirty: bool
+    pub placed_count: i64
+}
+
+pub fn new_client() -> Client {
+    let c = Client {
+        entries: std.Vec.new(),
+        out: std.Vec.new(),
+        out_fds: std.Vec.new(),
+        serial: 0,
+        dirty: false,
+        placed_count: 0,
+    }
+    push_object(mut c, 1, Obj.Display)
+    c
+}
+
+fn push_object(mut c: Client, id: u32, move obj: Obj) {
+    c.entries.push(Entry { id, obj: move obj })
+}
+
+fn index_of(c: Client, id: u32) -> i64 {
+    for i in 0..c.entries.len() {
+        if c.entries[i].id == id {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// Take an object out (leaving `Gone` behind) so it can be mutated
+/// and put back with `put_back`.
+fn take_out(mut c: Client, id: u32) -> Obj {
+    let i = index_of(c, id)
+    if i < 0 {
+        return Obj.Gone
+    }
+    std.mem.replace(mut c.entries[i.to_u64()].obj, Obj.Gone)
+}
+
+fn put_back(mut c: Client, id: u32, move obj: Obj) {
+    let i = index_of(c, id)
+    if i >= 0 {
+        let old = std.mem.replace(mut c.entries[i.to_u64()].obj, move obj)
+        consume_old(move old)
+    } else {
+        consume_old(move obj)
+    }
+}
+
+/// Consume a replaced object, closing any mapping it owned.
+fn consume_old(move old: Obj) {
+    match move old {
+        Obj.Gone => {},
+        Obj.Display => {},
+        Obj.Registry => {},
+        Obj.Callback { serial: _ } => {},
+        Obj.Compositor => {},
+        Obj.Shm => {},
+        Obj.Seat => {},
+        Obj.Output => {},
+        Obj.XdgWmBase => {},
+        Obj.Surface(_) => {},
+        Obj.Pool(m) => {
+            try { std.SharedReadMap.close(move m)? } catch { std.os.Errno { .. } => {} }
+        }
+        Obj.Buffer(_) => {}
+        Obj.XdgSurface { surface: _, toplevel: _ } => {},
+        Obj.Toplevel(t) => {
+            let title = t.title
+            let _keep = title
+        }
+        Obj.Generic => {},
+    }
+}
+
+fn next_serial(mut c: Client) -> u32 {
+    c.serial = c.serial + 1
+    c.serial
+}
+
+/// Consume a whole client, closing every pool mapping it owns.
+pub fn close_client(move c: Client) {
+    for entry in move c.entries {
+        consume_old(move entry.obj)
+    }
+}
+
+// -- outgoing helpers ---------------------------------------------------
+
+fn emit_begin(mut c: Client, object: u32, opcode: u16) -> u64 {
+    labcandy.wire.begin(mut c.out, object, opcode)
+}
+
+fn emit_end(mut c: Client, at: u64, object: u32, opcode: u16) {
+    labcandy.wire.finish(mut c.out, at, object, opcode)
+}
+
+fn send_delete_id(mut c: Client, id: u32) {
+    let at = emit_begin(mut c, 1, 1)
+    labcandy.wire.put_u32(mut c.out, id)
+    emit_end(mut c, at, 1, 1)
+}
+
+fn send_callback_done(mut c: Client, id: u32, serial: u32) {
+    let at = emit_begin(mut c, id, 0)
+    labcandy.wire.put_u32(mut c.out, serial)
+    emit_end(mut c, at, id, 0)
+}
+
+/// Globals announced to every new registry: name, interface, version.
+fn global_count() -> u64 {
+    5
+}
+
+fn global_at(index: u64) -> (u32, [u8], u32) {
+    match index {
+        1 => (1, b"wl_compositor", 4),
+        2 => (2, b"wl_shm", 1),
+        3 => (3, b"wl_seat", 5),
+        4 => (4, b"wl_output", 3),
+        _ => (5, b"xdg_wm_base", 2),
+    }
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn object_for_global(name: [u8]) -> Obj {
+    if bytes_equal(name, b"wl_compositor") {
+        Obj.Compositor
+    } else if bytes_equal(name, b"wl_shm") {
+        Obj.Shm
+    } else if bytes_equal(name, b"wl_seat") {
+        Obj.Seat
+    } else if bytes_equal(name, b"wl_output") {
+        Obj.Output
+    } else if bytes_equal(name, b"xdg_wm_base") {
+        Obj.XdgWmBase
+    } else {
+        Obj.Generic
+    }
+}
+
+fn send_globals(mut c: Client, registry: u32) {
+    for i in 1..global_count() + 1 {
+        let (name, iface, version) = global_at(i)
+        let at = emit_begin(mut c, registry, 0)
+        labcandy.wire.put_u32(mut c.out, name)
+        labcandy.wire.put_u32(mut c.out, iface.len().to_u32() + 1)
+        labcandy.wire.put_string(mut c.out, iface)
+        labcandy.wire.put_u32(mut c.out, version)
+        emit_end(mut c, at, registry, 0)
+    }
+}
+
+fn send_seat_events(mut c: Client, seat: u32) {
+    let at = emit_begin(mut c, seat, 0) // capabilities: pointer|keyboard
+    labcandy.wire.put_u32(mut c.out, 3)
+    emit_end(mut c, at, seat, 0)
+    at = emit_begin(mut c, seat, 1) // name
+    labcandy.wire.put_u32(mut c.out, 6)
+    labcandy.wire.put_string(mut c.out, b"seat0")
+    emit_end(mut c, at, seat, 1)
+}
+
+fn send_output_events(mut c: Client, output: u32) {
+    let at = emit_begin(mut c, output, 0) // geometry
+    labcandy.wire.put_i32(mut c.out, 0)
+    labcandy.wire.put_i32(mut c.out, 0)
+    labcandy.wire.put_i32(mut c.out, 270)
+    labcandy.wire.put_i32(mut c.out, 160)
+    labcandy.wire.put_i32(mut c.out, 0)
+    labcandy.wire.put_u32(mut c.out, 9)
+    labcandy.wire.put_string(mut c.out, b"Labcandy")
+    labcandy.wire.put_u32(mut c.out, 17)
+    labcandy.wire.put_string(mut c.out, b"Virtual output")
+    labcandy.wire.put_i32(mut c.out, 0)
+    emit_end(mut c, at, output, 0)
+    at = emit_begin(mut c, output, 1) // mode: current|preferred
+    labcandy.wire.put_u32(mut c.out, 3)
+    labcandy.wire.put_i32(mut c.out, 1280)
+    labcandy.wire.put_i32(mut c.out, 720)
+    labcandy.wire.put_i32(mut c.out, 60000)
+    emit_end(mut c, at, output, 1)
+    at = emit_begin(mut c, output, 2) // done
+    emit_end(mut c, at, output, 2)
+}
+
+fn send_shm_formats(mut c: Client, shm: u32) {
+    for fmt in [0u32, 1u32] { // ARGB8888, XRGB8888
+        let at = emit_begin(mut c, shm, 0)
+        labcandy.wire.put_u32(mut c.out, fmt)
+        emit_end(mut c, at, shm, 0)
+    }
+}
+
+fn send_configure(mut c: Client, toplevel_id: u32, xdg_id: u32, width: i32, height: i32) {
+    let serial = next_serial(mut c)
+    let at = emit_begin(mut c, xdg_id, 0) // xdg_surface.configure
+    labcandy.wire.put_u32(mut c.out, serial)
+    emit_end(mut c, at, xdg_id, 0)
+    at = emit_begin(mut c, toplevel_id, 0) // xdg_toplevel.configure
+    labcandy.wire.put_i32(mut c.out, width)
+    labcandy.wire.put_i32(mut c.out, height)
+    labcandy.wire.put_u32(mut c.out, 0) // states: empty array
+    emit_end(mut c, at, toplevel_id, 0)
+    at = emit_begin(mut c, toplevel_id, 4) // xdg_toplevel.configure_bounds
+    labcandy.wire.put_i32(mut c.out, width)
+    labcandy.wire.put_i32(mut c.out, height)
+    emit_end(mut c, at, toplevel_id, 4)
+}
+
+// -- pool creation (shared by dispatch and tests) ------------------------
+
+pub fn create_pool(mut c: Client, id: u32, move map: std.SharedReadMap) {
+    push_object(mut c, id, Obj.Pool(move map))
+}
+
+// -- dispatch -------------------------------------------------------------
+
+/// Handle one request. `fds` holds descriptors that arrived with this
+/// chunk; `fd_pos` (mutable) tracks consumption for shm pools.
+pub fn dispatch(mut c: Client, h: labcandy.wire.Header, args: [u8], fds: [i32], mut fd_pos: u64) needs { std.sys.Fs, std.Unsafe, std.os.Libc } fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+    let r = labcandy.wire.Reader { bytes: args, pos: 0 }
+    let obj = take_out(mut c, h.object)
+    match move obj {
+        Obj.Gone => {},
+        Obj.Display => {
+            match h.opcode {
+                0 => { // sync: new callback id
+                    let id = labcandy.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.Callback { serial: next_serial(mut c) })
+                    let obj2 = take_out(mut c, id)
+                    if obj2 is .Callback { serial } {
+                        send_callback_done(mut c, id, serial)
+                    }
+                    consume_old(move obj2)
+                    send_delete_id(mut c, id)
+                }
+                1 => { // get_registry: new registry id
+                    let id = labcandy.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.Registry)
+                    send_globals(mut c, id)
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.Display)
+        }
+        Obj.Registry => {
+            if h.opcode == 0 { // bind: name, interface, version, new id
+                let _name = labcandy.wire.read_u32(mut r)?
+                let iface = labcandy.wire.read_string(mut r)?
+                let _version = labcandy.wire.read_u32(mut r)?
+                let id = labcandy.wire.read_u32(mut r)?
+                let new_obj = object_for_global(iface)
+                if new_obj is .Seat {
+                    send_seat_events(mut c, id)
+                } else if new_obj is .Output {
+                    send_output_events(mut c, id)
+                } else if new_obj is .Shm {
+                    send_shm_formats(mut c, id)
+                }
+                push_object(mut c, id, move new_obj)
+            }
+            put_back(mut c, h.object, Obj.Registry)
+        }
+        Obj.Compositor => {
+            match h.opcode {
+                0 => { // create_surface
+                    let id = labcandy.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.Surface(SurfaceState {
+                        buffer: 0, committed: 0, frame_cb: 0, x: 0, y: 0, placed: false,
+                    }))
+                }
+                1 => { // create_region
+                    let id = labcandy.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.Generic)
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.Compositor)
+        }
+        Obj.Shm => {
+            if h.opcode == 0 { // create_pool: new id, fd, size
+                let id = labcandy.wire.read_u32(mut r)?
+                if fd_pos >= fds.len() {
+                    fail std.Malformed { at: 0 }
+                }
+                let raw_fd = fds[fd_pos]
+                fd_pos = fd_pos + 1
+                let _size = labcandy.wire.read_i32(mut r)?
+                let fd = std.os.from_raw(raw_fd)
+                errdefer std.os.close_quiet(move fd)
+                let map = std.sys.Fs.mmap_shm_ro_fd(fd)?
+                std.os.close_quiet(move fd)
+                push_object(mut c, id, Obj.Pool(map))
+            }
+            put_back(mut c, h.object, Obj.Shm)
+        }
+        Obj.Pool(map) => {
+            match h.opcode {
+                0 => { // create_buffer: new id, offset, w, h, stride, format
+                    // `?? 0` keeps the linear pool map consumed via
+                    // put_back below even on malformed input.
+                    let id = labcandy.wire.read_u32(mut r) ?? 0
+                    let offset = labcandy.wire.read_i32(mut r) ?? 0
+                    let width = labcandy.wire.read_i32(mut r) ?? 0
+                    let height = labcandy.wire.read_i32(mut r) ?? 0
+                    let stride = labcandy.wire.read_i32(mut r) ?? 0
+                    let format = labcandy.wire.read_u32(mut r) ?? 0
+                    push_object(mut c, id, Obj.Buffer(BufferState {
+                        pool: h.object, offset: offset.to_u64(), width: width.to_i64(),
+                        height: height.to_i64(), stride: stride.to_u64(), format,
+                    }))
+                }
+                1 => { // resize: ignored
+                    let _size = labcandy.wire.read_i32(mut r) ?? 0
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.Pool(map))
+        }
+        Obj.Buffer(b) => {
+            if h.opcode == 0 { // destroy: drop the entry
+                send_delete_id(mut c, h.object)
+            } else {
+                put_back(mut c, h.object, Obj.Buffer(b))
+            }
+        }
+        Obj.Surface(s) => {
+            match h.opcode {
+                1 => { // attach: buffer, x, y
+                    s.buffer = labcandy.wire.read_u32(mut r)?
+                    let _x = labcandy.wire.read_fixed(mut r)?
+                    let _y = labcandy.wire.read_fixed(mut r)?
+                }
+                3 => { // frame: new callback id, answered on commit
+                    s.frame_cb = labcandy.wire.read_u32(mut r)?
+                    push_object(mut c, s.frame_cb, Obj.Callback { serial: 0 })
+                }
+                6 => { // commit
+                    s.committed = s.buffer
+                    c.dirty = true
+                    if s.frame_cb != 0 {
+                        let serial = next_serial(mut c)
+                        send_callback_done(mut c, s.frame_cb, serial)
+                        send_delete_id(mut c, s.frame_cb)
+                        let gone = take_out(mut c, s.frame_cb)
+                        consume_old(move gone)
+                        s.frame_cb = 0
+                    }
+                    if !s.placed {
+                        let n = c.placed_count
+                        s.x = 80 + (n % 5) * 48
+                        s.y = 120 + (n % 5) * 36
+                        s.placed = true
+                        c.placed_count = n + 1
+                    }
+                }
+                0 => { // destroy
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.Surface(s))
+            maybe_send_configure(mut c, h.object)
+        }
+        Obj.XdgWmBase => {
+            match h.opcode {
+                1 => { // create_positioner
+                    let id = labcandy.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.Generic)
+                }
+                2 => { // get_xdg_surface: new id, surface
+                    let id = labcandy.wire.read_u32(mut r)?
+                    let surface = labcandy.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.XdgSurface { surface, toplevel: 0 })
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.XdgWmBase)
+        }
+        Obj.XdgSurface { surface, toplevel } => {
+            match h.opcode {
+                1 => { // get_toplevel
+                    let id = labcandy.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.Toplevel(ToplevelState {
+                        xdg_surface: h.object, title: std.Vec.new(), sent_configure: false,
+                    }))
+                    // link back: rewrite this entry with the toplevel id
+                    put_back(mut c, h.object, Obj.XdgSurface { surface, toplevel: id })
+                    return
+                }
+                4 => { // ack_configure: serial, ignored
+                    let _serial = labcandy.wire.read_u32(mut r)?
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.XdgSurface { surface, toplevel })
+        }
+        Obj.Toplevel(t) => {
+            match h.opcode {
+                2 => { // set_title
+                    let bytes = labcandy.wire.read_string(mut r)?
+                    t.title = std.Vec.new()
+                    for b in bytes {
+                        std.Vec.push_byte(mut t.title, b)
+                    }
+                }
+                3 => { // set_app_id: recorded nowhere yet
+                    let _app = labcandy.wire.read_string(mut r)?
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.Toplevel(t))
+        }
+        Obj.Callback { serial } => {
+            put_back(mut c, h.object, Obj.Callback { serial })
+        }
+        Obj.Seat => { put_back(mut c, h.object, Obj.Seat) }
+        Obj.Output => { put_back(mut c, h.object, Obj.Output) }
+        Obj.Generic => { put_back(mut c, h.object, Obj.Generic) }
+    }
+}
+
+/// After a surface commit, send the first xdg configure pair for its
+/// toplevel (once). No-op for plain surfaces.
+fn maybe_send_configure(mut c: Client, surface_id: u32) {
+    for i in 0..c.entries.len() {
+        let entry_id = c.entries[i].id
+        let (xdg_surface, toplevel): (u32, u32) = match c.entries[i].obj {
+            .XdgSurface { surface: xs, toplevel: xt } => (xs, xt),
+            _ => (0, 0),
+        }
+        if xdg_surface == surface_id && toplevel != 0 {
+            let t_obj = take_out(mut c, toplevel)
+            if t_obj is .Toplevel(t0) {
+                let t = t0.clone()
+                consume_old(move t_obj)
+                if t.sent_configure {
+                    put_back(mut c, toplevel, Obj.Toplevel(t))
+                } else {
+                    t.sent_configure = true
+                    let (w, h) = surface_size(c, surface_id)
+                    put_back(mut c, toplevel, Obj.Toplevel(t))
+                    send_configure(mut c, toplevel, entry_id, w, h)
+                    return
+                }
+            } else {
+                put_back(mut c, toplevel, move t_obj)
+            }
+        }
+    }
+}
+
+fn surface_size(c: Client, surface_id: u32) -> (i32, i32) {
+    for entry in c.entries {
+        if entry.id == surface_id {
+            if entry.obj is .Surface(s) && s.committed != 0 {
+                for e2 in c.entries {
+                    if e2.id == s.committed {
+                        if e2.obj is .Buffer(b) {
+                            return (b.width.to_i32(), b.height.to_i32())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (0, 0)
+}
+
+// -- rendering -------------------------------------------------------------
+
+const OUTPUT_W: u32 = 1280
+const OUTPUT_H: u32 = 720
+
+/// Draw every committed surface (decoration first, then pixels) into
+/// the frame. Entries are visited in creation order, so later
+/// surfaces stack on top of earlier ones.
+pub fn render(mut c: Client, mut frame: labcandy.scene.Frame) fails { std.os.Errno } {
+    for i in 0..c.entries.len() {
+        let s = match c.entries[i].obj {
+            .Surface(s) => s,
+            _ => continue,
+        }
+        if s.committed == 0 {
+            continue
+        }
+        let b = match buffer_of(c, s.committed) {
+            .Some(b) => b,
+            .None => continue,
+        }
+        labcandy.scene.draw_decoration(mut frame, s.x, s.y, b.width, b.height, labcandy.scene.Decoration {
+            border: 0xff9a9a9a, titlebar: 0xfff2f0ec, shadow: 0xff000000,
+            border_width: 1, titlebar_height: 28, radius: 12.0,
+        })
+        // Take the pool out to borrow its mapping for the blit,
+        // then put it straight back.
+        let pool_obj = take_out(mut c, b.pool)
+        match move pool_obj {
+            .Pool(map) => {
+                labcandy.scene.blit(mut frame, map, b.stride, b.width.to_u64(), b.height.to_u64(), s.x, s.y)
+                put_back(mut c, b.pool, Obj.Pool(map))
+            }
+            other => {
+                consume_old(move other)
+            }
+        }
+    }
+}
+
+fn buffer_of(c: Client, id: u32) -> Option<BufferState> {
+    for entry in c.entries {
+        if entry.id == id {
+            if entry.obj is .Buffer(b) {
+                return Option.Some(b)
+            }
+        }
+    }
+    Option.None
+}
+
+test "handshake: sync and get_registry" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc } {
+    let c = new_client()
+    defer close_client(move c)
+    // wl_display.sync(callback=2)
+    let msg = std.Vec.with_capacity_u8(64)
+    let at = labcandy.wire.begin(mut msg, 1, 0)
+    labcandy.wire.put_u32(mut msg, 2)
+    labcandy.wire.finish(mut msg, at, 1, 0)
+    dispatch(mut c, labcandy.wire.Header { object: 1, opcode: 0, size: 12 }, msg.view_of()[8..12], b"", mut 0)?
+    assert c.out.len() == 24 // callback.done + delete_id
+    // wl_display.get_registry(registry=3)
+    c.out = std.Vec.new()
+    let msg2 = std.Vec.with_capacity_u8(64)
+    let at2 = labcandy.wire.begin(mut msg2, 1, 1)
+    labcandy.wire.put_u32(mut msg2, 3)
+    labcandy.wire.finish(mut msg2, at2, 1, 1)
+    dispatch(mut c, labcandy.wire.Header { object: 1, opcode: 1, size: 12 }, msg2.view_of()[8..12], b"", mut 0)?
+    let h = labcandy.wire.decode_header(c.out.view_of(), 0)
+    assert h is .Some(labcandy.wire.Header { object: 3, opcode: 0, size: _ })
+    }
+}
