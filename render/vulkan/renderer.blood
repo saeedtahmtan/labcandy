@@ -1,0 +1,1945 @@
+/// Converted from wlroots `render/vulkan/renderer.c`: the Vulkan
+/// renderer (static shader/layout init, descriptor pool growth,
+/// staging ring buffers, command-buffer pool, render-format setups,
+/// render buffers, read_pixels, sync helpers, timers).
+/// Adaptations: wl_list chains become Vec records indexed by u64
+/// (setups/layouts/textures/render buffers/color transforms);
+/// command buffers are 64 slots (VULKAN_COMMAND_BUFFERS_CAP);
+/// deferred texture destruction frees handles when the owning
+/// command buffer completes (records stay, flagged destroyed);
+/// `wlr_renderer` base is the existing Renderer record (kind Vulkan,
+/// caps DMABUF, both color-transform features true); syncobj
+/// timelines live in `syncobj_mgr` (ids are indices into it).
+namespace wlood.render.vulkan.renderer
+
+pub const MIN_STAGE_SIZE: u64 = 1024 * 1024
+pub const MAX_STAGE_SIZE: u64 = 256 * 1024 * 1024
+pub const START_POOL_SIZE: u64 = 256
+pub const COMMAND_BUFFERS_CAP: u64 = 64
+pub const FORMAT_R16G16B16A16_SFLOAT: i32 = 97
+pub const FORMAT_R32G32B32A32_SFLOAT: i32 = 109
+pub const ENCODING_NONE: i64 = 0
+pub const ENCODING_IDENTITY: i64 = 1
+pub const ENCODING_BT709: i64 = 2
+pub const ENCODING_BT601: i64 = 8
+pub const ENCODING_BT2020: i64 = 32
+pub const RANGE_NONE: i64 = 0
+pub const RANGE_LIMITED: i64 = 1
+pub const RANGE_FULL: i64 = 2
+pub const SOURCE_TEXTURE: i64 = 0
+pub const SOURCE_SINGLE_COLOR: i64 = 1
+pub const DMA_BUF_SYNC_READ: u32 = 1
+pub const DMA_BUF_SYNC_WRITE: u32 = 2
+
+pub struct Pool {
+    pub handle: u64,
+    pub free_count: u64,
+}
+
+pub struct PipelineLayoutRec {
+    pub filter_mode: i64,
+    pub ycbcr_drm: u32,
+    pub ycbcr_vk: i32,
+    pub encoding: i64,
+    pub range: i64,
+    pub layout: u64,
+    pub ds_layout: u64,
+    pub sampler: u64,
+    pub conversion: u64,
+}
+
+pub struct PipelineRec {
+    pub source: i64,
+    pub blend_mode: i64,
+    pub texture_transform: i64,
+    pub layout_idx: i64,
+    pub vk: u64,
+}
+
+pub struct RenderSetup {
+    pub drm: u32,
+    pub vk_fmt: i32,
+    pub use_blending: bool,
+    pub use_srgb: bool,
+    pub render_pass: u64,
+    pub render_pass_clear: u64,
+    pub out_pipes: Vec<u64>,
+    pub pipelines: Vec<PipelineRec>,
+}
+
+pub struct OutRec {
+    pub image_view: u64,
+    pub framebuffer: u64,
+    pub transitioned: bool,
+    pub setup_idx: i64,
+}
+
+pub fn empty_out() -> OutRec {
+    OutRec { image_view: 0, framebuffer: 0, transitioned: false, setup_idx: -1 }
+}
+
+pub struct RenderBuffer {
+    pub buffer_id: u64,
+    pub width: i64,
+    pub height: i64,
+    pub drm_format: u32,
+    pub image: u64,
+    pub memories: Vec<u64>,
+    pub linear: OutRec,
+    pub srgb: OutRec,
+    pub two_pass: OutRec,
+    pub blend_image: u64,
+    pub blend_view: u64,
+    pub blend_memory: u64,
+    pub blend_ds: u64,
+    pub blend_pool_idx: i64,
+    pub blend_transitioned: bool,
+    pub destroyed: bool,
+    pub dmabuf: wlood.types.buffer.buffer.DmabufAttrs,
+}
+
+pub fn empty_render_buffer() -> RenderBuffer {
+    RenderBuffer {
+        buffer_id: 0, width: 0, height: 0, drm_format: 0, image: 0,
+        memories: std.Vec.new(), linear: empty_out(), srgb: empty_out(), two_pass: empty_out(),
+        blend_image: 0, blend_view: 0, blend_memory: 0, blend_ds: 0,
+        blend_pool_idx: -1, blend_transitioned: false, destroyed: false,
+        dmabuf: wlood.types.buffer.buffer.empty_dmabuf(),
+    }
+}
+
+pub struct CommandBufferRec {
+    pub vk: u64,
+    pub recording: bool,
+    pub timeline_point: u64,
+    pub binary_semaphore: u64,
+    pub wait_semaphores: Vec<u64>,
+    pub destroy_textures: Vec<u64>,
+}
+
+pub fn empty_cb() -> CommandBufferRec {
+    CommandBufferRec { vk: 0, recording: false, timeline_point: 0, binary_semaphore: 0, wait_semaphores: std.Vec.new(), destroy_textures: std.Vec.new() }
+}
+
+pub struct StageWatermark {
+    pub head: u64,
+    pub timeline_point: u64,
+}
+
+pub struct StageBuffer {
+    pub buffer: u64,
+    pub memory: u64,
+    pub buf_size: u64,
+    pub head: u64,
+    pub tail: u64,
+    pub watermarks: Vec<StageWatermark>,
+    pub empty_gc_cnt: u64,
+}
+
+pub struct BufferSpan {
+    pub buffer_idx: i64,
+    pub offset: u64,
+    pub size: u64,
+}
+
+pub struct ColorTransformRec {
+    pub tr: wlood.render.color.Transform,
+    pub matrix: Vec<f64>,
+    pub inverse_eotf: i64,
+    pub lut_dim: u64,
+    pub lut_image: u64,
+    pub lut_view: u64,
+    pub lut_memory: u64,
+    pub lut_ds: u64,
+    pub lut_pool_idx: i64,
+}
+
+pub struct Renderer {
+    pub dev: wlood.render.vulkan.vulkan.Device,
+    pub base: wlood.render.wlr_renderer.Renderer,
+    pub vert_module: u64,
+    pub tex_frag_module: u64,
+    pub quad_frag_module: u64,
+    pub output_module: u64,
+    pub command_pool: u64,
+    pub timeline_semaphore: u64,
+    pub timeline_point: u64,
+    pub pipeline_layouts: Vec<PipelineLayoutRec>,
+    pub render_setups: Vec<RenderSetup>,
+    pub descriptor_pools: Vec<Pool>,
+    pub output_descriptor_pools: Vec<Pool>,
+    pub last_pool_size: u64,
+    pub last_output_pool_size: u64,
+    pub output_pipe_layout: u64,
+    pub output_ds_srgb_layout: u64,
+    pub output_ds_lut3d_layout: u64,
+    pub output_sampler_lut3d: u64,
+    pub output_ds_lut3d_dummy: u64,
+    pub output_dummy_pool_idx: i64,
+    pub dummy3d_image: u64,
+    pub dummy3d_mem: u64,
+    pub dummy3d_view: u64,
+    pub dummy3d_transitioned: bool,
+    pub textures: Vec<wlood.render.vulkan.texture.VkTexture>,
+    pub foreign_textures: Vec<u64>,
+    pub render_buffers: Vec<RenderBuffer>,
+    pub color_transforms: Vec<ColorTransformRec>,
+    pub command_buffers: Vec<CommandBufferRec>,
+    pub stage_buffers: Vec<StageBuffer>,
+    pub stage_cb_idx: i64,
+    pub stage_last_timeline_point: u64,
+    pub syncobj_mgr: wlood.render.drm_syncobj.SyncobjManager,
+    pub read_cache_initialized: bool,
+    pub read_cache_drm: u32,
+    pub read_cache_w: u32,
+    pub read_cache_h: u32,
+    pub read_cache_image: u64,
+    pub read_cache_memory: u64,
+    pub read_cache_size: u64,
+    pub destroyed: bool,
+}
+
+pub fn empty_renderer() -> Renderer {
+    let cbs: Vec<CommandBufferRec> = std.Vec.new()
+    let i = 0u64
+    while i < COMMAND_BUFFERS_CAP {
+        cbs.push(empty_cb())
+        i = i + 1
+    }
+    Renderer {
+        dev: wlood.render.vulkan.vulkan.empty_device(),
+        base: wlood.render.wlr_renderer.Renderer { kind: wlood.render.wlr_renderer.RendererKind.Vulkan, buffer_caps: 2, output_color_transform: true, drm_formats: wlood.render.drm_format_set.new_set() },
+        vert_module: 0, tex_frag_module: 0, quad_frag_module: 0, output_module: 0,
+        command_pool: 0, timeline_semaphore: 0, timeline_point: 0,
+        pipeline_layouts: std.Vec.new(), render_setups: std.Vec.new(),
+        descriptor_pools: std.Vec.new(), output_descriptor_pools: std.Vec.new(),
+        last_pool_size: 0, last_output_pool_size: 0,
+        output_pipe_layout: 0, output_ds_srgb_layout: 0, output_ds_lut3d_layout: 0,
+        output_sampler_lut3d: 0, output_ds_lut3d_dummy: 0, output_dummy_pool_idx: -1,
+        dummy3d_image: 0, dummy3d_mem: 0, dummy3d_view: 0, dummy3d_transitioned: false,
+        textures: std.Vec.new(), foreign_textures: std.Vec.new(),
+        render_buffers: std.Vec.new(), color_transforms: std.Vec.new(),
+        command_buffers: cbs, stage_buffers: std.Vec.new(),
+        stage_cb_idx: -1, stage_last_timeline_point: 0,
+        syncobj_mgr: wlood.render.drm_syncobj.new_manager(),
+        read_cache_initialized: false, read_cache_drm: 0, read_cache_w: 0, read_cache_h: 0,
+        read_cache_image: 0, read_cache_memory: 0, read_cache_size: 0,
+        destroyed: false,
+    }
+}
+
+/// wlr_renderer_is_vk.
+pub fn is_vk(r: Renderer) -> bool {
+    r.base.kind is .Vulkan
+}
+
+/// ycbcr_model_from_wlr (-1 = abort case in C).
+pub fn ycbcr_model_from_wlr(encoding: i64) -> i32 {
+    match encoding {
+        ENCODING_BT601 => 3,
+        ENCODING_BT709 => 2,
+        ENCODING_BT2020 => 4,
+        _ => -1,
+    }
+}
+
+/// ycbcr_range_from_wlr (-1 = abort case in C).
+pub fn ycbcr_range_from_wlr(range: i64) -> i32 {
+    match range {
+        RANGE_LIMITED => 1,
+        RANGE_FULL => 0,
+        _ => -1,
+    }
+}
+
+pub fn pipeline_layout_key_equals(a_filter: i64, a_drm: u32, a_enc: i64, a_range: i64, b_filter: i64, b_drm: u32, b_enc: i64, b_range: i64) -> bool {
+    a_filter == b_filter && a_drm == b_drm && a_enc == b_enc && a_range == b_range
+}
+
+/// vulkan_stage_buffer_reclaim (pure ring logic).
+pub fn stage_buffer_reclaim(mut buf: StageBuffer, current_point: u64) {
+    let completed_at = buf.watermarks.len()
+    let kept: Vec<StageWatermark> = std.Vec.new()
+    let i = 0u64
+    let done = false
+    while i < buf.watermarks.len() {
+        let wm = buf.watermarks[i]
+        if !done && wm.timeline_point <= current_point {
+            buf.tail = wm.head
+        } else {
+            done = true
+            kept.push(wm)
+        }
+        i = i + 1
+    }
+    let _unused = completed_at
+    buf.watermarks = kept
+}
+
+/// vulkan_stage_buffer_alloc: offset or -1.
+pub fn stage_buffer_alloc(buf: StageBuffer, size: u64, alignment: u64) -> i64 {
+    if alignment == 0 {
+        return -1
+    }
+    let head = buf.head
+    let rem = head % alignment
+    if rem != 0 {
+        head = head + (alignment - rem)
+    }
+    let end = if head >= buf.tail { buf.buf_size } else { buf.tail }
+    if head + size < end {
+        return head.to_i64()
+    } else if size < buf.tail && head >= buf.tail {
+        return 0
+    }
+    -1
+}
+
+fn stage_buffer_create(mut r: Renderer, bsize: u64) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let out: Vec<u64> = wlood.util.vulkan.filled_u64(2)
+    if wlood.util.vulkan.VulkanShim.vk_stage_create(r.dev.dev, bsize, mut out.view_of_mut()) != 0 {
+        return (false, 0)
+    }
+    r.stage_buffers.push(StageBuffer { buffer: out[0], memory: out[1], buf_size: bsize, head: 0, tail: 0, watermarks: std.Vec.new(), empty_gc_cnt: 0 })
+    (true, r.stage_buffers.len() - 1)
+}
+
+fn stage_buffer_destroy(mut r: Renderer, idx: u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let buf = r.stage_buffers[idx]
+    if buf.buffer != 0 || buf.memory != 0 {
+        wlood.util.vulkan.VulkanShim.vk_stage_destroy(r.dev.dev, buf.buffer, buf.memory)
+    }
+    r.stage_buffers[idx].buffer = 0
+    r.stage_buffers[idx].memory = 0
+    r.stage_buffers[idx].buf_size = 0
+}
+
+/// vulkan_get_stage_span.
+pub fn get_stage_span(mut r: Renderer, size: u64, alignment: u64) -> BufferSpan needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let fail = BufferSpan { buffer_idx: -1, offset: 0, size: 0 }
+    if size >= MAX_STAGE_SIZE {
+        return fail
+    }
+    let max_buf_size = MIN_STAGE_SIZE / 2
+    let i = 0u64
+    while i < r.stage_buffers.len() {
+        let buf = r.stage_buffers[i]
+        let off = stage_buffer_alloc(buf, size, alignment)
+        if off >= 0 {
+            r.stage_buffers[i].head = off.to_u64() + size
+            return BufferSpan { buffer_idx: i.to_i64(), offset: off.to_u64(), size }
+        }
+        if buf.buf_size > max_buf_size {
+            max_buf_size = buf.buf_size
+        }
+        i = i + 1
+    }
+    let bsize = max_buf_size * 2
+    while size * 2 > bsize {
+        bsize = bsize * 2
+    }
+    if bsize > MAX_STAGE_SIZE {
+        bsize = MAX_STAGE_SIZE
+    }
+    let (ok, idx) = stage_buffer_create(mut r, bsize)
+    if !ok {
+        return fail
+    }
+    let off = stage_buffer_alloc(r.stage_buffers[idx], size, alignment)
+    if off < 0 {
+        return fail
+    }
+    r.stage_buffers[idx].head = off.to_u64() + size
+    BufferSpan { buffer_idx: idx.to_i64(), offset: off.to_u64(), size }
+}
+
+/// vulkan_stage_mark_submit.
+pub fn stage_mark_submit(mut r: Renderer, timeline_point: u64) {
+    let i = 0u64
+    while i < r.stage_buffers.len() {
+        if r.stage_buffers[i].head != r.stage_buffers[i].tail {
+            let head = r.stage_buffers[i].head
+            r.stage_buffers[i].watermarks.push(StageWatermark { head, timeline_point })
+        }
+        i = i + 1
+    }
+}
+
+fn stage_buffer_gc(mut r: Renderer, current_point: u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let i = 0u64
+    while i < r.stage_buffers.len() {
+        let buf = r.stage_buffers[i]
+        if buf.head != buf.tail {
+            r.stage_buffers[i].empty_gc_cnt = 0
+            let b = r.stage_buffers[i].clone()
+            stage_buffer_reclaim(mut b, current_point)
+            r.stage_buffers[i] = b
+            i = i + 1
+            continue
+        }
+        if buf.buf_size <= MIN_STAGE_SIZE {
+            i = i + 1
+            continue
+        }
+        r.stage_buffers[i].empty_gc_cnt = r.stage_buffers[i].empty_gc_cnt + 1
+        if r.stage_buffers[i].empty_gc_cnt >= 1000 {
+            stage_buffer_destroy(mut r, i)
+        }
+        i = i + 1
+    }
+}
+
+/// alloc_ds (C): try existing pools, else grow (doubling, start 256).
+fn alloc_ds(mut r: Renderer, is_output: bool, dtype: i32, layout: u64) -> (bool, u64, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let out: Vec<u64> = wlood.util.vulkan.filled_u64(1)
+    let pools_len = if is_output { r.output_descriptor_pools.len() } else { r.descriptor_pools.len() }
+    let i = 0u64
+    while i < pools_len {
+        let pool = if is_output { r.output_descriptor_pools[i] } else { r.descriptor_pools[i] }
+        if pool.free_count > 0 {
+            let rc = wlood.util.vulkan.VulkanShim.vk_alloc_ds(r.dev.dev, pool.handle, layout, mut out.view_of_mut())
+            if rc == wlood.util.vulkan.VK_ERROR_FRAGMENTED_POOL || rc == wlood.util.vulkan.VK_ERROR_OUT_OF_POOL_MEMORY {
+                i = i + 1
+                continue
+            }
+            if rc != 0 {
+                return (false, 0, 0)
+            }
+            if is_output {
+                r.output_descriptor_pools[i].free_count = pool.free_count - 1
+            } else {
+                r.descriptor_pools[i].free_count = pool.free_count - 1
+            }
+            return (true, out[0], i)
+        }
+        i = i + 1
+    }
+    let last = if is_output { r.last_output_pool_size } else { r.last_pool_size }
+    let count = 2 * last
+    if count == 0 {
+        count = START_POOL_SIZE
+    }
+    let handle = wlood.util.vulkan.VulkanShim.vk_create_ds_pool(r.dev.dev, dtype, count.to_i32())
+    if handle == 0 {
+        return (false, 0, 0)
+    }
+    if is_output {
+        r.output_descriptor_pools.push(Pool { handle, free_count: count })
+        r.last_output_pool_size = count
+    } else {
+        r.descriptor_pools.push(Pool { handle, free_count: count })
+        r.last_pool_size = count
+    }
+    let idx = (if is_output { r.output_descriptor_pools.len() } else { r.descriptor_pools.len() }) - 1
+    let rc = wlood.util.vulkan.VulkanShim.vk_alloc_ds(r.dev.dev, handle, layout, mut out.view_of_mut())
+    if rc != 0 {
+        return (false, 0, 0)
+    }
+    if is_output {
+        r.output_descriptor_pools[idx].free_count = count - 1
+    } else {
+        r.descriptor_pools[idx].free_count = count - 1
+    }
+    (true, out[0], idx)
+}
+
+/// vulkan_alloc_texture_ds.
+pub fn alloc_texture_ds(mut r: Renderer, ds_layout: u64) -> (bool, u64, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    alloc_ds(mut r, false, wlood.util.vulkan.DESC_COMBINED_IMAGE_SAMPLER, ds_layout)
+}
+
+/// vulkan_alloc_blend_ds.
+pub fn alloc_blend_ds(mut r: Renderer) -> (bool, u64, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    alloc_ds(mut r, true, wlood.util.vulkan.DESC_INPUT_ATTACHMENT, r.output_ds_srgb_layout)
+}
+
+/// vulkan_free_ds.
+pub fn free_ds(mut r: Renderer, pool_idx: u64, ds: u64, is_output: bool) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if is_output {
+        if pool_idx >= r.output_descriptor_pools.len() {
+            return
+        }
+        let p = r.output_descriptor_pools[pool_idx]
+        wlood.util.vulkan.VulkanShim.vk_free_ds(r.dev.dev, p.handle, ds)
+        r.output_descriptor_pools[pool_idx].free_count = p.free_count + 1
+    } else {
+        if pool_idx >= r.descriptor_pools.len() {
+            return
+        }
+        let p = r.descriptor_pools[pool_idx]
+        wlood.util.vulkan.VulkanShim.vk_free_ds(r.dev.dev, p.handle, ds)
+        r.descriptor_pools[pool_idx].free_count = p.free_count + 1
+    }
+}
+
+fn release_cb_resources(mut r: Renderer, cb_idx: u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let pending = r.command_buffers[cb_idx].destroy_textures.clone()
+    r.command_buffers[cb_idx].destroy_textures = std.Vec.new()
+    for t in pending.view_of() {
+        r.textures[t].pending_destroy = false
+        wlood.render.vulkan.texture.free_texture_handles(mut r, t)
+    }
+}
+
+/// vulkan_wait_command_buffer.
+pub fn wait_command_buffer(mut r: Renderer, cb_idx: u64) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let cb = r.command_buffers[cb_idx]
+    if cb.vk == 0 || cb.recording {
+        return false
+    }
+    wlood.util.vulkan.VulkanShim.vk_wait_semaphore(r.dev.dev, r.timeline_semaphore, cb.timeline_point) == 0
+}
+
+fn init_command_buffer(mut r: Renderer, cb_idx: u64) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let vk = wlood.util.vulkan.VulkanShim.vk_alloc_command_buffer(r.dev.dev, r.command_pool)
+    if vk == 0 {
+        return false
+    }
+    r.command_buffers[cb_idx].vk = vk
+    r.command_buffers[cb_idx].recording = false
+    r.command_buffers[cb_idx].timeline_point = 0
+    true
+}
+
+fn get_command_buffer(mut r: Renderer) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let out: Vec<u64> = wlood.util.vulkan.filled_u64(1)
+    if wlood.util.vulkan.VulkanShim.vk_semaphore_counter(r.dev.dev, r.timeline_semaphore, mut out.view_of_mut()) != 0 {
+        return (false, 0)
+    }
+    let current = out[0]
+    stage_buffer_gc(mut r, current)
+    let i = 0u64
+    while i < COMMAND_BUFFERS_CAP {
+        let cb = r.command_buffers[i]
+        if cb.vk != 0 && !cb.recording && cb.timeline_point <= current {
+            release_cb_resources(mut r, i)
+        }
+        i = i + 1
+    }
+    let unused: i64 = -1
+    let wait_idx: i64 = -1
+    let wait_point: u64 = 0
+    let j = 0u64
+    while j < COMMAND_BUFFERS_CAP {
+        let cb = r.command_buffers[j]
+        if cb.vk == 0 {
+            if unused < 0 {
+                unused = j.to_i64()
+            }
+            break
+        }
+        if cb.recording {
+            j = j + 1
+            continue
+        }
+        if cb.timeline_point <= current {
+            return (true, j)
+        }
+        if wait_idx < 0 || cb.timeline_point < wait_point {
+            wait_idx = j.to_i64()
+            wait_point = cb.timeline_point
+        }
+        j = j + 1
+    }
+    if unused >= 0 {
+        if !init_command_buffer(mut r, unused.to_u64()) {
+            return (false, 0)
+        }
+        return (true, unused.to_u64())
+    }
+    if wait_idx < 0 {
+        return (false, 0)
+    }
+    if !wait_command_buffer(mut r, wait_idx.to_u64()) {
+        return (false, 0)
+    }
+    (true, wait_idx.to_u64())
+}
+
+/// vulkan_acquire_command_buffer.
+pub fn acquire_command_buffer(mut r: Renderer) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let (ok, idx) = get_command_buffer(mut r)
+    if !ok {
+        return (false, 0)
+    }
+    r.command_buffers[idx].recording = true
+    (true, idx)
+}
+
+/// vulkan_record_stage_cb: returns the stage cb handle (0 = none).
+pub fn record_stage_cb(mut r: Renderer) -> u64 needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if r.stage_cb_idx < 0 {
+        let (ok, idx) = acquire_command_buffer(mut r)
+        if !ok {
+            return 0
+        }
+        r.stage_cb_idx = idx.to_i64()
+        let vk = r.command_buffers[idx].vk
+        if wlood.util.vulkan.VulkanShim.vk_begin_cb(vk) != 0 {
+            return 0
+        }
+    }
+    r.command_buffers[r.stage_cb_idx.to_u64()].vk
+}
+
+/// vulkan_end_command_buffer: timeline point, 0 on failure.
+pub fn end_command_buffer(mut r: Renderer, cb_idx: u64) -> u64 needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    r.command_buffers[cb_idx].recording = false
+    let vk = r.command_buffers[cb_idx].vk
+    if wlood.util.vulkan.VulkanShim.vk_end_cb(vk) != 0 {
+        return 0
+    }
+    r.timeline_point = r.timeline_point + 1
+    r.command_buffers[cb_idx].timeline_point = r.timeline_point
+    r.timeline_point
+}
+
+/// vulkan_reset_command_buffer.
+pub fn reset_command_buffer(mut r: Renderer, cb_idx: u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if cb_idx >= COMMAND_BUFFERS_CAP {
+        return
+    }
+    r.command_buffers[cb_idx].recording = false
+    let vk = r.command_buffers[cb_idx].vk
+    if vk != 0 {
+        let _rc = wlood.util.vulkan.VulkanShim.vk_reset_cb(vk)
+    }
+}
+
+/// vulkan_command_buffer_wait_sync_file: imports fd into a per-cb
+/// binary semaphore slot (created on demand).
+pub fn command_buffer_wait_sync_file(mut r: Renderer, cb_idx: u64, sem_index: u64, sync_file_fd: i32) -> u64 needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    while sem_index >= r.command_buffers[cb_idx].wait_semaphores.len() {
+        r.command_buffers[cb_idx].wait_semaphores.push(0)
+    }
+    if r.command_buffers[cb_idx].wait_semaphores[sem_index] == 0 {
+        let sem = wlood.util.vulkan.VulkanShim.vk_create_semaphore(r.dev.dev, 0, 0)
+        if sem == 0 {
+            return 0
+        }
+        r.command_buffers[cb_idx].wait_semaphores[sem_index] = sem
+    }
+    let sem = r.command_buffers[cb_idx].wait_semaphores[sem_index]
+    if wlood.util.vulkan.VulkanShim.vk_import_semaphore_fd(r.dev.dev, sem, sync_file_fd) != 0 {
+        return 0
+    }
+    sem
+}
+
+/// vulkan_submit_stage_wait.
+pub fn submit_stage_wait(mut r: Renderer, wait_sync_file_fd: i32) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena, std.os.Libc } {
+    if r.stage_cb_idx < 0 {
+        return false
+    }
+    let cb_idx = r.stage_cb_idx.to_u64()
+    r.stage_cb_idx = -1
+    let point = end_command_buffer(mut r, cb_idx)
+    if point == 0 {
+        return false
+    }
+    let wait_sem: u64 = 0
+    if wait_sync_file_fd != -1 {
+        wait_sem = command_buffer_wait_sync_file(mut r, cb_idx, 0, wait_sync_file_fd)
+        if wait_sem == 0 {
+            return false
+        }
+    }
+    stage_mark_submit(mut r, point)
+    let vk = r.command_buffers[cb_idx].vk
+    if wlood.util.vulkan.VulkanShim.vk_submit_one(r.dev.dev, vk, r.timeline_semaphore, point, wait_sem, 0, 0) != 0 {
+        return false
+    }
+    if !wait_command_buffer(mut r, cb_idx) {
+        return false
+    }
+    stage_buffer_gc(mut r, point)
+    true
+}
+
+/// get_or_create_pipeline_layout.
+pub fn get_or_create_pipeline_layout(mut r: Renderer, filter_mode: i64, ycbcr_drm: u32, ycbcr_vk: i32, encoding: i64, range: i64) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let i = 0u64
+    while i < r.pipeline_layouts.len() {
+        let l = r.pipeline_layouts[i]
+        if pipeline_layout_key_equals(l.filter_mode, l.ycbcr_drm, l.encoding, l.range, filter_mode, ycbcr_drm, encoding, range) {
+            return (true, i)
+        }
+        i = i + 1
+    }
+    let model = 0i32
+    let rng = 0i32
+    let yfmt: i32 = 0
+    if ycbcr_drm != 0 {
+        model = ycbcr_model_from_wlr(encoding)
+        rng = ycbcr_range_from_wlr(range)
+        if model < 0 || rng < 0 {
+            return (false, 0)
+        }
+        yfmt = ycbcr_vk
+    }
+    let filt = if filter_mode == 1 { 1 } else { 0 }
+    let out: Vec<u64> = wlood.util.vulkan.filled_u64(4)
+    if wlood.util.vulkan.VulkanShim.vk_create_tex_layout(r.dev.dev, filt, yfmt, model, rng, mut out.view_of_mut()) != 0 {
+        return (false, 0)
+    }
+    r.pipeline_layouts.push(PipelineLayoutRec { filter_mode, ycbcr_drm, ycbcr_vk, encoding, range, layout: out[0], ds_layout: out[1], sampler: out[2], conversion: out[3] })
+    (true, r.pipeline_layouts.len() - 1)
+}
+
+/// setup_get_or_create_pipeline. Returns (ok, pipeline index in setup).
+pub fn setup_get_or_create_pipeline(mut r: Renderer, setup_idx: u64, source: i64, blend_mode: i64, texture_transform: i64, filter_mode: i64, ycbcr_drm: u32, ycbcr_vk: i32, encoding: i64, range: i64) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let setup = r.render_setups[setup_idx]
+    let i = 0u64
+    while i < setup.pipelines.len() {
+        let p = setup.pipelines[i]
+        let layout = r.pipeline_layouts[p.layout_idx.to_u64()]
+        let layout_match = pipeline_layout_key_equals(layout.filter_mode, layout.ycbcr_drm, layout.encoding, layout.range, filter_mode, ycbcr_drm, encoding, range)
+        if layout_match && p.blend_mode == blend_mode && p.source == source && (source != SOURCE_TEXTURE || p.texture_transform == texture_transform) {
+            return (true, i)
+        }
+        i = i + 1
+    }
+    let (lok, layout_idx) = get_or_create_pipeline_layout(mut r, filter_mode, ycbcr_drm, ycbcr_vk, encoding, range)
+    if !lok {
+        return (false, 0)
+    }
+    let layout = r.pipeline_layouts[layout_idx]
+    let premult = blend_mode == 0
+    let frag = if source == SOURCE_SINGLE_COLOR { r.quad_frag_module } else { r.tex_frag_module }
+    let spec: i64 = -1
+    if source == SOURCE_TEXTURE {
+        spec = texture_transform
+    }
+    let setup_rp = r.render_setups[setup_idx].render_pass
+    let pipe = wlood.util.vulkan.VulkanShim.vk_create_pipeline(r.dev.dev, r.vert_module, frag, layout.layout, setup_rp, 0, if premult { 1 } else { 0 }, spec)
+    if pipe == 0 {
+        return (false, 0)
+    }
+    r.render_setups[setup_idx].pipelines.push(PipelineRec { source, blend_mode, texture_transform, layout_idx: layout_idx.to_i64(), vk: pipe })
+    (true, r.render_setups[setup_idx].pipelines.len() - 1)
+}
+
+/// find_or_create_render_setup.
+pub fn find_or_create_render_setup(mut r: Renderer, fmt: wlood.render.vulkan.pixel_format.VkFormat, use_blending: bool, srgb: bool) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let i = 0u64
+    while i < r.render_setups.len() {
+        let s = r.render_setups[i]
+        if s.drm == fmt.drm && s.use_blending == use_blending && s.use_srgb == srgb {
+            return (true, i)
+        }
+        i = i + 1
+    }
+    let out: Vec<u64> = wlood.util.vulkan.filled_u64(8)
+    let rc = wlood.util.vulkan.VulkanShim.vk_create_render_setup(r.dev.dev, fmt.vk, fmt.vk_srgb, if use_blending { 1 } else { 0 }, if srgb { 1 } else { 0 }, r.vert_module, r.output_module, r.output_pipe_layout, mut out.view_of_mut())
+    if rc != 0 {
+        return (false, 0)
+    }
+    let setup = RenderSetup {
+        drm: fmt.drm, vk_fmt: fmt.vk, use_blending, use_srgb: srgb,
+        render_pass: out[0], render_pass_clear: out[1],
+        out_pipes: std.Vec.new(), pipelines: std.Vec.new(),
+    }
+    let j = 2u64
+    while j < 8 {
+        setup.out_pipes.push(out[j])
+        j = j + 1
+    }
+    r.render_setups.push(setup)
+    let idx = r.render_setups.len() - 1
+    // default pipelines like C: single-color, texture identity, texture srgb
+    let (ok1, _) = setup_get_or_create_pipeline(mut r, idx, SOURCE_SINGLE_COLOR, 0, 0, 0, 0, 0, 0, 0)
+    let (ok2, _) = setup_get_or_create_pipeline(mut r, idx, SOURCE_TEXTURE, 0, 0, 0, 0, 0, 0, 0)
+    let (ok3, _) = setup_get_or_create_pipeline(mut r, idx, SOURCE_TEXTURE, 0, 1, 0, 0, 0, 0, 0)
+    (ok1 && ok2 && ok3, idx)
+}
+
+fn finish_out(mut r: Renderer, out_rec: OutRec) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if out_rec.framebuffer != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_framebuffer(r.dev.dev, out_rec.framebuffer)
+    }
+    if out_rec.image_view != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(r.dev.dev, out_rec.image_view)
+    }
+}
+
+/// destroy_render_buffer.
+pub fn destroy_render_buffer(mut r: Renderer, rb_idx: u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let rb = r.render_buffers[rb_idx]
+    if rb.destroyed {
+        return
+    }
+    let _idle = wlood.util.vulkan.VulkanShim.vk_queue_wait_idle(r.dev.dev)
+    finish_out(mut r, rb.linear)
+    finish_out(mut r, rb.srgb)
+    finish_out(mut r, rb.two_pass)
+    let dev = r.dev.dev
+    if rb.blend_image != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, rb.blend_image)
+    }
+    if rb.blend_memory != 0 {
+        wlood.util.vulkan.VulkanShim.vk_free_memory(dev, rb.blend_memory)
+    }
+    if rb.blend_view != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev, rb.blend_view)
+    }
+    if rb.blend_pool_idx >= 0 && rb.blend_ds != 0 {
+        free_ds(mut r, rb.blend_pool_idx.to_u64(), rb.blend_ds, true)
+    }
+    if rb.image != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, rb.image)
+    }
+    for m in rb.memories.view_of() {
+        if m != 0 {
+            wlood.util.vulkan.VulkanShim.vk_free_memory(dev, m)
+        }
+    }
+    r.render_buffers[rb_idx].destroyed = true
+    r.render_buffers[rb_idx].image = 0
+    r.render_buffers[rb_idx].memories = std.Vec.new()
+}
+
+/// vulkan_setup_one_pass_framebuffer.
+pub fn setup_one_pass_framebuffer(mut r: Renderer, rb_idx: u64, attrs: wlood.types.buffer.buffer.DmabufAttrs, srgb: bool) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let (found, fmt) = wlood.render.vulkan.vulkan.format_props_from_drm(r.dev, attrs.format)
+    if !found {
+        return false
+    }
+    let vk_fmt = if srgb { fmt.format.vk_srgb } else { fmt.format.vk }
+    if vk_fmt == 0 {
+        return false
+    }
+    let rb = r.render_buffers[rb_idx]
+    let view = wlood.util.vulkan.VulkanShim.vk_create_image_view(r.dev.dev, rb.image, vk_fmt, 0, 0, 0)
+    if view == 0 {
+        return false
+    }
+    let (sok, sidx) = find_or_create_render_setup(mut r, fmt.format, false, srgb)
+    if !sok {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(r.dev.dev, view)
+        return false
+    }
+    let rp = r.render_setups[sidx].render_pass
+    let views: Vec<u64> = std.Vec.new()
+    views.push(view)
+    let fb = wlood.util.vulkan.VulkanShim.vk_create_framebuffer(r.dev.dev, rp, views.view_of(), attrs.width.to_i32(), attrs.height.to_i32())
+    if fb == 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(r.dev.dev, view)
+        return false
+    }
+    let out_rec = empty_out()
+    out_rec.image_view = view
+    out_rec.framebuffer = fb
+    out_rec.setup_idx = sidx.to_i64()
+    if srgb {
+        r.render_buffers[rb_idx].srgb = out_rec
+    } else {
+        r.render_buffers[rb_idx].linear = out_rec
+    }
+    true
+}
+
+/// vulkan_setup_two_pass_framebuffer.
+pub fn setup_two_pass_framebuffer(mut r: Renderer, rb_idx: u64, attrs: wlood.types.buffer.buffer.DmabufAttrs) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let (found, fmt) = wlood.render.vulkan.vulkan.format_props_from_drm(r.dev, attrs.format)
+    if !found {
+        return false
+    }
+    let dev = r.dev.dev
+    let rb = r.render_buffers[rb_idx]
+    let view = wlood.util.vulkan.VulkanShim.vk_create_image_view(dev, rb.image, fmt.format.vk, 0, 0, 0)
+    if view == 0 {
+        return false
+    }
+    let (sok, sidx) = find_or_create_render_setup(mut r, fmt.format, true, false)
+    if !sok {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev, view)
+        return false
+    }
+    let blend_image = wlood.util.vulkan.VulkanShim.vk_create_image(dev, FORMAT_R16G16B16A16_SFLOAT, attrs.width.to_u32(), attrs.height.to_u32(), wlood.util.vulkan.IMAGE_USAGE_COLOR_ATTACHMENT | wlood.util.vulkan.IMAGE_USAGE_INPUT_ATTACHMENT, wlood.util.vulkan.IMAGE_TILING_OPTIMAL, 0, 0, 0, 0)
+    if blend_image == 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev, view)
+        return false
+    }
+    let alloc: Vec<u64> = wlood.util.vulkan.filled_u64(2)
+    if wlood.util.vulkan.VulkanShim.vk_image_alloc(dev, blend_image, wlood.util.vulkan.MEM_DEVICE_LOCAL, mut alloc.view_of_mut()) != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, blend_image)
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev, view)
+        return false
+    }
+    if wlood.util.vulkan.VulkanShim.vk_bind_image_memory(dev, blend_image, alloc[0]) != 0 {
+        wlood.util.vulkan.VulkanShim.vk_free_memory(dev, alloc[0])
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, blend_image)
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev, view)
+        return false
+    }
+    let blend_view = wlood.util.vulkan.VulkanShim.vk_create_image_view(dev, blend_image, FORMAT_R16G16B16A16_SFLOAT, 0, 0, 0)
+    if blend_view == 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, blend_image)
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev, view)
+        return false
+    }
+    let (dok, ds, pool_idx) = alloc_blend_ds(mut r)
+    if !dok {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev, blend_view)
+        return false
+    }
+    wlood.util.vulkan.VulkanShim.vk_update_ds_image(dev, ds, blend_view, wlood.util.vulkan.LAYOUT_SHADER_READ_ONLY_OPTIMAL, wlood.util.vulkan.DESC_INPUT_ATTACHMENT)
+    let rp = r.render_setups[sidx].render_pass
+    let views: Vec<u64> = std.Vec.new()
+    views.push(blend_view)
+    views.push(view)
+    let fb = wlood.util.vulkan.VulkanShim.vk_create_framebuffer(dev, rp, views.view_of(), attrs.width.to_i32(), attrs.height.to_i32())
+    if fb == 0 {
+        return false
+    }
+    r.render_buffers[rb_idx].blend_image = blend_image
+    r.render_buffers[rb_idx].blend_view = blend_view
+    r.render_buffers[rb_idx].blend_memory = alloc[0]
+    r.render_buffers[rb_idx].blend_ds = ds
+    r.render_buffers[rb_idx].blend_pool_idx = pool_idx.to_i64()
+    let out_rec = empty_out()
+    out_rec.image_view = view
+    out_rec.framebuffer = fb
+    out_rec.setup_idx = sidx.to_i64()
+    r.render_buffers[rb_idx].two_pass = out_rec
+    true
+}
+
+/// create_render_buffer (dmabuf import + framebuffer by mutable-srgb).
+pub fn create_render_buffer(mut r: Renderer, mut buffer: wlood.types.buffer.buffer.Buffer) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let (has, attrs) = wlood.types.buffer.buffer.get_dmabuf(buffer)
+    if !has {
+        return (false, 0)
+    }
+    let (found, _) = wlood.render.vulkan.vulkan.format_props_from_drm(r.dev, attrs.format)
+    if !found {
+        return (false, 0)
+    }
+    let (ok, image, memories, mutable) = wlood.render.vulkan.texture.import_dmabuf(r, attrs, true)
+    if !ok {
+        return (false, 0)
+    }
+    let rb = empty_render_buffer()
+    rb.buffer_id = buffer.id
+    rb.width = buffer.width
+    rb.height = buffer.height
+    rb.drm_format = attrs.format
+    rb.image = image
+    rb.memories = memories
+    rb.dmabuf = wlood.types.buffer.buffer.clone_dmabuf(attrs)
+    r.render_buffers.push(rb)
+    let idx = r.render_buffers.len() - 1
+    let good = if mutable {
+        setup_one_pass_framebuffer(mut r, idx, attrs, true)
+    } else {
+        setup_two_pass_framebuffer(mut r, idx, attrs)
+    }
+    if !good {
+        destroy_render_buffer(mut r, idx)
+        return (false, 0)
+    }
+    (true, idx)
+}
+
+/// get_render_buffer by buffer id.
+pub fn get_render_buffer(r: Renderer, buffer_id: u64) -> (bool, u64) {
+    let i = 0u64
+    while i < r.render_buffers.len() {
+        let rb = r.render_buffers[i]
+        if rb.buffer_id == buffer_id && !rb.destroyed {
+            return (true, i)
+        }
+        i = i + 1
+    }
+    (false, 0)
+}
+
+/// buffer_export_sync_file (flags: DMA_BUF_SYNC_*). Fills fds (len 4).
+pub fn buffer_export_sync_file(r: Renderer, attrs: wlood.types.buffer.buffer.DmabufAttrs, flags: u32, mut fds: Vec<i32>) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena, wlood.util.drm.DrmShim, std.os.Libc } {
+    if !r.dev.implicit_sync_interop {
+        for p in attrs.planes.view_of() {
+            let ev = if (flags & DMA_BUF_SYNC_WRITE) != 0 { 4 } else { 1 }
+            if std.os.term_poll(p.fd, ev, 1000) <= 0 {
+                return false
+            }
+        }
+        return true
+    }
+    let idx = 0u64
+    for p in attrs.planes.view_of() {
+        let fd = wlood.util.drm.DrmShim.dmabuf_export_sync_file(p.fd, flags)
+        if fd < 0 {
+            return false
+        }
+        if idx < fds.len() {
+            fds[idx] = fd
+        }
+        idx = idx + 1
+    }
+    true
+}
+
+/// buffer_import_sync_file (all planes).
+pub fn buffer_import_sync_file(attrs: wlood.types.buffer.buffer.DmabufAttrs, flags: u32, sync_file_fd: i32) -> bool needs { wlood.util.drm.DrmShim, std.mem.Arena } {
+    for p in attrs.planes.view_of() {
+        if wlood.util.drm.DrmShim.dmabuf_import_sync_file(p.fd, flags, sync_file_fd) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// vulkan_sync_foreign_texture_acquire (READ).
+pub fn sync_foreign_texture_acquire(r: Renderer, tex_idx: u64, mut fds: Vec<i32>) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena, wlood.util.drm.DrmShim, std.os.Libc } {
+    let tex = r.textures[tex_idx]
+    buffer_export_sync_file(r, tex.dmabuf, DMA_BUF_SYNC_READ, mut fds)
+}
+
+/// vulkan_sync_render_buffer_acquire (WRITE).
+pub fn sync_render_buffer_acquire(mut r: Renderer, rb_idx: u64, mut fds: Vec<i32>) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena, wlood.util.drm.DrmShim, std.os.Libc } {
+    let rb = r.render_buffers[rb_idx]
+    buffer_export_sync_file(r, rb.dmabuf, DMA_BUF_SYNC_WRITE, mut fds)
+}
+
+/// vulkan_get_texture_formats.
+pub fn get_texture_formats(r: Renderer, buffer_caps: u64) -> (bool, wlood.render.drm_format_set.DrmFormatSet) {
+    if (buffer_caps & wlood.render.wlr_renderer.BUFFER_CAP_DMABUF) != 0 {
+        return (true, wlood.render.drm_format_set.set_copy(r.dev.dmabuf_texture_formats))
+    }
+    if (buffer_caps & wlood.render.wlr_renderer.BUFFER_CAP_DATA_PTR) != 0 {
+        return (true, wlood.render.drm_format_set.set_copy(r.dev.shm_texture_formats))
+    }
+    (false, wlood.render.drm_format_set.new_set())
+}
+
+/// vulkan_get_render_formats.
+pub fn get_render_formats(r: Renderer) -> wlood.render.drm_format_set.DrmFormatSet {
+    wlood.render.drm_format_set.set_copy(r.dev.dmabuf_render_formats)
+}
+
+/// vulkan_read_pixels (staging LINEAR image cache + blit/copy).
+pub fn read_pixels(mut r: Renderer, src_format: i32, src_image: u64, drm_format: u32, stride: u32, width: u32, height: u32, src_x: u32, src_y: u32, dst_x: u32, dst_y: u32, mut dst: Vec<u8>, wait_timeline_id: u64, wait_point: u64, has_wait: bool) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena, wlood.util.drm.DrmShim, std.os.Libc } {
+    let (found, info) = wlood.render.pixel_format.get_info(drm_format)
+    if !found {
+        return false
+    }
+    if wlood.render.pixel_format.pixels_per_block(info) != 1 {
+        return false
+    }
+    let (ffound, wfmt) = wlood.render.vulkan.pixel_format.get_format_from_drm(drm_format)
+    if !ffound {
+        return false
+    }
+    let dst_format = wfmt.vk
+    let blit_ok = wlood.util.vulkan.VulkanShim.vk_format_blit_ok(r.dev.dev, src_format, dst_format) != 0
+    if !blit_ok && src_format != dst_format {
+        return false
+    }
+    let dev = r.dev.dev
+    let use_cached = r.read_cache_initialized && r.read_cache_drm == drm_format && r.read_cache_w == width && r.read_cache_h == height
+    if !use_cached {
+        let img = wlood.util.vulkan.VulkanShim.vk_create_image(dev, dst_format, width, height, wlood.util.vulkan.IMAGE_USAGE_TRANSFER_DST, wlood.util.vulkan.IMAGE_TILING_LINEAR, 0, 0, 0, 0)
+        if img == 0 {
+            return false
+        }
+        let alloc: Vec<u64> = wlood.util.vulkan.filled_u64(2)
+        if wlood.util.vulkan.VulkanShim.vk_image_alloc(dev, img, wlood.util.vulkan.MEM_HOST_VISIBLE | wlood.util.vulkan.MEM_HOST_CACHED, mut alloc.view_of_mut()) != 0 {
+            wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, img)
+            return false
+        }
+        if wlood.util.vulkan.VulkanShim.vk_bind_image_memory(dev, img, alloc[0]) != 0 {
+            wlood.util.vulkan.VulkanShim.vk_free_memory(dev, alloc[0])
+            wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, img)
+            return false
+        }
+        if r.read_cache_initialized {
+            wlood.util.vulkan.VulkanShim.vk_free_memory(dev, r.read_cache_memory)
+            wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, r.read_cache_image)
+        }
+        r.read_cache_initialized = true
+        r.read_cache_drm = drm_format
+        r.read_cache_image = img
+        r.read_cache_memory = alloc[0]
+        r.read_cache_size = alloc[1]
+        r.read_cache_w = width
+        r.read_cache_h = height
+    }
+    let cb = record_stage_cb(mut r)
+    if cb == 0 {
+        return false
+    }
+    let dst_image = r.read_cache_image
+    wlood.util.vulkan.VulkanShim.vk_cmd_change_layout(cb, dst_image, wlood.util.vulkan.LAYOUT_UNDEFINED, wlood.util.vulkan.LAYOUT_TRANSFER_DST_OPTIMAL, wlood.util.vulkan.STAGE_TRANSFER, 0, wlood.util.vulkan.STAGE_TRANSFER, wlood.util.vulkan.ACCESS_TRANSFER_WRITE)
+    wlood.util.vulkan.VulkanShim.vk_cmd_change_layout(cb, src_image, wlood.util.vulkan.LAYOUT_GENERAL, wlood.util.vulkan.LAYOUT_TRANSFER_SRC_OPTIMAL, wlood.util.vulkan.STAGE_TRANSFER, wlood.util.vulkan.ACCESS_MEMORY_READ, wlood.util.vulkan.STAGE_TRANSFER, wlood.util.vulkan.ACCESS_TRANSFER_READ)
+    if blit_ok {
+        wlood.util.vulkan.VulkanShim.vk_cmd_blit_image(cb, src_image, dst_image, src_x.to_i32(), src_y.to_i32(), width.to_i32(), height.to_i32())
+    } else {
+        wlood.util.vulkan.VulkanShim.vk_cmd_copy_image(cb, src_image, dst_image, src_x.to_i32(), src_y.to_i32(), width.to_i32(), height.to_i32())
+    }
+    wlood.util.vulkan.VulkanShim.vk_cmd_change_layout(cb, dst_image, wlood.util.vulkan.LAYOUT_TRANSFER_DST_OPTIMAL, wlood.util.vulkan.LAYOUT_GENERAL, wlood.util.vulkan.STAGE_TRANSFER, wlood.util.vulkan.ACCESS_TRANSFER_WRITE, wlood.util.vulkan.STAGE_TRANSFER, 0)
+    wlood.util.vulkan.VulkanShim.vk_cmd_change_layout(cb, src_image, wlood.util.vulkan.LAYOUT_TRANSFER_SRC_OPTIMAL, wlood.util.vulkan.LAYOUT_GENERAL, wlood.util.vulkan.STAGE_TRANSFER, wlood.util.vulkan.ACCESS_TRANSFER_READ, wlood.util.vulkan.STAGE_TRANSFER, wlood.util.vulkan.ACCESS_MEMORY_READ)
+    let wait_fd: i32 = -1
+    if has_wait {
+        if wait_timeline_id >= r.syncobj_mgr.timelines.len() {
+            return false
+        }
+        wait_fd = wlood.render.drm_syncobj.export_sync_file(r.syncobj_mgr, wait_timeline_id, wait_point)
+        if wait_fd < 0 {
+            return false
+        }
+    }
+    if !submit_stage_wait(mut r, wait_fd) {
+        if wait_fd >= 0 {
+            std.os.close_quiet(std.os.from_raw(wait_fd))
+        }
+        return false
+    }
+    if wait_fd >= 0 {
+        std.os.close_quiet(std.os.from_raw(wait_fd))
+    }
+    let lay: Vec<u64> = wlood.util.vulkan.filled_u64(3)
+    if wlood.util.vulkan.VulkanShim.vk_get_image_subresource_layout(dev, dst_image, mut lay.view_of_mut()) != 0 {
+        return false
+    }
+    let offset = lay[0]
+    let row_pitch = lay[1]
+    let total = offset + row_pitch * height.to_u64()
+    let size = r.read_cache_size
+    if size == 0 || size > total + 4096 {
+        size = total
+    }
+    let bytes: Vec<u8> = wlood.util.mem.filled_vec(size, 0u8)
+    if wlood.util.vulkan.VulkanShim.vk_memory_read(dev, r.read_cache_memory, 0, mut bytes.view_of_mut()) != 0 {
+        return false
+    }
+    let bpp = info.bytes_per_block
+    let row = 0u32
+    while row < height {
+        let src_off = offset + row.to_u64() * row_pitch
+        let dst_off = (dst_y * stride + row * stride + dst_x * bpp.to_u32()).to_u64()
+        let x = 0u32
+        while x < width * bpp.to_u32() {
+            let so = src_off + x.to_u64()
+            let doff = dst_off + x.to_u64()
+            if doff >= dst.len() {
+                return false
+            }
+            dst[doff] = if so < bytes.len() { bytes[so] } else { 0u8 }
+            x = x + 1
+        }
+        row = row + 1
+    }
+    true
+}
+
+/// vulkan_render_timer_create: (ok, query_pool).
+pub fn render_timer_create(r: Renderer) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if r.dev.timestamp_valid_bits == 0 {
+        return (false, 0)
+    }
+    let pool = wlood.util.vulkan.VulkanShim.vk_create_query_pool(r.dev.dev, 2)
+    (pool != 0, pool)
+}
+
+/// vulkan_render_timer_get_duration_ns (-1 = not ready).
+pub fn render_timer_get_duration_ns(r: Renderer, pool: u64) -> i64 needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let data: Vec<u64> = wlood.util.vulkan.filled_u64(4)
+    let rc = wlood.util.vulkan.VulkanShim.vk_query_results(r.dev.dev, pool, mut data.view_of_mut())
+    if rc == wlood.util.vulkan.VK_NOT_READY || data[1] == 0 || data[3] == 0 {
+        return -1
+    }
+    if rc != 0 {
+        return -1
+    }
+    let ticks = data[2] - data[0]
+    (ticks.to_f64() * r.dev.timestamp_period).to_i64()
+}
+
+pub fn render_timer_destroy(r: Renderer, pool: u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if pool != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_query_pool(r.dev.dev, pool)
+    }
+}
+
+fn init_dummy_images(mut r: Renderer) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let dev = r.dev.dev
+    let image = wlood.util.vulkan.VulkanShim.vk_create_image(dev, FORMAT_R32G32B32A32_SFLOAT, 1, 1, wlood.util.vulkan.IMAGE_USAGE_SAMPLED, wlood.util.vulkan.IMAGE_TILING_OPTIMAL, 0, 0, 1, 0)
+    if image == 0 {
+        return false
+    }
+    let alloc: Vec<u64> = wlood.util.vulkan.filled_u64(2)
+    if wlood.util.vulkan.VulkanShim.vk_image_alloc(dev, image, wlood.util.vulkan.MEM_DEVICE_LOCAL, mut alloc.view_of_mut()) != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, image)
+        return false
+    }
+    if wlood.util.vulkan.VulkanShim.vk_bind_image_memory(dev, image, alloc[0]) != 0 {
+        wlood.util.vulkan.VulkanShim.vk_free_memory(dev, alloc[0])
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, image)
+        return false
+    }
+    let view = wlood.util.vulkan.VulkanShim.vk_create_image_view(dev, image, FORMAT_R32G32B32A32_SFLOAT, 1, 0, 0)
+    if view == 0 {
+        return false
+    }
+    r.dummy3d_image = image
+    r.dummy3d_mem = alloc[0]
+    r.dummy3d_view = view
+    let (ok, ds, pool_idx) = alloc_texture_ds(mut r, r.output_ds_lut3d_layout)
+    if !ok {
+        return false
+    }
+    wlood.util.vulkan.VulkanShim.vk_update_ds_image(dev, ds, view, wlood.util.vulkan.LAYOUT_SHADER_READ_ONLY_OPTIMAL, wlood.util.vulkan.DESC_COMBINED_IMAGE_SAMPLER)
+    r.output_ds_lut3d_dummy = ds
+    r.output_dummy_pool_idx = pool_idx.to_i64()
+    true
+}
+
+fn init_static_render_data(mut r: Renderer) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let out: Vec<u64> = wlood.util.vulkan.filled_u64(4)
+    if wlood.util.vulkan.VulkanShim.vk_create_output_layouts(r.dev.dev, mut out.view_of_mut()) != 0 {
+        return false
+    }
+    r.output_pipe_layout = out[0]
+    r.output_ds_srgb_layout = out[1]
+    r.output_ds_lut3d_layout = out[2]
+    r.output_sampler_lut3d = out[3]
+    if !init_dummy_images(mut r) {
+        return false
+    }
+    let vert = wlood.util.vulkan.VulkanShim.vk_create_shader_module(r.dev.dev, vert_spv().view_of())
+    if vert == 0 {
+        return false
+    }
+    r.vert_module = vert
+    let tex = wlood.util.vulkan.VulkanShim.vk_create_shader_module(r.dev.dev, tex_frag_spv().view_of())
+    if tex == 0 {
+        return false
+    }
+    r.tex_frag_module = tex
+    let quad = wlood.util.vulkan.VulkanShim.vk_create_shader_module(r.dev.dev, quad_frag_spv().view_of())
+    if quad == 0 {
+        return false
+    }
+    r.quad_frag_module = quad
+    let outm = wlood.util.vulkan.VulkanShim.vk_create_shader_module(r.dev.dev, output_spv().view_of())
+    if outm == 0 {
+        return false
+    }
+    r.output_module = outm
+    true
+}
+
+/// vulkan_renderer_create_for_device (dev is consumed/moved in).
+pub fn create_for_device(move dev: wlood.render.vulkan.vulkan.Device) -> (bool, Renderer) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let r = empty_renderer()
+    let empty = empty_renderer()
+    r.dev = dev
+    r.base.drm_formats = wlood.render.drm_format_set.set_copy(r.dev.dmabuf_render_formats)
+    if !init_static_render_data(mut r) {
+        return (false, empty)
+    }
+    let pool = wlood.util.vulkan.VulkanShim.vk_create_command_pool(r.dev.dev, r.dev.queue_family)
+    if pool == 0 {
+        return (false, empty)
+    }
+    r.command_pool = pool
+    let sem = wlood.util.vulkan.VulkanShim.vk_create_semaphore(r.dev.dev, 1, 0)
+    if sem == 0 {
+        return (false, empty)
+    }
+    r.timeline_semaphore = sem
+    (true, r)
+}
+
+/// wlr_vk_renderer_create_with_drm_fd.
+pub fn create_with_drm_fd(drm_fd: i32) -> (bool, Renderer) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let empty = empty_renderer()
+    let (iok, ini) = wlood.render.vulkan.vulkan.instance_create(true)
+    if !iok {
+        return (false, empty)
+    }
+    let phdev = wlood.render.vulkan.vulkan.find_drm_phdev(ini, drm_fd)
+    if phdev == 0 {
+        wlood.render.vulkan.vulkan.instance_destroy(ini)
+        return (false, empty)
+    }
+    let (dok, dev) = wlood.render.vulkan.vulkan.device_create(ini, phdev)
+    if !dok {
+        wlood.render.vulkan.vulkan.instance_destroy(ini)
+        return (false, empty)
+    }
+    dev.drm_fd = wlood.render.vulkan.vulkan.open_phdev_drm_fd(ini, phdev)
+    let (rok, r) = create_for_device(move dev)
+    if !rok {
+        wlood.render.vulkan.vulkan.instance_destroy(ini)
+        return (false, empty)
+    }
+    (true, r)
+}
+
+pub fn get_instance_handle(r: Renderer) -> u64 {
+    r.dev.instance_handle
+}
+
+pub fn get_physical_device(r: Renderer) -> u64 {
+    r.dev.phdev
+}
+
+pub fn get_device_handle(r: Renderer) -> u64 {
+    r.dev.dev
+}
+
+pub fn get_queue_family(r: Renderer) -> u32 {
+    r.dev.queue_family
+}
+
+pub fn get_drm_fd(r: Renderer) -> i32 {
+    r.dev.drm_fd
+}
+
+/// vulkan_destroy.
+pub fn destroy_renderer(mut r: Renderer) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if r.destroyed {
+        return
+    }
+    r.destroyed = true
+    if r.dev.dev == 0 {
+        return
+    }
+    let dev_h = r.dev.dev
+    let _idle = wlood.util.vulkan.VulkanShim.vk_device_wait_idle(dev_h)
+    let i = 0u64
+    while i < COMMAND_BUFFERS_CAP {
+        let cb = r.command_buffers[i].clone()
+        if cb.vk != 0 {
+            release_cb_resources(mut r, i)
+            if cb.binary_semaphore != 0 {
+                wlood.util.vulkan.VulkanShim.vk_destroy_semaphore(dev_h, cb.binary_semaphore)
+            }
+            for s in cb.wait_semaphores.view_of() {
+                if s != 0 {
+                    wlood.util.vulkan.VulkanShim.vk_destroy_semaphore(dev_h, s)
+                }
+            }
+        }
+        i = i + 1
+    }
+    let si = 0u64
+    while si < r.stage_buffers.len() {
+        stage_buffer_destroy(mut r, si)
+        si = si + 1
+    }
+    let ti = 0u64
+    while ti < r.textures.len() {
+        wlood.render.vulkan.texture.free_texture_handles(mut r, ti)
+        ti = ti + 1
+    }
+    let ri = 0u64
+    while ri < r.render_buffers.len() {
+        destroy_render_buffer(mut r, ri)
+        ri = ri + 1
+    }
+    let ci = 0u64
+    while ci < r.color_transforms.len() {
+        let ct = r.color_transforms[ci]
+        if ct.lut_image != 0 {
+            wlood.util.vulkan.VulkanShim.vk_destroy_image(dev_h, ct.lut_image)
+            wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev_h, ct.lut_view)
+            wlood.util.vulkan.VulkanShim.vk_free_memory(dev_h, ct.lut_memory)
+            if ct.lut_pool_idx >= 0 && ct.lut_ds != 0 {
+                free_ds(mut r, ct.lut_pool_idx.to_u64(), ct.lut_ds, false)
+            }
+        }
+        ci = ci + 1
+    }
+    let ui = 0u64
+    while ui < r.render_setups.len() {
+        let s = r.render_setups[ui]
+        let handles: Vec<u64> = std.Vec.new()
+        handles.push(s.render_pass)
+        handles.push(s.render_pass_clear)
+        for p in s.out_pipes.view_of() {
+            handles.push(p)
+        }
+        wlood.util.vulkan.VulkanShim.vk_destroy_render_setup(dev_h, handles.view_of())
+        for p in s.pipelines.view_of() {
+            wlood.util.vulkan.VulkanShim.vk_destroy_pipeline(dev_h, p.vk)
+        }
+        ui = ui + 1
+    }
+    for p in r.descriptor_pools.view_of() {
+        if p.handle != 0 {
+            wlood.util.vulkan.VulkanShim.vk_destroy_ds_pool(dev_h, p.handle)
+        }
+    }
+    for p in r.output_descriptor_pools.view_of() {
+        if p.handle != 0 {
+            wlood.util.vulkan.VulkanShim.vk_destroy_ds_pool(dev_h, p.handle)
+        }
+    }
+    if r.vert_module != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_shader_module(dev_h, r.vert_module)
+    }
+    if r.tex_frag_module != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_shader_module(dev_h, r.tex_frag_module)
+    }
+    if r.quad_frag_module != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_shader_module(dev_h, r.quad_frag_module)
+    }
+    if r.output_module != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_shader_module(dev_h, r.output_module)
+    }
+    let li = 0u64
+    while li < r.pipeline_layouts.len() {
+        let l = r.pipeline_layouts[li]
+        wlood.util.vulkan.VulkanShim.vk_destroy_tex_layout(dev_h, l.layout, l.ds_layout, l.sampler, l.conversion)
+        li = li + 1
+    }
+    if r.dummy3d_view != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev_h, r.dummy3d_view)
+    }
+    if r.dummy3d_image != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev_h, r.dummy3d_image)
+    }
+    if r.dummy3d_mem != 0 {
+        wlood.util.vulkan.VulkanShim.vk_free_memory(dev_h, r.dummy3d_mem)
+    }
+    if r.timeline_semaphore != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_semaphore(dev_h, r.timeline_semaphore)
+    }
+    if r.output_pipe_layout != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_output_layouts(dev_h, r.output_pipe_layout, r.output_ds_srgb_layout, r.output_ds_lut3d_layout, r.output_sampler_lut3d)
+    }
+    if r.command_pool != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_command_pool(dev_h, r.command_pool)
+    }
+    if r.read_cache_initialized {
+        wlood.util.vulkan.VulkanShim.vk_free_memory(dev_h, r.read_cache_memory)
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev_h, r.read_cache_image)
+    }
+    wlood.render.vulkan.vulkan.device_destroy(mut r.dev)
+    // instance destroyed by caller that created it via create_with_drm_fd
+    // (that path destroys on failure only; on success ownership is here)
+    let ini = wlood.render.vulkan.vulkan.Instance { handle: r.dev.instance_handle, debug: true }
+    wlood.render.vulkan.vulkan.instance_destroy(ini)
+}
+
+/// SPIR-V word arrays (generated by glslangValidator -V --vn from the
+/// exact wlroots shader sources common.vert/texture.frag/quad.frag/
+/// output.frag, as in wlroots' meson build).
+pub fn vert_spv() -> Vec<u32> {
+    let v: Vec<u32> = std.Vec.new()
+    v.push(0x07230203u32); v.push(0x00010000u32); v.push(0x0008000bu32); v.push(0x00000060u32); v.push(0x00000000u32); v.push(0x00020011u32); v.push(0x00000001u32); v.push(0x0006000bu32);
+    v.push(0x00000001u32); v.push(0x4c534c47u32); v.push(0x6474732eu32); v.push(0x3035342eu32); v.push(0x00000000u32); v.push(0x0003000eu32); v.push(0x00000000u32); v.push(0x00000001u32);
+    v.push(0x0009000fu32); v.push(0x00000000u32); v.push(0x00000004u32); v.push(0x6e69616du32); v.push(0x00000000u32); v.push(0x0000002fu32); v.push(0x0000003du32); v.push(0x00000046u32);
+    v.push(0x00000053u32); v.push(0x00030003u32); v.push(0x00000002u32); v.push(0x000001c2u32); v.push(0x00040005u32); v.push(0x00000004u32); v.push(0x6e69616du32); v.push(0x00000000u32);
+    v.push(0x00040005u32); v.push(0x0000000au32); v.push(0x6a6f7270u32); v.push(0x00000000u32); v.push(0x00030005u32); v.push(0x0000000fu32); v.push(0x004f4255u32); v.push(0x00060006u32);
+    v.push(0x0000000fu32); v.push(0x00000000u32); v.push(0x6a6f7270u32); v.push(0x6361705fu32); v.push(0x0064656bu32); v.push(0x00060006u32); v.push(0x0000000fu32); v.push(0x00000001u32);
+    v.push(0x6f5f7675u32); v.push(0x65736666u32); v.push(0x00000074u32); v.push(0x00050006u32); v.push(0x0000000fu32); v.push(0x00000002u32); v.push(0x735f7675u32); v.push(0x00657a69u32);
+    v.push(0x00050006u32); v.push(0x0000000fu32); v.push(0x00000003u32); v.push(0x64646170u32); v.push(0x00676e69u32); v.push(0x00040005u32); v.push(0x00000011u32); v.push(0x61746164u32);
+    v.push(0x00000000u32); v.push(0x00030005u32); v.push(0x0000002du32); v.push(0x00736f70u32); v.push(0x00060005u32); v.push(0x0000002fu32); v.push(0x565f6c67u32); v.push(0x65747265u32);
+    v.push(0x646e4978u32); v.push(0x00007865u32); v.push(0x00050005u32); v.push(0x0000003du32); v.push(0x74736e69u32); v.push(0x6365725fu32); v.push(0x00000074u32); v.push(0x00030005u32);
+    v.push(0x00000046u32); v.push(0x00007675u32); v.push(0x00060005u32); v.push(0x00000051u32); v.push(0x505f6c67u32); v.push(0x65567265u32); v.push(0x78657472u32); v.push(0x00000000u32);
+    v.push(0x00060006u32); v.push(0x00000051u32); v.push(0x00000000u32); v.push(0x505f6c67u32); v.push(0x7469736fu32); v.push(0x006e6f69u32); v.push(0x00070006u32); v.push(0x00000051u32);
+    v.push(0x00000001u32); v.push(0x505f6c67u32); v.push(0x746e696fu32); v.push(0x657a6953u32); v.push(0x00000000u32); v.push(0x00070006u32); v.push(0x00000051u32); v.push(0x00000002u32);
+    v.push(0x435f6c67u32); v.push(0x4470696cu32); v.push(0x61747369u32); v.push(0x0065636eu32); v.push(0x00070006u32); v.push(0x00000051u32); v.push(0x00000003u32); v.push(0x435f6c67u32);
+    v.push(0x446c6c75u32); v.push(0x61747369u32); v.push(0x0065636eu32); v.push(0x00030005u32); v.push(0x00000053u32); v.push(0x00000000u32); v.push(0x00040047u32); v.push(0x0000000du32);
+    v.push(0x00000006u32); v.push(0x00000004u32); v.push(0x00030047u32); v.push(0x0000000fu32); v.push(0x00000002u32); v.push(0x00050048u32); v.push(0x0000000fu32); v.push(0x00000000u32);
+    v.push(0x00000023u32); v.push(0x00000000u32); v.push(0x00050048u32); v.push(0x0000000fu32); v.push(0x00000001u32); v.push(0x00000023u32); v.push(0x00000018u32); v.push(0x00050048u32);
+    v.push(0x0000000fu32); v.push(0x00000002u32); v.push(0x00000023u32); v.push(0x00000020u32); v.push(0x00050048u32); v.push(0x0000000fu32); v.push(0x00000003u32); v.push(0x00000023u32);
+    v.push(0x00000028u32); v.push(0x00040047u32); v.push(0x0000002fu32); v.push(0x0000000bu32); v.push(0x0000002au32); v.push(0x00040047u32); v.push(0x0000003du32); v.push(0x0000001eu32);
+    v.push(0x00000000u32); v.push(0x00040047u32); v.push(0x00000046u32); v.push(0x0000001eu32); v.push(0x00000000u32); v.push(0x00030047u32); v.push(0x00000051u32); v.push(0x00000002u32);
+    v.push(0x00050048u32); v.push(0x00000051u32); v.push(0x00000000u32); v.push(0x0000000bu32); v.push(0x00000000u32); v.push(0x00050048u32); v.push(0x00000051u32); v.push(0x00000001u32);
+    v.push(0x0000000bu32); v.push(0x00000001u32); v.push(0x00050048u32); v.push(0x00000051u32); v.push(0x00000002u32); v.push(0x0000000bu32); v.push(0x00000003u32); v.push(0x00050048u32);
+    v.push(0x00000051u32); v.push(0x00000003u32); v.push(0x0000000bu32); v.push(0x00000004u32); v.push(0x00020013u32); v.push(0x00000002u32); v.push(0x00030021u32); v.push(0x00000003u32);
+    v.push(0x00000002u32); v.push(0x00030016u32); v.push(0x00000006u32); v.push(0x00000020u32); v.push(0x00040017u32); v.push(0x00000007u32); v.push(0x00000006u32); v.push(0x00000003u32);
+    v.push(0x00040018u32); v.push(0x00000008u32); v.push(0x00000007u32); v.push(0x00000003u32); v.push(0x00040020u32); v.push(0x00000009u32); v.push(0x00000007u32); v.push(0x00000008u32);
+    v.push(0x00040015u32); v.push(0x0000000bu32); v.push(0x00000020u32); v.push(0x00000000u32); v.push(0x0004002bu32); v.push(0x0000000bu32); v.push(0x0000000cu32); v.push(0x00000006u32);
+    v.push(0x0004001cu32); v.push(0x0000000du32); v.push(0x00000006u32); v.push(0x0000000cu32); v.push(0x00040017u32); v.push(0x0000000eu32); v.push(0x00000006u32); v.push(0x00000002u32);
+    v.push(0x0006001eu32); v.push(0x0000000fu32); v.push(0x0000000du32); v.push(0x0000000eu32); v.push(0x0000000eu32); v.push(0x0000000eu32); v.push(0x00040020u32); v.push(0x00000010u32);
+    v.push(0x00000009u32); v.push(0x0000000fu32); v.push(0x0004003bu32); v.push(0x00000010u32); v.push(0x00000011u32); v.push(0x00000009u32); v.push(0x00040015u32); v.push(0x00000012u32);
+    v.push(0x00000020u32); v.push(0x00000001u32); v.push(0x0004002bu32); v.push(0x00000012u32); v.push(0x00000013u32); v.push(0x00000000u32); v.push(0x00040020u32); v.push(0x00000014u32);
+    v.push(0x00000009u32); v.push(0x00000006u32); v.push(0x0004002bu32); v.push(0x00000012u32); v.push(0x00000017u32); v.push(0x00000003u32); v.push(0x0004002bu32); v.push(0x00000006u32);
+    v.push(0x0000001au32); v.push(0x00000000u32); v.push(0x0004002bu32); v.push(0x00000012u32); v.push(0x0000001bu32); v.push(0x00000001u32); v.push(0x0004002bu32); v.push(0x00000012u32);
+    v.push(0x0000001eu32); v.push(0x00000004u32); v.push(0x0004002bu32); v.push(0x00000012u32); v.push(0x00000021u32); v.push(0x00000002u32); v.push(0x0004002bu32); v.push(0x00000012u32);
+    v.push(0x00000024u32); v.push(0x00000005u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x00000027u32); v.push(0x3f800000u32); v.push(0x00040020u32); v.push(0x0000002cu32);
+    v.push(0x00000007u32); v.push(0x0000000eu32); v.push(0x00040020u32); v.push(0x0000002eu32); v.push(0x00000001u32); v.push(0x00000012u32); v.push(0x0004003bu32); v.push(0x0000002eu32);
+    v.push(0x0000002fu32); v.push(0x00000001u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x00000034u32); v.push(0x3f000000u32); v.push(0x00040017u32); v.push(0x0000003bu32);
+    v.push(0x00000006u32); v.push(0x00000004u32); v.push(0x00040020u32); v.push(0x0000003cu32); v.push(0x00000001u32); v.push(0x0000003bu32); v.push(0x0004003bu32); v.push(0x0000003cu32);
+    v.push(0x0000003du32); v.push(0x00000001u32); v.push(0x00040020u32); v.push(0x00000045u32); v.push(0x00000003u32); v.push(0x0000000eu32); v.push(0x0004003bu32); v.push(0x00000045u32);
+    v.push(0x00000046u32); v.push(0x00000003u32); v.push(0x00040020u32); v.push(0x00000047u32); v.push(0x00000009u32); v.push(0x0000000eu32); v.push(0x0004002bu32); v.push(0x0000000bu32);
+    v.push(0x0000004fu32); v.push(0x00000001u32); v.push(0x0004001cu32); v.push(0x00000050u32); v.push(0x00000006u32); v.push(0x0000004fu32); v.push(0x0006001eu32); v.push(0x00000051u32);
+    v.push(0x0000003bu32); v.push(0x00000006u32); v.push(0x00000050u32); v.push(0x00000050u32); v.push(0x00040020u32); v.push(0x00000052u32); v.push(0x00000003u32); v.push(0x00000051u32);
+    v.push(0x0004003bu32); v.push(0x00000052u32); v.push(0x00000053u32); v.push(0x00000003u32); v.push(0x00040020u32); v.push(0x0000005eu32); v.push(0x00000003u32); v.push(0x0000003bu32);
+    v.push(0x00050036u32); v.push(0x00000002u32); v.push(0x00000004u32); v.push(0x00000000u32); v.push(0x00000003u32); v.push(0x000200f8u32); v.push(0x00000005u32); v.push(0x0004003bu32);
+    v.push(0x00000009u32); v.push(0x0000000au32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x0000002cu32); v.push(0x0000002du32); v.push(0x00000007u32); v.push(0x00060041u32);
+    v.push(0x00000014u32); v.push(0x00000015u32); v.push(0x00000011u32); v.push(0x00000013u32); v.push(0x00000013u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000016u32);
+    v.push(0x00000015u32); v.push(0x00060041u32); v.push(0x00000014u32); v.push(0x00000018u32); v.push(0x00000011u32); v.push(0x00000013u32); v.push(0x00000017u32); v.push(0x0004003du32);
+    v.push(0x00000006u32); v.push(0x00000019u32); v.push(0x00000018u32); v.push(0x00060041u32); v.push(0x00000014u32); v.push(0x0000001cu32); v.push(0x00000011u32); v.push(0x00000013u32);
+    v.push(0x0000001bu32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000001du32); v.push(0x0000001cu32); v.push(0x00060041u32); v.push(0x00000014u32); v.push(0x0000001fu32);
+    v.push(0x00000011u32); v.push(0x00000013u32); v.push(0x0000001eu32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000020u32); v.push(0x0000001fu32); v.push(0x00060041u32);
+    v.push(0x00000014u32); v.push(0x00000022u32); v.push(0x00000011u32); v.push(0x00000013u32); v.push(0x00000021u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000023u32);
+    v.push(0x00000022u32); v.push(0x00060041u32); v.push(0x00000014u32); v.push(0x00000025u32); v.push(0x00000011u32); v.push(0x00000013u32); v.push(0x00000024u32); v.push(0x0004003du32);
+    v.push(0x00000006u32); v.push(0x00000026u32); v.push(0x00000025u32); v.push(0x00060050u32); v.push(0x00000007u32); v.push(0x00000028u32); v.push(0x00000016u32); v.push(0x00000019u32);
+    v.push(0x0000001au32); v.push(0x00060050u32); v.push(0x00000007u32); v.push(0x00000029u32); v.push(0x0000001du32); v.push(0x00000020u32); v.push(0x0000001au32); v.push(0x00060050u32);
+    v.push(0x00000007u32); v.push(0x0000002au32); v.push(0x00000023u32); v.push(0x00000026u32); v.push(0x00000027u32); v.push(0x00060050u32); v.push(0x00000008u32); v.push(0x0000002bu32);
+    v.push(0x00000028u32); v.push(0x00000029u32); v.push(0x0000002au32); v.push(0x0003003eu32); v.push(0x0000000au32); v.push(0x0000002bu32); v.push(0x0004003du32); v.push(0x00000012u32);
+    v.push(0x00000030u32); v.push(0x0000002fu32); v.push(0x00050080u32); v.push(0x00000012u32); v.push(0x00000031u32); v.push(0x00000030u32); v.push(0x0000001bu32); v.push(0x000500c7u32);
+    v.push(0x00000012u32); v.push(0x00000032u32); v.push(0x00000031u32); v.push(0x00000021u32); v.push(0x0004006fu32); v.push(0x00000006u32); v.push(0x00000033u32); v.push(0x00000032u32);
+    v.push(0x00050085u32); v.push(0x00000006u32); v.push(0x00000035u32); v.push(0x00000033u32); v.push(0x00000034u32); v.push(0x0004003du32); v.push(0x00000012u32); v.push(0x00000036u32);
+    v.push(0x0000002fu32); v.push(0x000500c7u32); v.push(0x00000012u32); v.push(0x00000037u32); v.push(0x00000036u32); v.push(0x00000021u32); v.push(0x0004006fu32); v.push(0x00000006u32);
+    v.push(0x00000038u32); v.push(0x00000037u32); v.push(0x00050085u32); v.push(0x00000006u32); v.push(0x00000039u32); v.push(0x00000038u32); v.push(0x00000034u32); v.push(0x00050050u32);
+    v.push(0x0000000eu32); v.push(0x0000003au32); v.push(0x00000035u32); v.push(0x00000039u32); v.push(0x0003003eu32); v.push(0x0000002du32); v.push(0x0000003au32); v.push(0x0004003du32);
+    v.push(0x0000003bu32); v.push(0x0000003eu32); v.push(0x0000003du32); v.push(0x0007004fu32); v.push(0x0000000eu32); v.push(0x0000003fu32); v.push(0x0000003eu32); v.push(0x0000003eu32);
+    v.push(0x00000000u32); v.push(0x00000001u32); v.push(0x0004003du32); v.push(0x0000000eu32); v.push(0x00000040u32); v.push(0x0000002du32); v.push(0x0004003du32); v.push(0x0000003bu32);
+    v.push(0x00000041u32); v.push(0x0000003du32); v.push(0x0007004fu32); v.push(0x0000000eu32); v.push(0x00000042u32); v.push(0x00000041u32); v.push(0x00000041u32); v.push(0x00000002u32);
+    v.push(0x00000003u32); v.push(0x00050085u32); v.push(0x0000000eu32); v.push(0x00000043u32); v.push(0x00000040u32); v.push(0x00000042u32); v.push(0x00050081u32); v.push(0x0000000eu32);
+    v.push(0x00000044u32); v.push(0x0000003fu32); v.push(0x00000043u32); v.push(0x0003003eu32); v.push(0x0000002du32); v.push(0x00000044u32); v.push(0x00050041u32); v.push(0x00000047u32);
+    v.push(0x00000048u32); v.push(0x00000011u32); v.push(0x0000001bu32); v.push(0x0004003du32); v.push(0x0000000eu32); v.push(0x00000049u32); v.push(0x00000048u32); v.push(0x0004003du32);
+    v.push(0x0000000eu32); v.push(0x0000004au32); v.push(0x0000002du32); v.push(0x00050041u32); v.push(0x00000047u32); v.push(0x0000004bu32); v.push(0x00000011u32); v.push(0x00000021u32);
+    v.push(0x0004003du32); v.push(0x0000000eu32); v.push(0x0000004cu32); v.push(0x0000004bu32); v.push(0x00050085u32); v.push(0x0000000eu32); v.push(0x0000004du32); v.push(0x0000004au32);
+    v.push(0x0000004cu32); v.push(0x00050081u32); v.push(0x0000000eu32); v.push(0x0000004eu32); v.push(0x00000049u32); v.push(0x0000004du32); v.push(0x0003003eu32); v.push(0x00000046u32);
+    v.push(0x0000004eu32); v.push(0x0004003du32); v.push(0x00000008u32); v.push(0x00000054u32); v.push(0x0000000au32); v.push(0x0004003du32); v.push(0x0000000eu32); v.push(0x00000055u32);
+    v.push(0x0000002du32); v.push(0x00050051u32); v.push(0x00000006u32); v.push(0x00000056u32); v.push(0x00000055u32); v.push(0x00000000u32); v.push(0x00050051u32); v.push(0x00000006u32);
+    v.push(0x00000057u32); v.push(0x00000055u32); v.push(0x00000001u32); v.push(0x00060050u32); v.push(0x00000007u32); v.push(0x00000058u32); v.push(0x00000056u32); v.push(0x00000057u32);
+    v.push(0x00000027u32); v.push(0x00050091u32); v.push(0x00000007u32); v.push(0x00000059u32); v.push(0x00000054u32); v.push(0x00000058u32); v.push(0x00050051u32); v.push(0x00000006u32);
+    v.push(0x0000005au32); v.push(0x00000059u32); v.push(0x00000000u32); v.push(0x00050051u32); v.push(0x00000006u32); v.push(0x0000005bu32); v.push(0x00000059u32); v.push(0x00000001u32);
+    v.push(0x00050051u32); v.push(0x00000006u32); v.push(0x0000005cu32); v.push(0x00000059u32); v.push(0x00000002u32); v.push(0x00070050u32); v.push(0x0000003bu32); v.push(0x0000005du32);
+    v.push(0x0000005au32); v.push(0x0000005bu32); v.push(0x0000005cu32); v.push(0x00000027u32); v.push(0x00050041u32); v.push(0x0000005eu32); v.push(0x0000005fu32); v.push(0x00000053u32);
+    v.push(0x00000013u32); v.push(0x0003003eu32); v.push(0x0000005fu32); v.push(0x0000005du32); v.push(0x000100fdu32); v.push(0x00010038u32);
+    v
+}
+
+pub fn tex_frag_spv() -> Vec<u32> {
+    let v: Vec<u32> = std.Vec.new()
+    v.push(0x07230203u32); v.push(0x00010000u32); v.push(0x0008000bu32); v.push(0x000000f6u32); v.push(0x00000000u32); v.push(0x00020011u32); v.push(0x00000001u32); v.push(0x0006000bu32);
+    v.push(0x00000001u32); v.push(0x4c534c47u32); v.push(0x6474732eu32); v.push(0x3035342eu32); v.push(0x00000000u32); v.push(0x0003000eu32); v.push(0x00000000u32); v.push(0x00000001u32);
+    v.push(0x0007000fu32); v.push(0x00000004u32); v.push(0x00000004u32); v.push(0x6e69616du32); v.push(0x00000000u32); v.push(0x00000097u32); v.push(0x000000e9u32); v.push(0x00030010u32);
+    v.push(0x00000004u32); v.push(0x00000007u32); v.push(0x00030003u32); v.push(0x00000002u32); v.push(0x000001c2u32); v.push(0x00040005u32); v.push(0x00000004u32); v.push(0x6e69616du32);
+    v.push(0x00000000u32); v.push(0x00090005u32); v.push(0x0000000au32); v.push(0x62677273u32); v.push(0x6168635fu32); v.push(0x6c656e6eu32); v.push(0x5f6f745fu32); v.push(0x656e696cu32);
+    v.push(0x66287261u32); v.push(0x00003b31u32); v.push(0x00030005u32); v.push(0x00000009u32); v.push(0x00000078u32); v.push(0x00090005u32); v.push(0x00000010u32); v.push(0x62677273u32);
+    v.push(0x6c6f635fu32); v.push(0x745f726fu32); v.push(0x696c5f6fu32); v.push(0x7261656eu32); v.push(0x33667628u32); v.push(0x0000003bu32); v.push(0x00040005u32); v.push(0x0000000fu32);
+    v.push(0x6f6c6f63u32); v.push(0x00000072u32); v.push(0x00080005u32); v.push(0x00000013u32); v.push(0x635f7170u32); v.push(0x726f6c6fu32); v.push(0x5f6f745fu32); v.push(0x656e696cu32);
+    v.push(0x76287261u32); v.push(0x003b3366u32); v.push(0x00040005u32); v.push(0x00000012u32); v.push(0x6f6c6f63u32); v.push(0x00000072u32); v.push(0x00090005u32); v.push(0x00000016u32);
+    v.push(0x38317462u32); v.push(0x635f3638u32); v.push(0x726f6c6fu32); v.push(0x5f6f745fu32); v.push(0x656e696cu32); v.push(0x76287261u32); v.push(0x003b3366u32); v.push(0x00040005u32);
+    v.push(0x00000015u32); v.push(0x6f6c6f63u32); v.push(0x00000072u32); v.push(0x00040005u32); v.push(0x00000029u32); v.push(0x61726170u32); v.push(0x0000006du32); v.push(0x00040005u32);
+    v.push(0x0000002fu32); v.push(0x61726170u32); v.push(0x0000006du32); v.push(0x00040005u32); v.push(0x00000034u32); v.push(0x61726170u32); v.push(0x0000006du32); v.push(0x00040005u32);
+    v.push(0x0000003cu32); v.push(0x5f766e69u32); v.push(0x0000316du32); v.push(0x00040005u32); v.push(0x0000003eu32); v.push(0x5f766e69u32); v.push(0x0000326du32); v.push(0x00030005u32);
+    v.push(0x00000040u32); v.push(0x00003163u32); v.push(0x00030005u32); v.push(0x00000042u32); v.push(0x00003263u32); v.push(0x00030005u32); v.push(0x00000044u32); v.push(0x00003363u32);
+    v.push(0x00030005u32); v.push(0x00000046u32); v.push(0x006d756eu32); v.push(0x00040005u32); v.push(0x00000051u32); v.push(0x6f6e6564u32); v.push(0x0000006du32); v.push(0x00040005u32);
+    v.push(0x00000063u32); v.push(0x6e696d4cu32); v.push(0x00000000u32); v.push(0x00040005u32); v.push(0x00000065u32); v.push(0x78616d4cu32); v.push(0x00000000u32); v.push(0x00030005u32);
+    v.push(0x00000067u32); v.push(0x0000626cu32); v.push(0x00030005u32); v.push(0x0000006bu32); v.push(0x0000776cu32); v.push(0x00030005u32); v.push(0x0000006eu32); v.push(0x00000061u32);
+    v.push(0x00030005u32); v.push(0x00000073u32); v.push(0x00000062u32); v.push(0x00030005u32); v.push(0x00000079u32); v.push(0x0000004cu32); v.push(0x00050005u32); v.push(0x0000008fu32);
+    v.push(0x635f6e69u32); v.push(0x726f6c6fu32); v.push(0x00000000u32); v.push(0x00030005u32); v.push(0x00000093u32); v.push(0x00786574u32); v.push(0x00030005u32); v.push(0x00000097u32);
+    v.push(0x00007675u32); v.push(0x00040005u32); v.push(0x0000009au32); v.push(0x68706c61u32); v.push(0x00000061u32); v.push(0x00030005u32); v.push(0x000000a2u32); v.push(0x00626772u32);
+    v.push(0x00070005u32); v.push(0x000000abu32); v.push(0x54584554u32); v.push(0x5f455255u32); v.push(0x4e415254u32); v.push(0x524f4653u32); v.push(0x0000004du32); v.push(0x00040005u32);
+    v.push(0x000000b6u32); v.push(0x61726170u32); v.push(0x0000006du32); v.push(0x00040005u32); v.push(0x000000beu32); v.push(0x61726170u32); v.push(0x0000006du32); v.push(0x00040005u32);
+    v.push(0x000000cfu32); v.push(0x61726170u32); v.push(0x0000006du32); v.push(0x00030005u32); v.push(0x000000d3u32); v.push(0x004f4255u32); v.push(0x00050006u32); v.push(0x000000d3u32);
+    v.push(0x00000000u32); v.push(0x7274616du32); v.push(0x00007869u32); v.push(0x00050006u32); v.push(0x000000d3u32); v.push(0x00000001u32); v.push(0x68706c61u32); v.push(0x00000061u32);
+    v.push(0x00090006u32); v.push(0x000000d3u32); v.push(0x00000002u32); v.push(0x696d756cu32); v.push(0x636e616eu32); v.push(0x756d5f65u32); v.push(0x7069746cu32); v.push(0x7265696cu32);
+    v.push(0x00000000u32); v.push(0x00040005u32); v.push(0x000000d5u32); v.push(0x61746164u32); v.push(0x00000000u32); v.push(0x00050005u32); v.push(0x000000e9u32); v.push(0x5f74756fu32);
+    v.push(0x6f6c6f63u32); v.push(0x00000072u32); v.push(0x00040047u32); v.push(0x00000093u32); v.push(0x00000021u32); v.push(0x00000000u32); v.push(0x00040047u32); v.push(0x00000093u32);
+    v.push(0x00000022u32); v.push(0x00000000u32); v.push(0x00040047u32); v.push(0x00000097u32); v.push(0x0000001eu32); v.push(0x00000000u32); v.push(0x00040047u32); v.push(0x000000abu32);
+    v.push(0x00000001u32); v.push(0x00000000u32); v.push(0x00030047u32); v.push(0x000000d3u32); v.push(0x00000002u32); v.push(0x00040048u32); v.push(0x000000d3u32); v.push(0x00000000u32);
+    v.push(0x00000004u32); v.push(0x00050048u32); v.push(0x000000d3u32); v.push(0x00000000u32); v.push(0x00000007u32); v.push(0x00000010u32); v.push(0x00050048u32); v.push(0x000000d3u32);
+    v.push(0x00000000u32); v.push(0x00000023u32); v.push(0x00000030u32); v.push(0x00050048u32); v.push(0x000000d3u32); v.push(0x00000001u32); v.push(0x00000023u32); v.push(0x00000070u32);
+    v.push(0x00050048u32); v.push(0x000000d3u32); v.push(0x00000002u32); v.push(0x00000023u32); v.push(0x00000074u32); v.push(0x00040047u32); v.push(0x000000e9u32); v.push(0x0000001eu32);
+    v.push(0x00000000u32); v.push(0x00020013u32); v.push(0x00000002u32); v.push(0x00030021u32); v.push(0x00000003u32); v.push(0x00000002u32); v.push(0x00030016u32); v.push(0x00000006u32);
+    v.push(0x00000020u32); v.push(0x00040020u32); v.push(0x00000007u32); v.push(0x00000007u32); v.push(0x00000006u32); v.push(0x00040021u32); v.push(0x00000008u32); v.push(0x00000006u32);
+    v.push(0x00000007u32); v.push(0x00040017u32); v.push(0x0000000cu32); v.push(0x00000006u32); v.push(0x00000003u32); v.push(0x00040020u32); v.push(0x0000000du32); v.push(0x00000007u32);
+    v.push(0x0000000cu32); v.push(0x00040021u32); v.push(0x0000000eu32); v.push(0x0000000cu32); v.push(0x0000000du32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x00000019u32);
+    v.push(0x414eb852u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x0000001cu32); v.push(0x3d6147aeu32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x0000001eu32);
+    v.push(0x3f870a3du32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x00000020u32); v.push(0x4019999au32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x00000023u32);
+    v.push(0x3d25aee6u32); v.push(0x00020014u32); v.push(0x00000024u32); v.push(0x00040015u32); v.push(0x0000002au32); v.push(0x00000020u32); v.push(0x00000000u32); v.push(0x0004002bu32);
+    v.push(0x0000002au32); v.push(0x0000002bu32); v.push(0x00000000u32); v.push(0x0004002bu32); v.push(0x0000002au32); v.push(0x00000030u32); v.push(0x00000001u32); v.push(0x0004002bu32);
+    v.push(0x0000002au32); v.push(0x00000035u32); v.push(0x00000002u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x0000003du32); v.push(0x40c8e06bu32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x0000003fu32); v.push(0x3c4fcdacu32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x00000041u32); v.push(0x3f560000u32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x00000043u32); v.push(0x4196d000u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x00000045u32); v.push(0x41958000u32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x0000004eu32); v.push(0x00000000u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x00000064u32); v.push(0x3c23d70au32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x00000066u32); v.push(0x42c80000u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x00000069u32); v.push(0x3ed55555u32); v.push(0x0006002cu32);
+    v.push(0x0000000cu32); v.push(0x0000007fu32); v.push(0x00000020u32); v.push(0x00000020u32); v.push(0x00000020u32); v.push(0x00040017u32); v.push(0x0000008du32); v.push(0x00000006u32);
+    v.push(0x00000004u32); v.push(0x00040020u32); v.push(0x0000008eu32); v.push(0x00000007u32); v.push(0x0000008du32); v.push(0x00090019u32); v.push(0x00000090u32); v.push(0x00000006u32);
+    v.push(0x00000001u32); v.push(0x00000000u32); v.push(0x00000000u32); v.push(0x00000000u32); v.push(0x00000001u32); v.push(0x00000000u32); v.push(0x0003001bu32); v.push(0x00000091u32);
+    v.push(0x00000090u32); v.push(0x00040020u32); v.push(0x00000092u32); v.push(0x00000000u32); v.push(0x00000091u32); v.push(0x0004003bu32); v.push(0x00000092u32); v.push(0x00000093u32);
+    v.push(0x00000000u32); v.push(0x00040017u32); v.push(0x00000095u32); v.push(0x00000006u32); v.push(0x00000002u32); v.push(0x00040020u32); v.push(0x00000096u32); v.push(0x00000001u32);
+    v.push(0x00000095u32); v.push(0x0004003bu32); v.push(0x00000096u32); v.push(0x00000097u32); v.push(0x00000001u32); v.push(0x0004002bu32); v.push(0x0000002au32); v.push(0x0000009bu32);
+    v.push(0x00000003u32); v.push(0x0006002cu32); v.push(0x0000000cu32); v.push(0x000000a3u32); v.push(0x0000004eu32); v.push(0x0000004eu32); v.push(0x0000004eu32); v.push(0x00040015u32);
+    v.push(0x000000aau32); v.push(0x00000020u32); v.push(0x00000001u32); v.push(0x00040032u32); v.push(0x000000aau32); v.push(0x000000abu32); v.push(0x00000000u32); v.push(0x0004002bu32);
+    v.push(0x000000aau32); v.push(0x000000acu32); v.push(0x00000000u32); v.push(0x00060034u32); v.push(0x00000024u32); v.push(0x000000adu32); v.push(0x000000abu32); v.push(0x000000abu32);
+    v.push(0x000000acu32); v.push(0x0004002bu32); v.push(0x000000aau32); v.push(0x000000b2u32); v.push(0x00000001u32); v.push(0x00060034u32); v.push(0x00000024u32); v.push(0x000000b3u32);
+    v.push(0x000000aau32); v.push(0x000000abu32); v.push(0x000000b2u32); v.push(0x0004002bu32); v.push(0x000000aau32); v.push(0x000000bau32); v.push(0x00000002u32); v.push(0x00060034u32);
+    v.push(0x00000024u32); v.push(0x000000bbu32); v.push(0x000000aau32); v.push(0x000000abu32); v.push(0x000000bau32); v.push(0x0004002bu32); v.push(0x000000aau32); v.push(0x000000c2u32);
+    v.push(0x00000003u32); v.push(0x00060034u32); v.push(0x00000024u32); v.push(0x000000c3u32); v.push(0x000000aau32); v.push(0x000000abu32); v.push(0x000000c2u32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x000000c7u32); v.push(0x400ccccdu32); v.push(0x0006002cu32); v.push(0x0000000cu32); v.push(0x000000c8u32); v.push(0x000000c7u32); v.push(0x000000c7u32);
+    v.push(0x000000c7u32); v.push(0x0004002bu32); v.push(0x000000aau32); v.push(0x000000cbu32); v.push(0x00000004u32); v.push(0x00060034u32); v.push(0x00000024u32); v.push(0x000000ccu32);
+    v.push(0x000000aau32); v.push(0x000000abu32); v.push(0x000000cbu32); v.push(0x00040018u32); v.push(0x000000d2u32); v.push(0x0000008du32); v.push(0x00000004u32); v.push(0x0005001eu32);
+    v.push(0x000000d3u32); v.push(0x000000d2u32); v.push(0x00000006u32); v.push(0x00000006u32); v.push(0x00040020u32); v.push(0x000000d4u32); v.push(0x00000009u32); v.push(0x000000d3u32);
+    v.push(0x0004003bu32); v.push(0x000000d4u32); v.push(0x000000d5u32); v.push(0x00000009u32); v.push(0x00040020u32); v.push(0x000000d6u32); v.push(0x00000009u32); v.push(0x00000006u32);
+    v.push(0x00040020u32); v.push(0x000000dbu32); v.push(0x00000009u32); v.push(0x000000d2u32); v.push(0x00040018u32); v.push(0x000000deu32); v.push(0x0000000cu32); v.push(0x00000003u32);
+    v.push(0x00040020u32); v.push(0x000000e8u32); v.push(0x00000003u32); v.push(0x0000008du32); v.push(0x0004003bu32); v.push(0x000000e8u32); v.push(0x000000e9u32); v.push(0x00000003u32);
+    v.push(0x00050036u32); v.push(0x00000002u32); v.push(0x00000004u32); v.push(0x00000000u32); v.push(0x00000003u32); v.push(0x000200f8u32); v.push(0x00000005u32); v.push(0x0004003bu32);
+    v.push(0x0000008eu32); v.push(0x0000008fu32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x0000009au32); v.push(0x00000007u32); v.push(0x0004003bu32);
+    v.push(0x0000000du32); v.push(0x000000a2u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x0000000du32); v.push(0x000000b6u32); v.push(0x00000007u32); v.push(0x0004003bu32);
+    v.push(0x0000000du32); v.push(0x000000beu32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x0000000du32); v.push(0x000000cfu32); v.push(0x00000007u32); v.push(0x0004003du32);
+    v.push(0x00000091u32); v.push(0x00000094u32); v.push(0x00000093u32); v.push(0x0004003du32); v.push(0x00000095u32); v.push(0x00000098u32); v.push(0x00000097u32); v.push(0x00070058u32);
+    v.push(0x0000008du32); v.push(0x00000099u32); v.push(0x00000094u32); v.push(0x00000098u32); v.push(0x00000002u32); v.push(0x0000004eu32); v.push(0x0003003eu32); v.push(0x0000008fu32);
+    v.push(0x00000099u32); v.push(0x00050041u32); v.push(0x00000007u32); v.push(0x0000009cu32); v.push(0x0000008fu32); v.push(0x0000009bu32); v.push(0x0004003du32); v.push(0x00000006u32);
+    v.push(0x0000009du32); v.push(0x0000009cu32); v.push(0x0003003eu32); v.push(0x0000009au32); v.push(0x0000009du32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000009eu32);
+    v.push(0x0000009au32); v.push(0x000500b4u32); v.push(0x00000024u32); v.push(0x0000009fu32); v.push(0x0000009eu32); v.push(0x0000004eu32); v.push(0x000300f7u32); v.push(0x000000a1u32);
+    v.push(0x00000000u32); v.push(0x000400fau32); v.push(0x0000009fu32); v.push(0x000000a0u32); v.push(0x000000a4u32); v.push(0x000200f8u32); v.push(0x000000a0u32); v.push(0x0003003eu32);
+    v.push(0x000000a2u32); v.push(0x000000a3u32); v.push(0x000200f9u32); v.push(0x000000a1u32); v.push(0x000200f8u32); v.push(0x000000a4u32); v.push(0x0004003du32); v.push(0x0000008du32);
+    v.push(0x000000a5u32); v.push(0x0000008fu32); v.push(0x0008004fu32); v.push(0x0000000cu32); v.push(0x000000a6u32); v.push(0x000000a5u32); v.push(0x000000a5u32); v.push(0x00000000u32);
+    v.push(0x00000001u32); v.push(0x00000002u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x000000a7u32); v.push(0x0000009au32); v.push(0x00060050u32); v.push(0x0000000cu32);
+    v.push(0x000000a8u32); v.push(0x000000a7u32); v.push(0x000000a7u32); v.push(0x000000a7u32); v.push(0x00050088u32); v.push(0x0000000cu32); v.push(0x000000a9u32); v.push(0x000000a6u32);
+    v.push(0x000000a8u32); v.push(0x0003003eu32); v.push(0x000000a2u32); v.push(0x000000a9u32); v.push(0x000200f9u32); v.push(0x000000a1u32); v.push(0x000200f8u32); v.push(0x000000a1u32);
+    v.push(0x000300f7u32); v.push(0x000000afu32); v.push(0x00000000u32); v.push(0x000400fau32); v.push(0x000000adu32); v.push(0x000000aeu32); v.push(0x000000afu32); v.push(0x000200f8u32);
+    v.push(0x000000aeu32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000b0u32); v.push(0x000000a2u32); v.push(0x0007000cu32); v.push(0x0000000cu32); v.push(0x000000b1u32);
+    v.push(0x00000001u32); v.push(0x00000028u32); v.push(0x000000b0u32); v.push(0x000000a3u32); v.push(0x0003003eu32); v.push(0x000000a2u32); v.push(0x000000b1u32); v.push(0x000200f9u32);
+    v.push(0x000000afu32); v.push(0x000200f8u32); v.push(0x000000afu32); v.push(0x000300f7u32); v.push(0x000000b5u32); v.push(0x00000000u32); v.push(0x000400fau32); v.push(0x000000b3u32);
+    v.push(0x000000b4u32); v.push(0x000000b9u32); v.push(0x000200f8u32); v.push(0x000000b4u32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000b7u32); v.push(0x000000a2u32);
+    v.push(0x0003003eu32); v.push(0x000000b6u32); v.push(0x000000b7u32); v.push(0x00050039u32); v.push(0x0000000cu32); v.push(0x000000b8u32); v.push(0x00000010u32); v.push(0x000000b6u32);
+    v.push(0x0003003eu32); v.push(0x000000a2u32); v.push(0x000000b8u32); v.push(0x000200f9u32); v.push(0x000000b5u32); v.push(0x000200f8u32); v.push(0x000000b9u32); v.push(0x000300f7u32);
+    v.push(0x000000bdu32); v.push(0x00000000u32); v.push(0x000400fau32); v.push(0x000000bbu32); v.push(0x000000bcu32); v.push(0x000000c1u32); v.push(0x000200f8u32); v.push(0x000000bcu32);
+    v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000bfu32); v.push(0x000000a2u32); v.push(0x0003003eu32); v.push(0x000000beu32); v.push(0x000000bfu32); v.push(0x00050039u32);
+    v.push(0x0000000cu32); v.push(0x000000c0u32); v.push(0x00000013u32); v.push(0x000000beu32); v.push(0x0003003eu32); v.push(0x000000a2u32); v.push(0x000000c0u32); v.push(0x000200f9u32);
+    v.push(0x000000bdu32); v.push(0x000200f8u32); v.push(0x000000c1u32); v.push(0x000300f7u32); v.push(0x000000c5u32); v.push(0x00000000u32); v.push(0x000400fau32); v.push(0x000000c3u32);
+    v.push(0x000000c4u32); v.push(0x000000cau32); v.push(0x000200f8u32); v.push(0x000000c4u32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000c6u32); v.push(0x000000a2u32);
+    v.push(0x0007000cu32); v.push(0x0000000cu32); v.push(0x000000c9u32); v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x000000c6u32); v.push(0x000000c8u32); v.push(0x0003003eu32);
+    v.push(0x000000a2u32); v.push(0x000000c9u32); v.push(0x000200f9u32); v.push(0x000000c5u32); v.push(0x000200f8u32); v.push(0x000000cau32); v.push(0x000300f7u32); v.push(0x000000ceu32);
+    v.push(0x00000000u32); v.push(0x000400fau32); v.push(0x000000ccu32); v.push(0x000000cdu32); v.push(0x000000ceu32); v.push(0x000200f8u32); v.push(0x000000cdu32); v.push(0x0004003du32);
+    v.push(0x0000000cu32); v.push(0x000000d0u32); v.push(0x000000a2u32); v.push(0x0003003eu32); v.push(0x000000cfu32); v.push(0x000000d0u32); v.push(0x00050039u32); v.push(0x0000000cu32);
+    v.push(0x000000d1u32); v.push(0x00000016u32); v.push(0x000000cfu32); v.push(0x0003003eu32); v.push(0x000000a2u32); v.push(0x000000d1u32); v.push(0x000200f9u32); v.push(0x000000ceu32);
+    v.push(0x000200f8u32); v.push(0x000000ceu32); v.push(0x000200f9u32); v.push(0x000000c5u32); v.push(0x000200f8u32); v.push(0x000000c5u32); v.push(0x000200f9u32); v.push(0x000000bdu32);
+    v.push(0x000200f8u32); v.push(0x000000bdu32); v.push(0x000200f9u32); v.push(0x000000b5u32); v.push(0x000200f8u32); v.push(0x000000b5u32); v.push(0x00050041u32); v.push(0x000000d6u32);
+    v.push(0x000000d7u32); v.push(0x000000d5u32); v.push(0x000000bau32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x000000d8u32); v.push(0x000000d7u32); v.push(0x0004003du32);
+    v.push(0x0000000cu32); v.push(0x000000d9u32); v.push(0x000000a2u32); v.push(0x0005008eu32); v.push(0x0000000cu32); v.push(0x000000dau32); v.push(0x000000d9u32); v.push(0x000000d8u32);
+    v.push(0x0003003eu32); v.push(0x000000a2u32); v.push(0x000000dau32); v.push(0x00050041u32); v.push(0x000000dbu32); v.push(0x000000dcu32); v.push(0x000000d5u32); v.push(0x000000acu32);
+    v.push(0x0004003du32); v.push(0x000000d2u32); v.push(0x000000ddu32); v.push(0x000000dcu32); v.push(0x00050051u32); v.push(0x0000008du32); v.push(0x000000dfu32); v.push(0x000000ddu32);
+    v.push(0x00000000u32); v.push(0x0008004fu32); v.push(0x0000000cu32); v.push(0x000000e0u32); v.push(0x000000dfu32); v.push(0x000000dfu32); v.push(0x00000000u32); v.push(0x00000001u32);
+    v.push(0x00000002u32); v.push(0x00050051u32); v.push(0x0000008du32); v.push(0x000000e1u32); v.push(0x000000ddu32); v.push(0x00000001u32); v.push(0x0008004fu32); v.push(0x0000000cu32);
+    v.push(0x000000e2u32); v.push(0x000000e1u32); v.push(0x000000e1u32); v.push(0x00000000u32); v.push(0x00000001u32); v.push(0x00000002u32); v.push(0x00050051u32); v.push(0x0000008du32);
+    v.push(0x000000e3u32); v.push(0x000000ddu32); v.push(0x00000002u32); v.push(0x0008004fu32); v.push(0x0000000cu32); v.push(0x000000e4u32); v.push(0x000000e3u32); v.push(0x000000e3u32);
+    v.push(0x00000000u32); v.push(0x00000001u32); v.push(0x00000002u32); v.push(0x00060050u32); v.push(0x000000deu32); v.push(0x000000e5u32); v.push(0x000000e0u32); v.push(0x000000e2u32);
+    v.push(0x000000e4u32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000e6u32); v.push(0x000000a2u32); v.push(0x00050091u32); v.push(0x0000000cu32); v.push(0x000000e7u32);
+    v.push(0x000000e5u32); v.push(0x000000e6u32); v.push(0x0003003eu32); v.push(0x000000a2u32); v.push(0x000000e7u32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000eau32);
+    v.push(0x000000a2u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x000000ebu32); v.push(0x0000009au32); v.push(0x0005008eu32); v.push(0x0000000cu32); v.push(0x000000ecu32);
+    v.push(0x000000eau32); v.push(0x000000ebu32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x000000edu32); v.push(0x0000009au32); v.push(0x00050051u32); v.push(0x00000006u32);
+    v.push(0x000000eeu32); v.push(0x000000ecu32); v.push(0x00000000u32); v.push(0x00050051u32); v.push(0x00000006u32); v.push(0x000000efu32); v.push(0x000000ecu32); v.push(0x00000001u32);
+    v.push(0x00050051u32); v.push(0x00000006u32); v.push(0x000000f0u32); v.push(0x000000ecu32); v.push(0x00000002u32); v.push(0x00070050u32); v.push(0x0000008du32); v.push(0x000000f1u32);
+    v.push(0x000000eeu32); v.push(0x000000efu32); v.push(0x000000f0u32); v.push(0x000000edu32); v.push(0x0003003eu32); v.push(0x000000e9u32); v.push(0x000000f1u32); v.push(0x00050041u32);
+    v.push(0x000000d6u32); v.push(0x000000f2u32); v.push(0x000000d5u32); v.push(0x000000b2u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x000000f3u32); v.push(0x000000f2u32);
+    v.push(0x0004003du32); v.push(0x0000008du32); v.push(0x000000f4u32); v.push(0x000000e9u32); v.push(0x0005008eu32); v.push(0x0000008du32); v.push(0x000000f5u32); v.push(0x000000f4u32);
+    v.push(0x000000f3u32); v.push(0x0003003eu32); v.push(0x000000e9u32); v.push(0x000000f5u32); v.push(0x000100fdu32); v.push(0x00010038u32); v.push(0x00050036u32); v.push(0x00000006u32);
+    v.push(0x0000000au32); v.push(0x00000000u32); v.push(0x00000008u32); v.push(0x00030037u32); v.push(0x00000007u32); v.push(0x00000009u32); v.push(0x000200f8u32); v.push(0x0000000bu32);
+    v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000018u32); v.push(0x00000009u32); v.push(0x00050088u32); v.push(0x00000006u32); v.push(0x0000001au32); v.push(0x00000018u32);
+    v.push(0x00000019u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000001bu32); v.push(0x00000009u32); v.push(0x00050081u32); v.push(0x00000006u32); v.push(0x0000001du32);
+    v.push(0x0000001bu32); v.push(0x0000001cu32); v.push(0x00050088u32); v.push(0x00000006u32); v.push(0x0000001fu32); v.push(0x0000001du32); v.push(0x0000001eu32); v.push(0x0007000cu32);
+    v.push(0x00000006u32); v.push(0x00000021u32); v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x0000001fu32); v.push(0x00000020u32); v.push(0x0004003du32); v.push(0x00000006u32);
+    v.push(0x00000022u32); v.push(0x00000009u32); v.push(0x000500bau32); v.push(0x00000024u32); v.push(0x00000025u32); v.push(0x00000022u32); v.push(0x00000023u32); v.push(0x000600a9u32);
+    v.push(0x00000006u32); v.push(0x00000026u32); v.push(0x00000025u32); v.push(0x00000021u32); v.push(0x0000001au32); v.push(0x000200feu32); v.push(0x00000026u32); v.push(0x00010038u32);
+    v.push(0x00050036u32); v.push(0x0000000cu32); v.push(0x00000010u32); v.push(0x00000000u32); v.push(0x0000000eu32); v.push(0x00030037u32); v.push(0x0000000du32); v.push(0x0000000fu32);
+    v.push(0x000200f8u32); v.push(0x00000011u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000029u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32);
+    v.push(0x0000002fu32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000034u32); v.push(0x00000007u32); v.push(0x00050041u32); v.push(0x00000007u32);
+    v.push(0x0000002cu32); v.push(0x0000000fu32); v.push(0x0000002bu32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000002du32); v.push(0x0000002cu32); v.push(0x0003003eu32);
+    v.push(0x00000029u32); v.push(0x0000002du32); v.push(0x00050039u32); v.push(0x00000006u32); v.push(0x0000002eu32); v.push(0x0000000au32); v.push(0x00000029u32); v.push(0x00050041u32);
+    v.push(0x00000007u32); v.push(0x00000031u32); v.push(0x0000000fu32); v.push(0x00000030u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000032u32); v.push(0x00000031u32);
+    v.push(0x0003003eu32); v.push(0x0000002fu32); v.push(0x00000032u32); v.push(0x00050039u32); v.push(0x00000006u32); v.push(0x00000033u32); v.push(0x0000000au32); v.push(0x0000002fu32);
+    v.push(0x00050041u32); v.push(0x00000007u32); v.push(0x00000036u32); v.push(0x0000000fu32); v.push(0x00000035u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000037u32);
+    v.push(0x00000036u32); v.push(0x0003003eu32); v.push(0x00000034u32); v.push(0x00000037u32); v.push(0x00050039u32); v.push(0x00000006u32); v.push(0x00000038u32); v.push(0x0000000au32);
+    v.push(0x00000034u32); v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x00000039u32); v.push(0x0000002eu32); v.push(0x00000033u32); v.push(0x00000038u32); v.push(0x000200feu32);
+    v.push(0x00000039u32); v.push(0x00010038u32); v.push(0x00050036u32); v.push(0x0000000cu32); v.push(0x00000013u32); v.push(0x00000000u32); v.push(0x0000000eu32); v.push(0x00030037u32);
+    v.push(0x0000000du32); v.push(0x00000012u32); v.push(0x000200f8u32); v.push(0x00000014u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x0000003cu32); v.push(0x00000007u32);
+    v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x0000003eu32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000040u32); v.push(0x00000007u32);
+    v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000042u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000044u32); v.push(0x00000007u32);
+    v.push(0x0004003bu32); v.push(0x0000000du32); v.push(0x00000046u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x0000000du32); v.push(0x00000051u32); v.push(0x00000007u32);
+    v.push(0x0003003eu32); v.push(0x0000003cu32); v.push(0x0000003du32); v.push(0x0003003eu32); v.push(0x0000003eu32); v.push(0x0000003fu32); v.push(0x0003003eu32); v.push(0x00000040u32);
+    v.push(0x00000041u32); v.push(0x0003003eu32); v.push(0x00000042u32); v.push(0x00000043u32); v.push(0x0003003eu32); v.push(0x00000044u32); v.push(0x00000045u32); v.push(0x0004003du32);
+    v.push(0x0000000cu32); v.push(0x00000047u32); v.push(0x00000012u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000048u32); v.push(0x0000003eu32); v.push(0x00060050u32);
+    v.push(0x0000000cu32); v.push(0x00000049u32); v.push(0x00000048u32); v.push(0x00000048u32); v.push(0x00000048u32); v.push(0x0007000cu32); v.push(0x0000000cu32); v.push(0x0000004au32);
+    v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x00000047u32); v.push(0x00000049u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000004bu32); v.push(0x00000040u32);
+    v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x0000004cu32); v.push(0x0000004bu32); v.push(0x0000004bu32); v.push(0x0000004bu32); v.push(0x00050083u32); v.push(0x0000000cu32);
+    v.push(0x0000004du32); v.push(0x0000004au32); v.push(0x0000004cu32); v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x0000004fu32); v.push(0x0000004eu32); v.push(0x0000004eu32);
+    v.push(0x0000004eu32); v.push(0x0007000cu32); v.push(0x0000000cu32); v.push(0x00000050u32); v.push(0x00000001u32); v.push(0x00000028u32); v.push(0x0000004du32); v.push(0x0000004fu32);
+    v.push(0x0003003eu32); v.push(0x00000046u32); v.push(0x00000050u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000052u32); v.push(0x00000042u32); v.push(0x0004003du32);
+    v.push(0x00000006u32); v.push(0x00000053u32); v.push(0x00000044u32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x00000054u32); v.push(0x00000012u32); v.push(0x0004003du32);
+    v.push(0x00000006u32); v.push(0x00000055u32); v.push(0x0000003eu32); v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x00000056u32); v.push(0x00000055u32); v.push(0x00000055u32);
+    v.push(0x00000055u32); v.push(0x0007000cu32); v.push(0x0000000cu32); v.push(0x00000057u32); v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x00000054u32); v.push(0x00000056u32);
+    v.push(0x0005008eu32); v.push(0x0000000cu32); v.push(0x00000058u32); v.push(0x00000057u32); v.push(0x00000053u32); v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x00000059u32);
+    v.push(0x00000052u32); v.push(0x00000052u32); v.push(0x00000052u32); v.push(0x00050083u32); v.push(0x0000000cu32); v.push(0x0000005au32); v.push(0x00000059u32); v.push(0x00000058u32);
+    v.push(0x0003003eu32); v.push(0x00000051u32); v.push(0x0000005au32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x0000005bu32); v.push(0x00000046u32); v.push(0x0004003du32);
+    v.push(0x0000000cu32); v.push(0x0000005cu32); v.push(0x00000051u32); v.push(0x00050088u32); v.push(0x0000000cu32); v.push(0x0000005du32); v.push(0x0000005bu32); v.push(0x0000005cu32);
+    v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000005eu32); v.push(0x0000003cu32); v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x0000005fu32); v.push(0x0000005eu32);
+    v.push(0x0000005eu32); v.push(0x0000005eu32); v.push(0x0007000cu32); v.push(0x0000000cu32); v.push(0x00000060u32); v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x0000005du32);
+    v.push(0x0000005fu32); v.push(0x000200feu32); v.push(0x00000060u32); v.push(0x00010038u32); v.push(0x00050036u32); v.push(0x0000000cu32); v.push(0x00000016u32); v.push(0x00000000u32);
+    v.push(0x0000000eu32); v.push(0x00030037u32); v.push(0x0000000du32); v.push(0x00000015u32); v.push(0x000200f8u32); v.push(0x00000017u32); v.push(0x0004003bu32); v.push(0x00000007u32);
+    v.push(0x00000063u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000065u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32);
+    v.push(0x00000067u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x0000006bu32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32);
+    v.push(0x0000006eu32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000073u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x0000000du32);
+    v.push(0x00000079u32); v.push(0x00000007u32); v.push(0x0003003eu32); v.push(0x00000063u32); v.push(0x00000064u32); v.push(0x0003003eu32); v.push(0x00000065u32); v.push(0x00000066u32);
+    v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000068u32); v.push(0x00000063u32); v.push(0x0007000cu32); v.push(0x00000006u32); v.push(0x0000006au32); v.push(0x00000001u32);
+    v.push(0x0000001au32); v.push(0x00000068u32); v.push(0x00000069u32); v.push(0x0003003eu32); v.push(0x00000067u32); v.push(0x0000006au32); v.push(0x0004003du32); v.push(0x00000006u32);
+    v.push(0x0000006cu32); v.push(0x00000065u32); v.push(0x0007000cu32); v.push(0x00000006u32); v.push(0x0000006du32); v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x0000006cu32);
+    v.push(0x00000069u32); v.push(0x0003003eu32); v.push(0x0000006bu32); v.push(0x0000006du32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000006fu32); v.push(0x0000006bu32);
+    v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000070u32); v.push(0x00000067u32); v.push(0x00050083u32); v.push(0x00000006u32); v.push(0x00000071u32); v.push(0x0000006fu32);
+    v.push(0x00000070u32); v.push(0x0007000cu32); v.push(0x00000006u32); v.push(0x00000072u32); v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x00000071u32); v.push(0x00000020u32);
+    v.push(0x0003003eu32); v.push(0x0000006eu32); v.push(0x00000072u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000074u32); v.push(0x00000067u32); v.push(0x0004003du32);
+    v.push(0x00000006u32); v.push(0x00000075u32); v.push(0x0000006bu32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000076u32); v.push(0x00000067u32); v.push(0x00050083u32);
+    v.push(0x00000006u32); v.push(0x00000077u32); v.push(0x00000075u32); v.push(0x00000076u32); v.push(0x00050088u32); v.push(0x00000006u32); v.push(0x00000078u32); v.push(0x00000074u32);
+    v.push(0x00000077u32); v.push(0x0003003eu32); v.push(0x00000073u32); v.push(0x00000078u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000007au32); v.push(0x0000006eu32);
+    v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x0000007bu32); v.push(0x00000015u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000007cu32); v.push(0x00000073u32);
+    v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x0000007du32); v.push(0x0000007cu32); v.push(0x0000007cu32); v.push(0x0000007cu32); v.push(0x00050081u32); v.push(0x0000000cu32);
+    v.push(0x0000007eu32); v.push(0x0000007bu32); v.push(0x0000007du32); v.push(0x0007000cu32); v.push(0x0000000cu32); v.push(0x00000080u32); v.push(0x00000001u32); v.push(0x0000001au32);
+    v.push(0x0000007eu32); v.push(0x0000007fu32); v.push(0x0005008eu32); v.push(0x0000000cu32); v.push(0x00000081u32); v.push(0x00000080u32); v.push(0x0000007au32); v.push(0x0003003eu32);
+    v.push(0x00000079u32); v.push(0x00000081u32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x00000082u32); v.push(0x00000079u32); v.push(0x0004003du32); v.push(0x00000006u32);
+    v.push(0x00000083u32); v.push(0x00000063u32); v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x00000084u32); v.push(0x00000083u32); v.push(0x00000083u32); v.push(0x00000083u32);
+    v.push(0x00050083u32); v.push(0x0000000cu32); v.push(0x00000085u32); v.push(0x00000082u32); v.push(0x00000084u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000086u32);
+    v.push(0x00000065u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000087u32); v.push(0x00000063u32); v.push(0x00050083u32); v.push(0x00000006u32); v.push(0x00000088u32);
+    v.push(0x00000086u32); v.push(0x00000087u32); v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x00000089u32); v.push(0x00000088u32); v.push(0x00000088u32); v.push(0x00000088u32);
+    v.push(0x00050088u32); v.push(0x0000000cu32); v.push(0x0000008au32); v.push(0x00000085u32); v.push(0x00000089u32); v.push(0x000200feu32); v.push(0x0000008au32); v.push(0x00010038u32);
+    v
+}
+
+pub fn quad_frag_spv() -> Vec<u32> {
+    let v: Vec<u32> = std.Vec.new()
+    v.push(0x07230203u32); v.push(0x00010000u32); v.push(0x0008000bu32); v.push(0x00000012u32); v.push(0x00000000u32); v.push(0x00020011u32); v.push(0x00000001u32); v.push(0x0006000bu32);
+    v.push(0x00000001u32); v.push(0x4c534c47u32); v.push(0x6474732eu32); v.push(0x3035342eu32); v.push(0x00000000u32); v.push(0x0003000eu32); v.push(0x00000000u32); v.push(0x00000001u32);
+    v.push(0x0006000fu32); v.push(0x00000004u32); v.push(0x00000004u32); v.push(0x6e69616du32); v.push(0x00000000u32); v.push(0x00000009u32); v.push(0x00030010u32); v.push(0x00000004u32);
+    v.push(0x00000007u32); v.push(0x00030003u32); v.push(0x00000002u32); v.push(0x000001c2u32); v.push(0x00040005u32); v.push(0x00000004u32); v.push(0x6e69616du32); v.push(0x00000000u32);
+    v.push(0x00050005u32); v.push(0x00000009u32); v.push(0x5f74756fu32); v.push(0x6f6c6f63u32); v.push(0x00000072u32); v.push(0x00030005u32); v.push(0x0000000au32); v.push(0x004f4255u32);
+    v.push(0x00050006u32); v.push(0x0000000au32); v.push(0x00000000u32); v.push(0x6f6c6f63u32); v.push(0x00000072u32); v.push(0x00040005u32); v.push(0x0000000cu32); v.push(0x61746164u32);
+    v.push(0x00000000u32); v.push(0x00040047u32); v.push(0x00000009u32); v.push(0x0000001eu32); v.push(0x00000000u32); v.push(0x00030047u32); v.push(0x0000000au32); v.push(0x00000002u32);
+    v.push(0x00050048u32); v.push(0x0000000au32); v.push(0x00000000u32); v.push(0x00000023u32); v.push(0x00000030u32); v.push(0x00020013u32); v.push(0x00000002u32); v.push(0x00030021u32);
+    v.push(0x00000003u32); v.push(0x00000002u32); v.push(0x00030016u32); v.push(0x00000006u32); v.push(0x00000020u32); v.push(0x00040017u32); v.push(0x00000007u32); v.push(0x00000006u32);
+    v.push(0x00000004u32); v.push(0x00040020u32); v.push(0x00000008u32); v.push(0x00000003u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000008u32); v.push(0x00000009u32);
+    v.push(0x00000003u32); v.push(0x0003001eu32); v.push(0x0000000au32); v.push(0x00000007u32); v.push(0x00040020u32); v.push(0x0000000bu32); v.push(0x00000009u32); v.push(0x0000000au32);
+    v.push(0x0004003bu32); v.push(0x0000000bu32); v.push(0x0000000cu32); v.push(0x00000009u32); v.push(0x00040015u32); v.push(0x0000000du32); v.push(0x00000020u32); v.push(0x00000001u32);
+    v.push(0x0004002bu32); v.push(0x0000000du32); v.push(0x0000000eu32); v.push(0x00000000u32); v.push(0x00040020u32); v.push(0x0000000fu32); v.push(0x00000009u32); v.push(0x00000007u32);
+    v.push(0x00050036u32); v.push(0x00000002u32); v.push(0x00000004u32); v.push(0x00000000u32); v.push(0x00000003u32); v.push(0x000200f8u32); v.push(0x00000005u32); v.push(0x00050041u32);
+    v.push(0x0000000fu32); v.push(0x00000010u32); v.push(0x0000000cu32); v.push(0x0000000eu32); v.push(0x0004003du32); v.push(0x00000007u32); v.push(0x00000011u32); v.push(0x00000010u32);
+    v.push(0x0003003eu32); v.push(0x00000009u32); v.push(0x00000011u32); v.push(0x000100fdu32); v.push(0x00010038u32);
+    v
+}
+
+pub fn output_spv() -> Vec<u32> {
+    let v: Vec<u32> = std.Vec.new()
+    v.push(0x07230203u32); v.push(0x00010000u32); v.push(0x0008000bu32); v.push(0x000000ffu32); v.push(0x00000000u32); v.push(0x00020011u32); v.push(0x00000001u32); v.push(0x00020011u32);
+    v.push(0x00000028u32); v.push(0x0006000bu32); v.push(0x00000001u32); v.push(0x4c534c47u32); v.push(0x6474732eu32); v.push(0x3035342eu32); v.push(0x00000000u32); v.push(0x0003000eu32);
+    v.push(0x00000000u32); v.push(0x00000001u32); v.push(0x0007000fu32); v.push(0x00000004u32); v.push(0x00000004u32); v.push(0x6e69616du32); v.push(0x00000000u32); v.push(0x000000f3u32);
+    v.push(0x000000feu32); v.push(0x00030010u32); v.push(0x00000004u32); v.push(0x00000007u32); v.push(0x00030003u32); v.push(0x00000002u32); v.push(0x000001c2u32); v.push(0x00040005u32);
+    v.push(0x00000004u32); v.push(0x6e69616du32); v.push(0x00000000u32); v.push(0x00090005u32); v.push(0x0000000au32); v.push(0x656e696cu32); v.push(0x635f7261u32); v.push(0x6e6e6168u32);
+    v.push(0x745f6c65u32); v.push(0x72735f6fu32); v.push(0x66286267u32); v.push(0x00003b31u32); v.push(0x00030005u32); v.push(0x00000009u32); v.push(0x00000078u32); v.push(0x00090005u32);
+    v.push(0x00000010u32); v.push(0x656e696cu32); v.push(0x635f7261u32); v.push(0x726f6c6fu32); v.push(0x5f6f745fu32); v.push(0x62677273u32); v.push(0x33667628u32); v.push(0x0000003bu32);
+    v.push(0x00040005u32); v.push(0x0000000fu32); v.push(0x6f6c6f63u32); v.push(0x00000072u32); v.push(0x00080005u32); v.push(0x00000013u32); v.push(0x656e696cu32); v.push(0x635f7261u32);
+    v.push(0x726f6c6fu32); v.push(0x5f6f745fu32); v.push(0x76287170u32); v.push(0x003b3366u32); v.push(0x00040005u32); v.push(0x00000012u32); v.push(0x6f6c6f63u32); v.push(0x00000072u32);
+    v.push(0x00090005u32); v.push(0x00000016u32); v.push(0x656e696cu32); v.push(0x635f7261u32); v.push(0x726f6c6fu32); v.push(0x5f6f745fu32); v.push(0x38317462u32); v.push(0x76283638u32);
+    v.push(0x003b3366u32); v.push(0x00040005u32); v.push(0x00000015u32); v.push(0x6f6c6f63u32); v.push(0x00000072u32); v.push(0x00040005u32); v.push(0x00000027u32); v.push(0x61726170u32);
+    v.push(0x0000006du32); v.push(0x00040005u32); v.push(0x0000002du32); v.push(0x61726170u32); v.push(0x0000006du32); v.push(0x00040005u32); v.push(0x00000032u32); v.push(0x61726170u32);
+    v.push(0x0000006du32); v.push(0x00030005u32); v.push(0x0000003au32); v.push(0x00003163u32); v.push(0x00030005u32); v.push(0x0000003cu32); v.push(0x00003263u32); v.push(0x00030005u32);
+    v.push(0x0000003eu32); v.push(0x00003363u32); v.push(0x00030005u32); v.push(0x00000040u32); v.push(0x0000006du32); v.push(0x00030005u32); v.push(0x00000042u32); v.push(0x0000006eu32);
+    v.push(0x00040005u32); v.push(0x00000044u32); v.push(0x5f776f70u32); v.push(0x0000006eu32); v.push(0x00040005u32); v.push(0x0000005eu32); v.push(0x6e696d4cu32); v.push(0x00000000u32);
+    v.push(0x00040005u32); v.push(0x00000060u32); v.push(0x78616d4cu32); v.push(0x00000000u32); v.push(0x00030005u32); v.push(0x00000062u32); v.push(0x0000626cu32); v.push(0x00030005u32);
+    v.push(0x00000065u32); v.push(0x0000776cu32); v.push(0x00030005u32); v.push(0x00000068u32); v.push(0x00000061u32); v.push(0x00030005u32); v.push(0x0000006eu32); v.push(0x00000062u32);
+    v.push(0x00030005u32); v.push(0x00000074u32); v.push(0x0000004cu32); v.push(0x00050005u32); v.push(0x0000008au32); v.push(0x635f6e69u32); v.push(0x726f6c6fu32); v.push(0x00000000u32);
+    v.push(0x00050005u32); v.push(0x0000008du32); v.push(0x635f6e69u32); v.push(0x726f6c6fu32); v.push(0x00000000u32); v.push(0x00040005u32); v.push(0x00000094u32); v.push(0x68706c61u32);
+    v.push(0x00000061u32); v.push(0x00030005u32); v.push(0x0000009du32); v.push(0x00626772u32); v.push(0x00030005u32); v.push(0x000000a5u32); v.push(0x004f4255u32); v.push(0x00050006u32);
+    v.push(0x000000a5u32); v.push(0x00000000u32); v.push(0x7274616du32); v.push(0x00007869u32); v.push(0x00070006u32); v.push(0x000000a5u32); v.push(0x00000001u32); v.push(0x5f74756cu32);
+    v.push(0x6f5f6433u32); v.push(0x65736666u32); v.push(0x00000074u32); v.push(0x00070006u32); v.push(0x000000a5u32); v.push(0x00000002u32); v.push(0x5f74756cu32); v.push(0x735f6433u32);
+    v.push(0x656c6163u32); v.push(0x00000000u32); v.push(0x00040005u32); v.push(0x000000a7u32); v.push(0x61746164u32); v.push(0x00000000u32); v.push(0x00070005u32); v.push(0x000000b5u32);
+    v.push(0x5054554fu32); v.push(0x545f5455u32); v.push(0x534e4152u32); v.push(0x4d524f46u32); v.push(0x00000000u32); v.push(0x00030005u32); v.push(0x000000bfu32); v.push(0x00736f70u32);
+    v.push(0x00040005u32); v.push(0x000000ceu32); v.push(0x5f74756cu32); v.push(0x00006433u32); v.push(0x00040005u32); v.push(0x000000d7u32); v.push(0x61726170u32); v.push(0x0000006du32);
+    v.push(0x00040005u32); v.push(0x000000deu32); v.push(0x61726170u32); v.push(0x0000006du32); v.push(0x00040005u32); v.push(0x000000efu32); v.push(0x61726170u32); v.push(0x0000006du32);
+    v.push(0x00050005u32); v.push(0x000000f3u32); v.push(0x5f74756fu32); v.push(0x6f6c6f63u32); v.push(0x00000072u32); v.push(0x00030005u32); v.push(0x000000feu32); v.push(0x00007675u32);
+    v.push(0x00040047u32); v.push(0x0000008du32); v.push(0x00000021u32); v.push(0x00000000u32); v.push(0x00040047u32); v.push(0x0000008du32); v.push(0x00000022u32); v.push(0x00000000u32);
+    v.push(0x00040047u32); v.push(0x0000008du32); v.push(0x0000002bu32); v.push(0x00000000u32); v.push(0x00030047u32); v.push(0x000000a5u32); v.push(0x00000002u32); v.push(0x00040048u32);
+    v.push(0x000000a5u32); v.push(0x00000000u32); v.push(0x00000004u32); v.push(0x00050048u32); v.push(0x000000a5u32); v.push(0x00000000u32); v.push(0x00000007u32); v.push(0x00000010u32);
+    v.push(0x00050048u32); v.push(0x000000a5u32); v.push(0x00000000u32); v.push(0x00000023u32); v.push(0x00000030u32); v.push(0x00050048u32); v.push(0x000000a5u32); v.push(0x00000001u32);
+    v.push(0x00000023u32); v.push(0x00000070u32); v.push(0x00050048u32); v.push(0x000000a5u32); v.push(0x00000002u32); v.push(0x00000023u32); v.push(0x00000074u32); v.push(0x00040047u32);
+    v.push(0x000000b5u32); v.push(0x00000001u32); v.push(0x00000000u32); v.push(0x00040047u32); v.push(0x000000ceu32); v.push(0x00000021u32); v.push(0x00000000u32); v.push(0x00040047u32);
+    v.push(0x000000ceu32); v.push(0x00000022u32); v.push(0x00000001u32); v.push(0x00040047u32); v.push(0x000000f3u32); v.push(0x0000001eu32); v.push(0x00000000u32); v.push(0x00040047u32);
+    v.push(0x000000feu32); v.push(0x0000001eu32); v.push(0x00000000u32); v.push(0x00020013u32); v.push(0x00000002u32); v.push(0x00030021u32); v.push(0x00000003u32); v.push(0x00000002u32);
+    v.push(0x00030016u32); v.push(0x00000006u32); v.push(0x00000020u32); v.push(0x00040020u32); v.push(0x00000007u32); v.push(0x00000007u32); v.push(0x00000006u32); v.push(0x00040021u32);
+    v.push(0x00000008u32); v.push(0x00000006u32); v.push(0x00000007u32); v.push(0x00040017u32); v.push(0x0000000cu32); v.push(0x00000006u32); v.push(0x00000003u32); v.push(0x00040020u32);
+    v.push(0x0000000du32); v.push(0x00000007u32); v.push(0x0000000cu32); v.push(0x00040021u32); v.push(0x0000000eu32); v.push(0x0000000cu32); v.push(0x0000000du32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x00000019u32); v.push(0x414eb852u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x0000001bu32); v.push(0x3d25aee6u32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x0000001du32); v.push(0x3f870a3du32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x0000001fu32); v.push(0x3ed55555u32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x00000022u32); v.push(0x3d6147aeu32); v.push(0x00040015u32); v.push(0x00000028u32); v.push(0x00000020u32); v.push(0x00000000u32); v.push(0x0004002bu32);
+    v.push(0x00000028u32); v.push(0x00000029u32); v.push(0x00000000u32); v.push(0x0004002bu32); v.push(0x00000028u32); v.push(0x0000002eu32); v.push(0x00000001u32); v.push(0x0004002bu32);
+    v.push(0x00000028u32); v.push(0x00000033u32); v.push(0x00000002u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x0000003bu32); v.push(0x3f560000u32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x0000003du32); v.push(0x4196d000u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x0000003fu32); v.push(0x41958000u32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x00000041u32); v.push(0x429db000u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x00000043u32); v.push(0x3e232000u32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x00000046u32); v.push(0x00000000u32); v.push(0x0006002cu32); v.push(0x0000000cu32); v.push(0x00000047u32); v.push(0x00000046u32); v.push(0x00000046u32);
+    v.push(0x00000046u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x00000048u32); v.push(0x3f800000u32); v.push(0x0006002cu32); v.push(0x0000000cu32); v.push(0x00000049u32);
+    v.push(0x00000048u32); v.push(0x00000048u32); v.push(0x00000048u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x0000005fu32); v.push(0x3c23d70au32); v.push(0x0004002bu32);
+    v.push(0x00000006u32); v.push(0x00000061u32); v.push(0x42c80000u32); v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x0000006cu32); v.push(0x4019999au32); v.push(0x0006002cu32);
+    v.push(0x0000000cu32); v.push(0x00000081u32); v.push(0x0000001fu32); v.push(0x0000001fu32); v.push(0x0000001fu32); v.push(0x00040017u32); v.push(0x00000088u32); v.push(0x00000006u32);
+    v.push(0x00000004u32); v.push(0x00040020u32); v.push(0x00000089u32); v.push(0x00000007u32); v.push(0x00000088u32); v.push(0x00090019u32); v.push(0x0000008bu32); v.push(0x00000006u32);
+    v.push(0x00000006u32); v.push(0x00000000u32); v.push(0x00000000u32); v.push(0x00000000u32); v.push(0x00000002u32); v.push(0x00000000u32); v.push(0x00040020u32); v.push(0x0000008cu32);
+    v.push(0x00000000u32); v.push(0x0000008bu32); v.push(0x0004003bu32); v.push(0x0000008cu32); v.push(0x0000008du32); v.push(0x00000000u32); v.push(0x00040015u32); v.push(0x0000008fu32);
+    v.push(0x00000020u32); v.push(0x00000001u32); v.push(0x0004002bu32); v.push(0x0000008fu32); v.push(0x00000090u32); v.push(0x00000000u32); v.push(0x00040017u32); v.push(0x00000091u32);
+    v.push(0x0000008fu32); v.push(0x00000002u32); v.push(0x0005002cu32); v.push(0x00000091u32); v.push(0x00000092u32); v.push(0x00000090u32); v.push(0x00000090u32); v.push(0x0004002bu32);
+    v.push(0x00000028u32); v.push(0x00000095u32); v.push(0x00000003u32); v.push(0x00020014u32); v.push(0x00000099u32); v.push(0x00040018u32); v.push(0x000000a4u32); v.push(0x00000088u32);
+    v.push(0x00000004u32); v.push(0x0005001eu32); v.push(0x000000a5u32); v.push(0x000000a4u32); v.push(0x00000006u32); v.push(0x00000006u32); v.push(0x00040020u32); v.push(0x000000a6u32);
+    v.push(0x00000009u32); v.push(0x000000a5u32); v.push(0x0004003bu32); v.push(0x000000a6u32); v.push(0x000000a7u32); v.push(0x00000009u32); v.push(0x00040020u32); v.push(0x000000a8u32);
+    v.push(0x00000009u32); v.push(0x000000a4u32); v.push(0x00040018u32); v.push(0x000000abu32); v.push(0x0000000cu32); v.push(0x00000003u32); v.push(0x00040032u32); v.push(0x0000008fu32);
+    v.push(0x000000b5u32); v.push(0x00000000u32); v.push(0x00060034u32); v.push(0x00000099u32); v.push(0x000000b6u32); v.push(0x000000abu32); v.push(0x000000b5u32); v.push(0x00000090u32);
+    v.push(0x0004002bu32); v.push(0x0000008fu32); v.push(0x000000bbu32); v.push(0x00000003u32); v.push(0x00060034u32); v.push(0x00000099u32); v.push(0x000000bcu32); v.push(0x000000aau32);
+    v.push(0x000000b5u32); v.push(0x000000bbu32); v.push(0x0004002bu32); v.push(0x0000008fu32); v.push(0x000000c0u32); v.push(0x00000001u32); v.push(0x00040020u32); v.push(0x000000c1u32);
+    v.push(0x00000009u32); v.push(0x00000006u32); v.push(0x0004002bu32); v.push(0x0000008fu32); v.push(0x000000c5u32); v.push(0x00000002u32); v.push(0x00090019u32); v.push(0x000000cbu32);
+    v.push(0x00000006u32); v.push(0x00000002u32); v.push(0x00000000u32); v.push(0x00000000u32); v.push(0x00000000u32); v.push(0x00000001u32); v.push(0x00000000u32); v.push(0x0003001bu32);
+    v.push(0x000000ccu32); v.push(0x000000cbu32); v.push(0x00040020u32); v.push(0x000000cdu32); v.push(0x00000000u32); v.push(0x000000ccu32); v.push(0x0004003bu32); v.push(0x000000cdu32);
+    v.push(0x000000ceu32); v.push(0x00000000u32); v.push(0x00060034u32); v.push(0x00000099u32); v.push(0x000000d4u32); v.push(0x000000aau32); v.push(0x000000b5u32); v.push(0x000000c5u32);
+    v.push(0x00060034u32); v.push(0x00000099u32); v.push(0x000000dbu32); v.push(0x000000aau32); v.push(0x000000b5u32); v.push(0x000000c0u32); v.push(0x0004002bu32); v.push(0x0000008fu32);
+    v.push(0x000000e2u32); v.push(0x00000004u32); v.push(0x00060034u32); v.push(0x00000099u32); v.push(0x000000e3u32); v.push(0x000000aau32); v.push(0x000000b5u32); v.push(0x000000e2u32);
+    v.push(0x0004002bu32); v.push(0x00000006u32); v.push(0x000000e7u32); v.push(0x3ee8ba2fu32); v.push(0x0006002cu32); v.push(0x0000000cu32); v.push(0x000000e8u32); v.push(0x000000e7u32);
+    v.push(0x000000e7u32); v.push(0x000000e7u32); v.push(0x0004002bu32); v.push(0x0000008fu32); v.push(0x000000ebu32); v.push(0x00000005u32); v.push(0x00060034u32); v.push(0x00000099u32);
+    v.push(0x000000ecu32); v.push(0x000000aau32); v.push(0x000000b5u32); v.push(0x000000ebu32); v.push(0x00040020u32); v.push(0x000000f2u32); v.push(0x00000003u32); v.push(0x00000088u32);
+    v.push(0x0004003bu32); v.push(0x000000f2u32); v.push(0x000000f3u32); v.push(0x00000003u32); v.push(0x00040017u32); v.push(0x000000fcu32); v.push(0x00000006u32); v.push(0x00000002u32);
+    v.push(0x00040020u32); v.push(0x000000fdu32); v.push(0x00000001u32); v.push(0x000000fcu32); v.push(0x0004003bu32); v.push(0x000000fdu32); v.push(0x000000feu32); v.push(0x00000001u32);
+    v.push(0x00050036u32); v.push(0x00000002u32); v.push(0x00000004u32); v.push(0x00000000u32); v.push(0x00000003u32); v.push(0x000200f8u32); v.push(0x00000005u32); v.push(0x0004003bu32);
+    v.push(0x00000089u32); v.push(0x0000008au32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000094u32); v.push(0x00000007u32); v.push(0x0004003bu32);
+    v.push(0x0000000du32); v.push(0x0000009du32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x0000000du32); v.push(0x000000bfu32); v.push(0x00000007u32); v.push(0x0004003bu32);
+    v.push(0x0000000du32); v.push(0x000000d7u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x0000000du32); v.push(0x000000deu32); v.push(0x00000007u32); v.push(0x0004003bu32);
+    v.push(0x0000000du32); v.push(0x000000efu32); v.push(0x00000007u32); v.push(0x0004003du32); v.push(0x0000008bu32); v.push(0x0000008eu32); v.push(0x0000008du32); v.push(0x00050062u32);
+    v.push(0x00000088u32); v.push(0x00000093u32); v.push(0x0000008eu32); v.push(0x00000092u32); v.push(0x0003003eu32); v.push(0x0000008au32); v.push(0x00000093u32); v.push(0x00050041u32);
+    v.push(0x00000007u32); v.push(0x00000096u32); v.push(0x0000008au32); v.push(0x00000095u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000097u32); v.push(0x00000096u32);
+    v.push(0x0003003eu32); v.push(0x00000094u32); v.push(0x00000097u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000098u32); v.push(0x00000094u32); v.push(0x000500b4u32);
+    v.push(0x00000099u32); v.push(0x0000009au32); v.push(0x00000098u32); v.push(0x00000046u32); v.push(0x000300f7u32); v.push(0x0000009cu32); v.push(0x00000000u32); v.push(0x000400fau32);
+    v.push(0x0000009au32); v.push(0x0000009bu32); v.push(0x0000009eu32); v.push(0x000200f8u32); v.push(0x0000009bu32); v.push(0x0003003eu32); v.push(0x0000009du32); v.push(0x00000047u32);
+    v.push(0x000200f9u32); v.push(0x0000009cu32); v.push(0x000200f8u32); v.push(0x0000009eu32); v.push(0x0004003du32); v.push(0x00000088u32); v.push(0x0000009fu32); v.push(0x0000008au32);
+    v.push(0x0008004fu32); v.push(0x0000000cu32); v.push(0x000000a0u32); v.push(0x0000009fu32); v.push(0x0000009fu32); v.push(0x00000000u32); v.push(0x00000001u32); v.push(0x00000002u32);
+    v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x000000a1u32); v.push(0x00000094u32); v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x000000a2u32); v.push(0x000000a1u32);
+    v.push(0x000000a1u32); v.push(0x000000a1u32); v.push(0x00050088u32); v.push(0x0000000cu32); v.push(0x000000a3u32); v.push(0x000000a0u32); v.push(0x000000a2u32); v.push(0x0003003eu32);
+    v.push(0x0000009du32); v.push(0x000000a3u32); v.push(0x000200f9u32); v.push(0x0000009cu32); v.push(0x000200f8u32); v.push(0x0000009cu32); v.push(0x00050041u32); v.push(0x000000a8u32);
+    v.push(0x000000a9u32); v.push(0x000000a7u32); v.push(0x00000090u32); v.push(0x0004003du32); v.push(0x000000a4u32); v.push(0x000000aau32); v.push(0x000000a9u32); v.push(0x00050051u32);
+    v.push(0x00000088u32); v.push(0x000000acu32); v.push(0x000000aau32); v.push(0x00000000u32); v.push(0x0008004fu32); v.push(0x0000000cu32); v.push(0x000000adu32); v.push(0x000000acu32);
+    v.push(0x000000acu32); v.push(0x00000000u32); v.push(0x00000001u32); v.push(0x00000002u32); v.push(0x00050051u32); v.push(0x00000088u32); v.push(0x000000aeu32); v.push(0x000000aau32);
+    v.push(0x00000001u32); v.push(0x0008004fu32); v.push(0x0000000cu32); v.push(0x000000afu32); v.push(0x000000aeu32); v.push(0x000000aeu32); v.push(0x00000000u32); v.push(0x00000001u32);
+    v.push(0x00000002u32); v.push(0x00050051u32); v.push(0x00000088u32); v.push(0x000000b0u32); v.push(0x000000aau32); v.push(0x00000002u32); v.push(0x0008004fu32); v.push(0x0000000cu32);
+    v.push(0x000000b1u32); v.push(0x000000b0u32); v.push(0x000000b0u32); v.push(0x00000000u32); v.push(0x00000001u32); v.push(0x00000002u32); v.push(0x00060050u32); v.push(0x000000abu32);
+    v.push(0x000000b2u32); v.push(0x000000adu32); v.push(0x000000afu32); v.push(0x000000b1u32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000b3u32); v.push(0x0000009du32);
+    v.push(0x00050091u32); v.push(0x0000000cu32); v.push(0x000000b4u32); v.push(0x000000b2u32); v.push(0x000000b3u32); v.push(0x0003003eu32); v.push(0x0000009du32); v.push(0x000000b4u32);
+    v.push(0x000300f7u32); v.push(0x000000b8u32); v.push(0x00000000u32); v.push(0x000400fau32); v.push(0x000000b6u32); v.push(0x000000b7u32); v.push(0x000000b8u32); v.push(0x000200f8u32);
+    v.push(0x000000b7u32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000b9u32); v.push(0x0000009du32); v.push(0x0007000cu32); v.push(0x0000000cu32); v.push(0x000000bau32);
+    v.push(0x00000001u32); v.push(0x00000028u32); v.push(0x000000b9u32); v.push(0x00000047u32); v.push(0x0003003eu32); v.push(0x0000009du32); v.push(0x000000bau32); v.push(0x000200f9u32);
+    v.push(0x000000b8u32); v.push(0x000200f8u32); v.push(0x000000b8u32); v.push(0x000300f7u32); v.push(0x000000beu32); v.push(0x00000000u32); v.push(0x000400fau32); v.push(0x000000bcu32);
+    v.push(0x000000bdu32); v.push(0x000000d3u32); v.push(0x000200f8u32); v.push(0x000000bdu32); v.push(0x00050041u32); v.push(0x000000c1u32); v.push(0x000000c2u32); v.push(0x000000a7u32);
+    v.push(0x000000c0u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x000000c3u32); v.push(0x000000c2u32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000c4u32);
+    v.push(0x0000009du32); v.push(0x00050041u32); v.push(0x000000c1u32); v.push(0x000000c6u32); v.push(0x000000a7u32); v.push(0x000000c5u32); v.push(0x0004003du32); v.push(0x00000006u32);
+    v.push(0x000000c7u32); v.push(0x000000c6u32); v.push(0x0005008eu32); v.push(0x0000000cu32); v.push(0x000000c8u32); v.push(0x000000c4u32); v.push(0x000000c7u32); v.push(0x00060050u32);
+    v.push(0x0000000cu32); v.push(0x000000c9u32); v.push(0x000000c3u32); v.push(0x000000c3u32); v.push(0x000000c3u32); v.push(0x00050081u32); v.push(0x0000000cu32); v.push(0x000000cau32);
+    v.push(0x000000c9u32); v.push(0x000000c8u32); v.push(0x0003003eu32); v.push(0x000000bfu32); v.push(0x000000cau32); v.push(0x0004003du32); v.push(0x000000ccu32); v.push(0x000000cfu32);
+    v.push(0x000000ceu32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000d0u32); v.push(0x000000bfu32); v.push(0x00050057u32); v.push(0x00000088u32); v.push(0x000000d1u32);
+    v.push(0x000000cfu32); v.push(0x000000d0u32); v.push(0x0008004fu32); v.push(0x0000000cu32); v.push(0x000000d2u32); v.push(0x000000d1u32); v.push(0x000000d1u32); v.push(0x00000000u32);
+    v.push(0x00000001u32); v.push(0x00000002u32); v.push(0x0003003eu32); v.push(0x0000009du32); v.push(0x000000d2u32); v.push(0x000200f9u32); v.push(0x000000beu32); v.push(0x000200f8u32);
+    v.push(0x000000d3u32); v.push(0x000300f7u32); v.push(0x000000d6u32); v.push(0x00000000u32); v.push(0x000400fau32); v.push(0x000000d4u32); v.push(0x000000d5u32); v.push(0x000000dau32);
+    v.push(0x000200f8u32); v.push(0x000000d5u32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000d8u32); v.push(0x0000009du32); v.push(0x0003003eu32); v.push(0x000000d7u32);
+    v.push(0x000000d8u32); v.push(0x00050039u32); v.push(0x0000000cu32); v.push(0x000000d9u32); v.push(0x00000013u32); v.push(0x000000d7u32); v.push(0x0003003eu32); v.push(0x0000009du32);
+    v.push(0x000000d9u32); v.push(0x000200f9u32); v.push(0x000000d6u32); v.push(0x000200f8u32); v.push(0x000000dau32); v.push(0x000300f7u32); v.push(0x000000ddu32); v.push(0x00000000u32);
+    v.push(0x000400fau32); v.push(0x000000dbu32); v.push(0x000000dcu32); v.push(0x000000e1u32); v.push(0x000200f8u32); v.push(0x000000dcu32); v.push(0x0004003du32); v.push(0x0000000cu32);
+    v.push(0x000000dfu32); v.push(0x0000009du32); v.push(0x0003003eu32); v.push(0x000000deu32); v.push(0x000000dfu32); v.push(0x00050039u32); v.push(0x0000000cu32); v.push(0x000000e0u32);
+    v.push(0x00000010u32); v.push(0x000000deu32); v.push(0x0003003eu32); v.push(0x0000009du32); v.push(0x000000e0u32); v.push(0x000200f9u32); v.push(0x000000ddu32); v.push(0x000200f8u32);
+    v.push(0x000000e1u32); v.push(0x000300f7u32); v.push(0x000000e5u32); v.push(0x00000000u32); v.push(0x000400fau32); v.push(0x000000e3u32); v.push(0x000000e4u32); v.push(0x000000eau32);
+    v.push(0x000200f8u32); v.push(0x000000e4u32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000e6u32); v.push(0x0000009du32); v.push(0x0007000cu32); v.push(0x0000000cu32);
+    v.push(0x000000e9u32); v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x000000e6u32); v.push(0x000000e8u32); v.push(0x0003003eu32); v.push(0x0000009du32); v.push(0x000000e9u32);
+    v.push(0x000200f9u32); v.push(0x000000e5u32); v.push(0x000200f8u32); v.push(0x000000eau32); v.push(0x000300f7u32); v.push(0x000000eeu32); v.push(0x00000000u32); v.push(0x000400fau32);
+    v.push(0x000000ecu32); v.push(0x000000edu32); v.push(0x000000eeu32); v.push(0x000200f8u32); v.push(0x000000edu32); v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000f0u32);
+    v.push(0x0000009du32); v.push(0x0003003eu32); v.push(0x000000efu32); v.push(0x000000f0u32); v.push(0x00050039u32); v.push(0x0000000cu32); v.push(0x000000f1u32); v.push(0x00000016u32);
+    v.push(0x000000efu32); v.push(0x0003003eu32); v.push(0x0000009du32); v.push(0x000000f1u32); v.push(0x000200f9u32); v.push(0x000000eeu32); v.push(0x000200f8u32); v.push(0x000000eeu32);
+    v.push(0x000200f9u32); v.push(0x000000e5u32); v.push(0x000200f8u32); v.push(0x000000e5u32); v.push(0x000200f9u32); v.push(0x000000ddu32); v.push(0x000200f8u32); v.push(0x000000ddu32);
+    v.push(0x000200f9u32); v.push(0x000000d6u32); v.push(0x000200f8u32); v.push(0x000000d6u32); v.push(0x000200f9u32); v.push(0x000000beu32); v.push(0x000200f8u32); v.push(0x000000beu32);
+    v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x000000f4u32); v.push(0x0000009du32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x000000f5u32); v.push(0x00000094u32);
+    v.push(0x0005008eu32); v.push(0x0000000cu32); v.push(0x000000f6u32); v.push(0x000000f4u32); v.push(0x000000f5u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x000000f7u32);
+    v.push(0x00000094u32); v.push(0x00050051u32); v.push(0x00000006u32); v.push(0x000000f8u32); v.push(0x000000f6u32); v.push(0x00000000u32); v.push(0x00050051u32); v.push(0x00000006u32);
+    v.push(0x000000f9u32); v.push(0x000000f6u32); v.push(0x00000001u32); v.push(0x00050051u32); v.push(0x00000006u32); v.push(0x000000fau32); v.push(0x000000f6u32); v.push(0x00000002u32);
+    v.push(0x00070050u32); v.push(0x00000088u32); v.push(0x000000fbu32); v.push(0x000000f8u32); v.push(0x000000f9u32); v.push(0x000000fau32); v.push(0x000000f7u32); v.push(0x0003003eu32);
+    v.push(0x000000f3u32); v.push(0x000000fbu32); v.push(0x000100fdu32); v.push(0x00010038u32); v.push(0x00050036u32); v.push(0x00000006u32); v.push(0x0000000au32); v.push(0x00000000u32);
+    v.push(0x00000008u32); v.push(0x00030037u32); v.push(0x00000007u32); v.push(0x00000009u32); v.push(0x000200f8u32); v.push(0x0000000bu32); v.push(0x0004003du32); v.push(0x00000006u32);
+    v.push(0x00000018u32); v.push(0x00000009u32); v.push(0x00050085u32); v.push(0x00000006u32); v.push(0x0000001au32); v.push(0x00000018u32); v.push(0x00000019u32); v.push(0x0007000cu32);
+    v.push(0x00000006u32); v.push(0x0000001cu32); v.push(0x00000001u32); v.push(0x00000025u32); v.push(0x0000001au32); v.push(0x0000001bu32); v.push(0x0004003du32); v.push(0x00000006u32);
+    v.push(0x0000001eu32); v.push(0x00000009u32); v.push(0x0007000cu32); v.push(0x00000006u32); v.push(0x00000020u32); v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x0000001eu32);
+    v.push(0x0000001fu32); v.push(0x00050085u32); v.push(0x00000006u32); v.push(0x00000021u32); v.push(0x0000001du32); v.push(0x00000020u32); v.push(0x00050083u32); v.push(0x00000006u32);
+    v.push(0x00000023u32); v.push(0x00000021u32); v.push(0x00000022u32); v.push(0x0007000cu32); v.push(0x00000006u32); v.push(0x00000024u32); v.push(0x00000001u32); v.push(0x00000028u32);
+    v.push(0x0000001cu32); v.push(0x00000023u32); v.push(0x000200feu32); v.push(0x00000024u32); v.push(0x00010038u32); v.push(0x00050036u32); v.push(0x0000000cu32); v.push(0x00000010u32);
+    v.push(0x00000000u32); v.push(0x0000000eu32); v.push(0x00030037u32); v.push(0x0000000du32); v.push(0x0000000fu32); v.push(0x000200f8u32); v.push(0x00000011u32); v.push(0x0004003bu32);
+    v.push(0x00000007u32); v.push(0x00000027u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x0000002du32); v.push(0x00000007u32); v.push(0x0004003bu32);
+    v.push(0x00000007u32); v.push(0x00000032u32); v.push(0x00000007u32); v.push(0x00050041u32); v.push(0x00000007u32); v.push(0x0000002au32); v.push(0x0000000fu32); v.push(0x00000029u32);
+    v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000002bu32); v.push(0x0000002au32); v.push(0x0003003eu32); v.push(0x00000027u32); v.push(0x0000002bu32); v.push(0x00050039u32);
+    v.push(0x00000006u32); v.push(0x0000002cu32); v.push(0x0000000au32); v.push(0x00000027u32); v.push(0x00050041u32); v.push(0x00000007u32); v.push(0x0000002fu32); v.push(0x0000000fu32);
+    v.push(0x0000002eu32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000030u32); v.push(0x0000002fu32); v.push(0x0003003eu32); v.push(0x0000002du32); v.push(0x00000030u32);
+    v.push(0x00050039u32); v.push(0x00000006u32); v.push(0x00000031u32); v.push(0x0000000au32); v.push(0x0000002du32); v.push(0x00050041u32); v.push(0x00000007u32); v.push(0x00000034u32);
+    v.push(0x0000000fu32); v.push(0x00000033u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000035u32); v.push(0x00000034u32); v.push(0x0003003eu32); v.push(0x00000032u32);
+    v.push(0x00000035u32); v.push(0x00050039u32); v.push(0x00000006u32); v.push(0x00000036u32); v.push(0x0000000au32); v.push(0x00000032u32); v.push(0x00060050u32); v.push(0x0000000cu32);
+    v.push(0x00000037u32); v.push(0x0000002cu32); v.push(0x00000031u32); v.push(0x00000036u32); v.push(0x000200feu32); v.push(0x00000037u32); v.push(0x00010038u32); v.push(0x00050036u32);
+    v.push(0x0000000cu32); v.push(0x00000013u32); v.push(0x00000000u32); v.push(0x0000000eu32); v.push(0x00030037u32); v.push(0x0000000du32); v.push(0x00000012u32); v.push(0x000200f8u32);
+    v.push(0x00000014u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x0000003au32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x0000003cu32);
+    v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x0000003eu32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000040u32);
+    v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000042u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x0000000du32); v.push(0x00000044u32);
+    v.push(0x00000007u32); v.push(0x0003003eu32); v.push(0x0000003au32); v.push(0x0000003bu32); v.push(0x0003003eu32); v.push(0x0000003cu32); v.push(0x0000003du32); v.push(0x0003003eu32);
+    v.push(0x0000003eu32); v.push(0x0000003fu32); v.push(0x0003003eu32); v.push(0x00000040u32); v.push(0x00000041u32); v.push(0x0003003eu32); v.push(0x00000042u32); v.push(0x00000043u32);
+    v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x00000045u32); v.push(0x00000012u32); v.push(0x0008000cu32); v.push(0x0000000cu32); v.push(0x0000004au32); v.push(0x00000001u32);
+    v.push(0x0000002bu32); v.push(0x00000045u32); v.push(0x00000047u32); v.push(0x00000049u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000004bu32); v.push(0x00000042u32);
+    v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x0000004cu32); v.push(0x0000004bu32); v.push(0x0000004bu32); v.push(0x0000004bu32); v.push(0x0007000cu32); v.push(0x0000000cu32);
+    v.push(0x0000004du32); v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x0000004au32); v.push(0x0000004cu32); v.push(0x0003003eu32); v.push(0x00000044u32); v.push(0x0000004du32);
+    v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000004eu32); v.push(0x0000003au32); v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x0000004fu32); v.push(0x0000004eu32);
+    v.push(0x0000004eu32); v.push(0x0000004eu32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000050u32); v.push(0x0000003cu32); v.push(0x0004003du32); v.push(0x0000000cu32);
+    v.push(0x00000051u32); v.push(0x00000044u32); v.push(0x0005008eu32); v.push(0x0000000cu32); v.push(0x00000052u32); v.push(0x00000051u32); v.push(0x00000050u32); v.push(0x00050081u32);
+    v.push(0x0000000cu32); v.push(0x00000053u32); v.push(0x0000004fu32); v.push(0x00000052u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000054u32); v.push(0x0000003eu32);
+    v.push(0x0004003du32); v.push(0x0000000cu32); v.push(0x00000055u32); v.push(0x00000044u32); v.push(0x0005008eu32); v.push(0x0000000cu32); v.push(0x00000056u32); v.push(0x00000055u32);
+    v.push(0x00000054u32); v.push(0x00050081u32); v.push(0x0000000cu32); v.push(0x00000057u32); v.push(0x00000049u32); v.push(0x00000056u32); v.push(0x00050088u32); v.push(0x0000000cu32);
+    v.push(0x00000058u32); v.push(0x00000053u32); v.push(0x00000057u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000059u32); v.push(0x00000040u32); v.push(0x00060050u32);
+    v.push(0x0000000cu32); v.push(0x0000005au32); v.push(0x00000059u32); v.push(0x00000059u32); v.push(0x00000059u32); v.push(0x0007000cu32); v.push(0x0000000cu32); v.push(0x0000005bu32);
+    v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x00000058u32); v.push(0x0000005au32); v.push(0x000200feu32); v.push(0x0000005bu32); v.push(0x00010038u32); v.push(0x00050036u32);
+    v.push(0x0000000cu32); v.push(0x00000016u32); v.push(0x00000000u32); v.push(0x0000000eu32); v.push(0x00030037u32); v.push(0x0000000du32); v.push(0x00000015u32); v.push(0x000200f8u32);
+    v.push(0x00000017u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x0000005eu32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000060u32);
+    v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000062u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000065u32);
+    v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x00000068u32); v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x00000007u32); v.push(0x0000006eu32);
+    v.push(0x00000007u32); v.push(0x0004003bu32); v.push(0x0000000du32); v.push(0x00000074u32); v.push(0x00000007u32); v.push(0x0003003eu32); v.push(0x0000005eu32); v.push(0x0000005fu32);
+    v.push(0x0003003eu32); v.push(0x00000060u32); v.push(0x00000061u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000063u32); v.push(0x0000005eu32); v.push(0x0007000cu32);
+    v.push(0x00000006u32); v.push(0x00000064u32); v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x00000063u32); v.push(0x0000001fu32); v.push(0x0003003eu32); v.push(0x00000062u32);
+    v.push(0x00000064u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000066u32); v.push(0x00000060u32); v.push(0x0007000cu32); v.push(0x00000006u32); v.push(0x00000067u32);
+    v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x00000066u32); v.push(0x0000001fu32); v.push(0x0003003eu32); v.push(0x00000065u32); v.push(0x00000067u32); v.push(0x0004003du32);
+    v.push(0x00000006u32); v.push(0x00000069u32); v.push(0x00000065u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000006au32); v.push(0x00000062u32); v.push(0x00050083u32);
+    v.push(0x00000006u32); v.push(0x0000006bu32); v.push(0x00000069u32); v.push(0x0000006au32); v.push(0x0007000cu32); v.push(0x00000006u32); v.push(0x0000006du32); v.push(0x00000001u32);
+    v.push(0x0000001au32); v.push(0x0000006bu32); v.push(0x0000006cu32); v.push(0x0003003eu32); v.push(0x00000068u32); v.push(0x0000006du32); v.push(0x0004003du32); v.push(0x00000006u32);
+    v.push(0x0000006fu32); v.push(0x00000062u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000070u32); v.push(0x00000065u32); v.push(0x0004003du32); v.push(0x00000006u32);
+    v.push(0x00000071u32); v.push(0x00000062u32); v.push(0x00050083u32); v.push(0x00000006u32); v.push(0x00000072u32); v.push(0x00000070u32); v.push(0x00000071u32); v.push(0x00050088u32);
+    v.push(0x00000006u32); v.push(0x00000073u32); v.push(0x0000006fu32); v.push(0x00000072u32); v.push(0x0003003eu32); v.push(0x0000006eu32); v.push(0x00000073u32); v.push(0x0004003du32);
+    v.push(0x0000000cu32); v.push(0x00000075u32); v.push(0x00000015u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000076u32); v.push(0x00000060u32); v.push(0x0004003du32);
+    v.push(0x00000006u32); v.push(0x00000077u32); v.push(0x0000005eu32); v.push(0x00050083u32); v.push(0x00000006u32); v.push(0x00000078u32); v.push(0x00000076u32); v.push(0x00000077u32);
+    v.push(0x0005008eu32); v.push(0x0000000cu32); v.push(0x00000079u32); v.push(0x00000075u32); v.push(0x00000078u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000007au32);
+    v.push(0x0000005eu32); v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x0000007bu32); v.push(0x0000007au32); v.push(0x0000007au32); v.push(0x0000007au32); v.push(0x00050081u32);
+    v.push(0x0000000cu32); v.push(0x0000007cu32); v.push(0x00000079u32); v.push(0x0000007bu32); v.push(0x0003003eu32); v.push(0x00000074u32); v.push(0x0000007cu32); v.push(0x0004003du32);
+    v.push(0x0000000cu32); v.push(0x0000007du32); v.push(0x00000074u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x0000007eu32); v.push(0x00000068u32); v.push(0x00060050u32);
+    v.push(0x0000000cu32); v.push(0x0000007fu32); v.push(0x0000007eu32); v.push(0x0000007eu32); v.push(0x0000007eu32); v.push(0x00050088u32); v.push(0x0000000cu32); v.push(0x00000080u32);
+    v.push(0x0000007du32); v.push(0x0000007fu32); v.push(0x0007000cu32); v.push(0x0000000cu32); v.push(0x00000082u32); v.push(0x00000001u32); v.push(0x0000001au32); v.push(0x00000080u32);
+    v.push(0x00000081u32); v.push(0x0004003du32); v.push(0x00000006u32); v.push(0x00000083u32); v.push(0x0000006eu32); v.push(0x00060050u32); v.push(0x0000000cu32); v.push(0x00000084u32);
+    v.push(0x00000083u32); v.push(0x00000083u32); v.push(0x00000083u32); v.push(0x00050083u32); v.push(0x0000000cu32); v.push(0x00000085u32); v.push(0x00000082u32); v.push(0x00000084u32);
+    v.push(0x000200feu32); v.push(0x00000085u32); v.push(0x00010038u32);
+    v
+}
+
+test "vulkan renderer: gated create_for_device with lavapipe/cpu fallback" {
+    provide { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+        let (ok, ini) = wlood.render.vulkan.vulkan.instance_create(false)
+        if ok {
+            let phdev = wlood.render.vulkan.vulkan.find_drm_phdev(ini, -1)
+            let target = if phdev != 0 { phdev } else { 0 }
+            let created = false
+            if target != 0 {
+                let (dok, dev) = wlood.render.vulkan.vulkan.device_create(ini, target)
+                if dok {
+                    let (rok, r) = create_for_device(move dev)
+                    if rok {
+                        created = true
+                        assert is_vk(r)
+                        assert r.command_pool != 0
+                        assert r.timeline_semaphore != 0
+                        assert r.vert_module != 0 && r.tex_frag_module != 0
+                        let (tok, _) = render_timer_create(r)
+                        destroy_renderer(mut r)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,413 @@
+/// Converted from wlroots `backend/x11/input_device.c`:
+/// XInput2 event translation - key press/release (repeat
+/// filtered, detail-8 keycode, modifier notify before key),
+/// button press/release (1/2/3 -> BTN_LEFT/MIDDLE/RIGHT,
+/// 4/5 -> wheel axis -1/+1 on press only), motion (FP1616
+/// shifted by the shim), touch begin/update/end with the
+/// x11-id -> wayland-id touchpoint table - plus the pointer
+/// position re-query used after resizes.
+///
+/// Adaptations:
+/// - wl_signal emissions become the returned InputRecord
+///   (C emits pointer.events.{button,axis,motion_absolute,
+///   frame} etc.; each send_* here also runs the corresponding
+///   wlr_pointer/wlr_touch/wlr_keyboard notify_* state update).
+/// - Pointer/touch normalized coords divide by the output's
+///   current-mode size like C's wlr_output.width/height (0
+///   mode -> 0.0 fraction instead of dividing by zero).
+/// - Touchpoint `wl_list` becomes a Vec<Touchpoint> in the
+///   output record; new wayland id = most-recent point's id+1
+///   (C inserts at list head and reads head), removal rebuilds
+///   the Vec without the point.
+namespace wlood.backend.x11.input_device
+
+pub const XI_KEY_PRESS: u32 = 2
+pub const XI_KEY_RELEASE: u32 = 3
+pub const XI_BUTTON_PRESS: u32 = 4
+pub const XI_BUTTON_RELEASE: u32 = 5
+pub const XI_MOTION: u32 = 6
+pub const XI_TOUCH_BEGIN: u32 = 18
+pub const XI_TOUCH_UPDATE: u32 = 19
+pub const XI_TOUCH_END: u32 = 20
+pub const KEY_REPEAT_FLAG: u32 = 65536
+
+pub const BTN_LEFT: u32 = 0x110
+pub const BTN_MIDDLE: u32 = 0x111
+pub const BTN_RIGHT: u32 = 0x112
+
+pub const REC_NONE: i64 = 0
+pub const REC_KEY: i64 = 1
+pub const REC_BUTTON: i64 = 2
+pub const REC_AXIS: i64 = 3
+pub const REC_MOTION: i64 = 4
+pub const REC_TOUCH_DOWN: i64 = 5
+pub const REC_TOUCH_MOTION: i64 = 6
+pub const REC_TOUCH_UP: i64 = 7
+
+pub struct InputRecord {
+    pub kind: i64,
+    pub output_idx: i64,
+    pub time_ms: u32,
+    pub keycode: u32,
+    pub pressed: bool,
+    pub button: u32,
+    pub axis_delta: i64,
+    pub axis_delta_discrete: i32,
+    pub x_frac: f64,
+    pub y_frac: f64,
+    pub touch_id: i64,
+    pub mods_changed: bool,
+    pub leds: u32,
+}
+
+pub fn empty_record() -> InputRecord {
+    InputRecord { kind: REC_NONE, output_idx: -1, time_ms: 0, keycode: 0, pressed: false, button: 0, axis_delta: 0, axis_delta_discrete: 0, x_frac: 0.0, y_frac: 0.0, touch_id: -1, mods_changed: false, leds: 0 }
+}
+
+fn mode_size(o: wlood.types.output.output.Output) -> (i64, i64) {
+    let m = wlood.types.output.output.current_mode(o)
+    (m.width, m.height)
+}
+
+fn frac_x(b: wlood.backend.x11.backend.X11Backend, out_idx: u64, x_px: i64) -> f64 {
+    let (w, _h) = mode_size(b.outputs[out_idx].output)
+    if w == 0 {
+        return 0.0
+    }
+    x_px.to_f64() / w.to_f64()
+}
+
+fn frac_y(b: wlood.backend.x11.backend.X11Backend, out_idx: u64, y_px: i64) -> f64 {
+    let (_w, h) = mode_size(b.outputs[out_idx].output)
+    if h == 0 {
+        return 0.0
+    }
+    y_px.to_f64() / h.to_f64()
+}
+
+/// send_key_event: wlr_keyboard_notify_key(update_state=true).
+pub fn send_key(mut b: wlood.backend.x11.backend.X11Backend, keycode: u32, pressed: bool, time_ms: u32) -> InputRecord needs { wlood.util.xkb.Xkb } {
+    let state = if pressed { wlood.types.wlr_keyboard.KEY_STATE_PRESSED } else { wlood.types.wlr_keyboard.KEY_STATE_RELEASED }
+    let ev = wlood.types.wlr_keyboard.KeyEvent { time_msec: time_ms, keycode, update_state: true, state }
+    let r = wlood.types.wlr_keyboard.notify_key(mut b.keyboard, ev)
+    let rec = empty_record()
+    rec.kind = REC_KEY
+    rec.output_idx = -1
+    rec.time_ms = time_ms
+    rec.keycode = keycode
+    rec.pressed = pressed
+    rec.mods_changed = r.modifiers_changed
+    rec.leds = r.leds
+    rec
+}
+
+/// send_button_event + frame signal (record kind carries it).
+pub fn send_button(mut b: wlood.backend.x11.backend.X11Backend, out_idx: u64, button: u32, pressed: bool, time_ms: u32) -> InputRecord {
+    let state = if pressed { wlood.types.wlr_pointer.BUTTON_PRESSED } else { wlood.types.wlr_pointer.BUTTON_RELEASED }
+    let ev = wlood.types.wlr_pointer.ButtonEvent { pointer_id: 0, time_msec: time_ms, button, state }
+    let sent = wlood.types.wlr_pointer.notify_button(mut b.outputs[out_idx].pointer, ev)
+    let rec = empty_record()
+    rec.kind = REC_BUTTON
+    rec.output_idx = out_idx.to_i64()
+    rec.time_ms = time_ms
+    rec.button = sent.button
+    rec.pressed = pressed
+    rec
+}
+
+/// send_axis_event: wheel, vertical, delta*15 degrees,
+/// delta_discrete = delta * WLR_POINTER_AXIS_DISCRETE_STEP.
+pub fn send_axis(mut b: wlood.backend.x11.backend.X11Backend, out_idx: u64, delta: i64, time_ms: u32) -> InputRecord {
+    let ev = wlood.types.wlr_pointer.AxisEvent {
+        pointer_id: 0, time_msec: time_ms,
+        source: wlood.types.wlr_pointer.AXIS_SOURCE_WHEEL,
+        orientation: wlood.types.wlr_pointer.AXIS_VERTICAL,
+        relative_direction: 0,
+        delta: (delta * 15).to_f64(),
+        delta_discrete: (delta * 120).to_i32(),
+    }
+    let sent = wlood.types.wlr_pointer.notify_axis(b.outputs[out_idx].pointer, ev)
+    let rec = empty_record()
+    rec.kind = REC_AXIS
+    rec.output_idx = out_idx.to_i64()
+    rec.time_ms = time_ms
+    rec.axis_delta = sent.delta.to_i64() / 15
+    rec.axis_delta_discrete = sent.delta_discrete
+    rec
+}
+
+/// send_pointer_position_event (motion_absolute).
+pub fn send_pointer_position(b: wlood.backend.x11.backend.X11Backend, out_idx: u64, x_px: i64, y_px: i64, time_ms: u32) -> InputRecord {
+    let rec = empty_record()
+    rec.kind = REC_MOTION
+    rec.output_idx = out_idx.to_i64()
+    rec.time_ms = time_ms
+    rec.x_frac = frac_x(b, out_idx, x_px)
+    rec.y_frac = frac_y(b, out_idx, y_px)
+    rec
+}
+
+fn output_idx_for(b: wlood.backend.x11.backend.X11Backend, win: u32) -> i64 {
+    wlood.backend.x11.backend.output_index_for_window(b, win)
+}
+
+fn keycode_from_detail(detail: u32) -> u32 {
+    if detail >= 8 {
+        return detail - 8
+    }
+    0
+}
+
+/// handle_x11_xinput_event for one decoded GE record.
+pub fn handle_xinput(mut b: wlood.backend.x11.backend.X11Backend, ev: wlood.util.x11.RawEvent) -> InputRecord needs { wlood.util.xkb.Xkb } {
+    let rec = empty_record()
+    if ev.event_type == XI_KEY_PRESS {
+        if (ev.flags & KEY_REPEAT_FLAG) != 0 {
+            return rec
+        }
+        let mr = wlood.types.wlr_keyboard.notify_modifiers(mut b.keyboard, ev.mods_base, ev.mods_latched, ev.mods_locked, ev.group_eff)
+        let kr = send_key(mut b, keycode_from_detail(ev.detail), true, ev.time_ms)
+        b.last_time_ms = ev.time_ms
+        kr.mods_changed = mr.modifiers_changed || kr.mods_changed
+        kr.leds = mr.leds
+        return kr
+    }
+    if ev.event_type == XI_KEY_RELEASE {
+        let mr = wlood.types.wlr_keyboard.notify_modifiers(mut b.keyboard, ev.mods_base, ev.mods_latched, ev.mods_locked, ev.group_eff)
+        let kr = send_key(mut b, keycode_from_detail(ev.detail), false, ev.time_ms)
+        b.last_time_ms = ev.time_ms
+        kr.mods_changed = mr.modifiers_changed || kr.mods_changed
+        kr.leds = mr.leds
+        return kr
+    }
+    if ev.event_type == XI_BUTTON_PRESS {
+        let idx = output_idx_for(b, ev.event_window)
+        if idx < 0 {
+            return rec
+        }
+        let u = idx.to_u64()
+        b.last_time_ms = ev.time_ms
+        if ev.detail == 1 {
+            return send_button(mut b, u, BTN_LEFT, true, ev.time_ms)
+        }
+        if ev.detail == 2 {
+            return send_button(mut b, u, BTN_MIDDLE, true, ev.time_ms)
+        }
+        if ev.detail == 3 {
+            return send_button(mut b, u, BTN_RIGHT, true, ev.time_ms)
+        }
+        if ev.detail == 4 {
+            return send_axis(mut b, u, -1, ev.time_ms)
+        }
+        if ev.detail == 5 {
+            return send_axis(mut b, u, 1, ev.time_ms)
+        }
+        return rec
+    }
+    if ev.event_type == XI_BUTTON_RELEASE {
+        let idx = output_idx_for(b, ev.event_window)
+        if idx < 0 {
+            return rec
+        }
+        let u = idx.to_u64()
+        b.last_time_ms = ev.time_ms
+        if ev.detail == 1 {
+            return send_button(mut b, u, BTN_LEFT, false, ev.time_ms)
+        }
+        if ev.detail == 2 {
+            return send_button(mut b, u, BTN_MIDDLE, false, ev.time_ms)
+        }
+        if ev.detail == 3 {
+            return send_button(mut b, u, BTN_RIGHT, false, ev.time_ms)
+        }
+        return rec
+    }
+    if ev.event_type == XI_MOTION {
+        let idx = output_idx_for(b, ev.event_window)
+        if idx < 0 {
+            return rec
+        }
+        b.last_time_ms = ev.time_ms
+        return send_pointer_position(b, idx.to_u64(), ev.x, ev.y, ev.time_ms)
+    }
+    if ev.event_type == XI_TOUCH_BEGIN {
+        let idx = output_idx_for(b, ev.event_window)
+        if idx < 0 {
+            return rec
+        }
+        let u = idx.to_u64()
+        let wayland_id = 0i64
+        if b.outputs[u].touchpoints.len() > 0 {
+            let last = b.outputs[u].touchpoints[b.outputs[u].touchpoints.len() - 1]
+            wayland_id = last.wayland_id + 1
+        }
+        b.outputs[u].touchpoints.push(wlood.backend.x11.backend.Touchpoint { x11_id: ev.detail, wayland_id })
+        let dev = wlood.types.wlr_touch.DownEvent { touch_id_device: 0, time_msec: ev.time_ms, touch_id: wayland_id.to_i32(), x: frac_x(b, u, ev.x), y: frac_y(b, u, ev.y) }
+        let sent = wlood.types.wlr_touch.notify_down(mut b.outputs[u].touch, dev)
+        b.last_time_ms = ev.time_ms
+        let r = empty_record()
+        r.kind = REC_TOUCH_DOWN
+        r.output_idx = idx
+        r.time_ms = ev.time_ms
+        r.touch_id = sent.touch_id.to_i64()
+        r.x_frac = sent.x
+        r.y_frac = sent.y
+        return r
+    }
+    if ev.event_type == XI_TOUCH_END {
+        let idx = output_idx_for(b, ev.event_window)
+        if idx < 0 {
+            return rec
+        }
+        let u = idx.to_u64()
+        let t_idx = wlood.backend.x11.backend.touchpoint_index(b.outputs[u], ev.detail)
+        if t_idx < 0 {
+            return rec
+        }
+        let tp = b.outputs[u].touchpoints[t_idx.to_u64()]
+        let up = wlood.types.wlr_touch.UpEvent { touch_id_device: 0, time_msec: ev.time_ms, touch_id: tp.wayland_id.to_i32() }
+        let sent = wlood.types.wlr_touch.notify_up(mut b.outputs[u].touch, up)
+        b.last_time_ms = ev.time_ms
+        let kept: Vec<wlood.backend.x11.backend.Touchpoint> = std.Vec.new()
+        let i = 0u64
+        while i < b.outputs[u].touchpoints.len() {
+            if i.to_i64() != t_idx {
+                kept.push(b.outputs[u].touchpoints[i])
+            }
+            i = i + 1
+        }
+        b.outputs[u].touchpoints = kept
+        let r = empty_record()
+        r.kind = REC_TOUCH_UP
+        r.output_idx = idx
+        r.time_ms = ev.time_ms
+        r.touch_id = sent.touch_id.to_i64()
+        return r
+    }
+    if ev.event_type == XI_TOUCH_UPDATE {
+        let idx = output_idx_for(b, ev.event_window)
+        if idx < 0 {
+            return rec
+        }
+        let u = idx.to_u64()
+        let t_idx = wlood.backend.x11.backend.touchpoint_index(b.outputs[u], ev.detail)
+        if t_idx < 0 {
+            return rec
+        }
+        let tp = b.outputs[u].touchpoints[t_idx.to_u64()]
+        let mo = wlood.types.wlr_touch.MotionEvent { touch_id_device: 0, time_msec: ev.time_ms, touch_id: tp.wayland_id.to_i32(), x: frac_x(b, u, ev.x), y: frac_y(b, u, ev.y) }
+        let sent = wlood.types.wlr_touch.notify_motion(mut b.outputs[u].touch, mo)
+        b.last_time_ms = ev.time_ms
+        let r = empty_record()
+        r.kind = REC_TOUCH_MOTION
+        r.output_idx = idx
+        r.time_ms = ev.time_ms
+        r.touch_id = sent.touch_id.to_i64()
+        r.x_frac = sent.x
+        r.y_frac = sent.y
+        return r
+    }
+    rec
+}
+
+/// update_x11_pointer_position: QueryPointer -> motion record
+/// stamped with the supplied time (C semantics).
+pub fn update_pointer_position(mut b: wlood.backend.x11.backend.X11Backend, out_idx: u64, time_ms: u32) -> InputRecord needs { wlood.util.x11.X11Shim } {
+    let rec = empty_record()
+    if b.conn == 0 || out_idx >= b.outputs.len() {
+        return rec
+    }
+    let buf = std.buf.filled(5, 0u32)
+    let v = std.buf.view_of_mut(mut buf)
+    if wlood.util.x11.X11Shim.query_pointer(b.conn, b.outputs[out_idx].win, mut v) == 0 {
+        return rec
+    }
+    let x_px = wlood.util.x11.sign_extend32(v[0])
+    let y_px = wlood.util.x11.sign_extend32(v[1])
+    send_pointer_position(b, out_idx, x_px, y_px, time_ms)
+}
+
+/// wlr_input_device_is_x11 (impl-name equivalent in Blood).
+pub fn is_x11_input_device(dev: wlood.types.wlr_input_device.InputDevice) -> bool {
+    match dev.kind {
+        wlood.types.wlr_input_device.DeviceKind.Keyboard => dev.name == "x11-keyboard",
+        wlood.types.wlr_input_device.DeviceKind.Pointer => dev.name == "x11-pointer",
+        wlood.types.wlr_input_device.DeviceKind.Touch => dev.name == "x11-touch",
+        _ => false,
+    }
+}
+
+fn raw(ev_type: u32, detail: u32, win: u32, evt_win: u32, x: i64, y: i64, time_ms: u32) -> wlood.util.x11.RawEvent {
+    wlood.util.x11.RawEvent {
+        response_type: 35, detail, time_ms, window: win, event_window: evt_win,
+        x, y, width: 0, height: 0, data0: 0, extension: 98, event_type: ev_type,
+        mods_base: 0, mods_latched: 0, mods_locked: 0, group_eff: 0, pixmap: 0,
+        serial: 0, msc: 0, ust: 0, mode: 0, flags: 0, error_code: 0,
+        major_opcode: 0, minor_opcode: 0, sequence: 0, bad_value: 0,
+    }
+}
+
+test "x11 input: key/button/axis/motion translation" {
+    let b = new_disconnected()
+    provide { wlood.util.xkb.Xkb } {
+        let idx = wlood.backend.x11.output.make_output(mut b, 1000, 800, 600)
+        // key press: detail 38 -> keycode 30, modifiers notified first
+        let kev = raw(XI_KEY_PRESS, 38, 1000, 1000, 0, 0, 111)
+        let kr = handle_xinput(mut b, kev)
+        assert kr.kind == REC_KEY && kr.keycode == 30 && kr.pressed && kr.time_ms == 111
+        assert b.keyboard.keycodes.len() == 1 && b.keyboard.keycodes[0] == 30
+        assert b.last_time_ms == 111
+        // repeat filtered
+        let rep = raw(XI_KEY_PRESS, 38, 1000, 1000, 0, 0, 112)
+        rep.flags = KEY_REPEAT_FLAG
+        let rr = handle_xinput(mut b, rep)
+        assert rr.kind == REC_NONE
+        // key release frees the keycode
+        let rel = handle_xinput(mut b, raw(XI_KEY_RELEASE, 38, 1000, 1000, 0, 0, 120))
+        assert rel.kind == REC_KEY && !rel.pressed && b.keyboard.keycodes.len() == 0
+        // buttons 1..3 -> BTN_*, 4/5 -> axis on press
+        let b1 = handle_xinput(mut b, raw(XI_BUTTON_PRESS, 1, 1000, 1000, 0, 0, 200))
+        assert b1.kind == REC_BUTTON && b1.button == BTN_LEFT && b1.pressed
+        assert b.outputs[idx].pointer.buttons.len() == 1
+        let b1r = handle_xinput(mut b, raw(XI_BUTTON_RELEASE, 1, 1000, 1000, 0, 0, 210))
+        assert b1r.kind == REC_BUTTON && !b1r.pressed && b.outputs[idx].pointer.buttons.len() == 0
+        let ax = handle_xinput(mut b, raw(XI_BUTTON_PRESS, 5, 1000, 1000, 0, 0, 220))
+        assert ax.kind == REC_AXIS && ax.axis_delta == 1 && ax.axis_delta_discrete == 120
+        let axr = handle_xinput(mut b, raw(XI_BUTTON_RELEASE, 5, 1000, 1000, 0, 0, 230))
+        assert axr.kind == REC_NONE
+        // unknown window dropped
+        let lost = handle_xinput(mut b, raw(XI_BUTTON_PRESS, 1, 9999, 9999, 0, 0, 240))
+        assert lost.kind == REC_NONE
+        // motion normalized by mode size
+        let mo = handle_xinput(mut b, raw(XI_MOTION, 0, 1000, 1000, 400, 300, 250))
+        assert mo.kind == REC_MOTION && mo.x_frac == 0.5 && mo.y_frac == 0.5 && mo.output_idx == idx.to_i64()
+    }
+}
+
+test "x11 input: touch id allocation/removal, is_x11 device names" {
+    let b = new_disconnected()
+    provide { wlood.util.xkb.Xkb } {
+        let idx = wlood.backend.x11.output.make_output(mut b, 1000, 800, 600)
+        let d1 = handle_xinput(mut b, raw(XI_TOUCH_BEGIN, 7, 1000, 1000, 80, 60, 300))
+        assert d1.kind == REC_TOUCH_DOWN && d1.touch_id == 0 && d1.x_frac == 0.1
+        let d2 = handle_xinput(mut b, raw(XI_TOUCH_BEGIN, 9, 1000, 1000, 160, 120, 310))
+        assert d2.touch_id == 1
+        let m1 = handle_xinput(mut b, raw(XI_TOUCH_UPDATE, 7, 1000, 1000, 400, 300, 320))
+        assert m1.kind == REC_TOUCH_MOTION && m1.touch_id == 0 && m1.x_frac == 0.5
+        let u1 = handle_xinput(mut b, raw(XI_TOUCH_END, 7, 1000, 1000, 0, 0, 330))
+        assert u1.kind == REC_TOUCH_UP && u1.touch_id == 0
+        assert b.outputs[idx].touchpoints.len() == 1
+        // unknown touch id dropped
+        let ux = handle_xinput(mut b, raw(XI_TOUCH_END, 123, 1000, 1000, 0, 0, 340))
+        assert ux.kind == REC_NONE
+        // device impl-name checks
+        let kb = wlood.types.wlr_input_device.init_device(1, wlood.types.wlr_input_device.DeviceKind.Keyboard, "x11-keyboard")
+        assert is_x11_input_device(kb)
+        let other = wlood.types.wlr_input_device.init_device(2, wlood.types.wlr_input_device.DeviceKind.Keyboard, "other")
+        assert !is_x11_input_device(other)
+    }
+}
+
+fn new_disconnected() -> wlood.backend.x11.backend.X11Backend {
+    wlood.backend.x11.backend.new_disconnected()
+}

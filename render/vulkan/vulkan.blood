@@ -1,0 +1,250 @@
+/// Converted from wlroots `render/vulkan/vulkan.c` (+ the
+/// `wlr_vk_instance`/`wlr_vk_device` structs in
+/// `include/render/vulkan.h`): instance creation, DRM physical-device
+/// matching, logical device creation (graphics queue family, required
+/// extensions, external-semaphore capability probe, sampler-YCbCr
+/// feature), and device format-prop population.
+/// Adaptations: opaque C handles become u64s in the shim (device
+/// handle is an opaque shim struct pointer); the debug messenger is
+/// not created; `log_phdev` info becomes the returned `PhdevInfo`
+/// record; format props are a Vec (C: calloc'd array + count).
+namespace wlood.render.vulkan.vulkan
+
+pub struct Instance {
+    pub handle: u64,
+    pub debug: bool,
+}
+
+pub struct PhdevInfo {
+    pub handle: u64,
+    pub device_type: u64,
+    pub api_version: u64,
+    pub driver_version: u64,
+    pub timestamp_period: f64,
+    pub vendor_id: u64,
+    pub device_id: u64,
+    pub name: str,
+    pub has_drm: bool,
+    pub has_render: bool,
+    pub has_primary: bool,
+    pub primary_major: u64,
+    pub primary_minor: u64,
+    pub render_major: u64,
+    pub render_minor: u64,
+}
+
+pub fn empty_phdev_info() -> PhdevInfo {
+    PhdevInfo { handle: 0, device_type: 0, api_version: 0, driver_version: 0, timestamp_period: 0.0, vendor_id: 0, device_id: 0, name: "", has_drm: false, has_render: false, has_primary: false, primary_major: 0, primary_minor: 0, render_major: 0, render_minor: 0 }
+}
+
+/// check_extension (pure).
+pub fn ext_in_list(avail: [str], name: str) -> bool {
+    for e in avail {
+        if e == name {
+            return true
+        }
+    }
+    false
+}
+
+/// vulkan_instance_create. Returns (ok, instance).
+pub fn instance_create(debug: bool) -> (bool, Instance) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let empty = Instance { handle: 0, debug }
+    let out: Vec<u64> = wlood.util.vulkan.filled_u64(1)
+    let rc = wlood.util.vulkan.VulkanShim.vk_instance_create(if debug { 1 } else { 0 }, mut out.view_of_mut())
+    if rc != 0 {
+        return (false, empty)
+    }
+    (true, Instance { handle: out[0], debug })
+}
+
+/// vulkan_instance_destroy.
+pub fn instance_destroy(ini: Instance) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if ini.handle != 0 {
+        wlood.util.vulkan.VulkanShim.vk_instance_destroy(ini.handle)
+    }
+}
+
+/// Enumerate physical devices with props (log_phdev info as records).
+pub fn enumerate_phdevs(ini: Instance, cap: u64) -> Vec<PhdevInfo> needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let out: Vec<PhdevInfo> = std.Vec.new()
+    if ini.handle == 0 {
+        return out
+    }
+    let handles: Vec<u64> = wlood.util.vulkan.filled_u64(cap)
+    let n = wlood.util.vulkan.VulkanShim.vk_enumerate_phdevs(ini.handle, mut handles.view_of_mut(), cap.to_i32())
+    if n <= 0 {
+        return out
+    }
+    let count = if n.to_u64() > cap { cap } else { n.to_u64() }
+    let i = 0u64
+    while i < count {
+        out.push(phdev_info(ini, handles[i]))
+        i = i + 1
+    }
+    out
+}
+
+pub fn phdev_info(ini: Instance, phdev: u64) -> PhdevInfo needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let info = empty_phdev_info()
+    info.handle = phdev
+    let props: Vec<u64> = wlood.util.vulkan.filled_u64(6)
+    let name_buf: Vec<u8> = wlood.util.mem.filled_vec(256, 0u8)
+    if wlood.util.vulkan.VulkanShim.vk_phdev_props(phdev, mut props.view_of_mut(), mut name_buf.view_of_mut()) != 0 {
+        return info
+    }
+    info.device_type = props[0]
+    info.api_version = props[1]
+    info.driver_version = props[2]
+    info.vendor_id = props[4]
+    info.device_id = props[5]
+    info.name = wlood.util.vulkan.buf_to_str(name_buf)
+    let drm: Vec<u64> = wlood.util.vulkan.filled_u64(6)
+    if wlood.util.vulkan.VulkanShim.vk_phdev_drm_props(ini.handle, phdev, mut drm.view_of_mut()) != 0 {
+        info.has_drm = true
+        info.has_render = drm[0] != 0
+        info.has_primary = drm[1] != 0
+        info.primary_major = drm[2]
+        info.primary_minor = drm[3]
+        info.render_major = drm[4]
+        info.render_minor = drm[5]
+    }
+    info
+}
+
+/// Timestamp period comes from the shim bit-packed float; stored here
+/// only for the logical device (device_create returns it directly).
+pub fn phdev_device_ext_has(phdev: u64, name: str) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let cs = try { std.ffi.CStr.from_str(name.clone())? } catch { _ => return false }
+    wlood.util.vulkan.VulkanShim.vk_device_ext_has(phdev, cs) != 0
+}
+
+/// vulkan_find_drm_phdev (drm_fd < 0 matches a CPU device). 0 if none.
+pub fn find_drm_phdev(ini: Instance, drm_fd: i32) -> u64 needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if ini.handle == 0 {
+        return 0
+    }
+    wlood.util.vulkan.VulkanShim.vk_find_drm_phdev(ini.handle, drm_fd)
+}
+
+/// vulkan_open_phdev_drm_fd.
+pub fn open_phdev_drm_fd(ini: Instance, phdev: u64) -> i32 needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if ini.handle == 0 || phdev == 0 {
+        return -1
+    }
+    wlood.util.vulkan.VulkanShim.vk_open_phdev_drm_fd(ini.handle, phdev)
+}
+
+/// `struct wlr_vk_device`.
+pub struct Device {
+    pub instance_handle: u64,
+    pub phdev: u64,
+    pub dev: u64,
+    pub drm_fd: i32,
+    pub sync_file_import_export: bool,
+    pub implicit_sync_interop: bool,
+    pub sampler_ycbcr_conversion: bool,
+    pub queue_family: u32,
+    pub timestamp_period: f64,
+    pub timestamp_valid_bits: u32,
+    pub format_props: Vec<wlood.render.vulkan.pixel_format.FormatProps>,
+    pub dmabuf_render_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub dmabuf_texture_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub shm_texture_formats: wlood.render.drm_format_set.DrmFormatSet,
+}
+
+pub fn empty_device() -> Device {
+    Device {
+        instance_handle: 0, phdev: 0, dev: 0, drm_fd: -1,
+        sync_file_import_export: false, implicit_sync_interop: false,
+        sampler_ycbcr_conversion: false, queue_family: 0,
+        timestamp_period: 0.0, timestamp_valid_bits: 0,
+        format_props: std.Vec.new(),
+        dmabuf_render_formats: wlood.render.drm_format_set.new_set(),
+        dmabuf_texture_formats: wlood.render.drm_format_set.new_set(),
+        shm_texture_formats: wlood.render.drm_format_set.new_set(),
+    }
+}
+
+/// vulkan_device_create (incl. the format-props query loop over the
+/// whole format table, as in C).
+pub fn device_create(ini: Instance, phdev: u64) -> (bool, Device) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let dev = empty_device()
+    if ini.handle == 0 || phdev == 0 {
+        return (false, dev)
+    }
+    let out_dev: Vec<u64> = wlood.util.vulkan.filled_u64(1)
+    let out_info: Vec<u64> = wlood.util.vulkan.filled_u64(8)
+    let out_f: Vec<f64> = std.Vec.new()
+    out_f.push(0.0)
+    let rc = wlood.util.vulkan.VulkanShim.vk_device_create(ini.handle, phdev, mut out_dev.view_of_mut(), mut out_info.view_of_mut(), mut out_f.view_of_mut())
+    if rc != 0 {
+        return (false, dev)
+    }
+    dev.instance_handle = ini.handle
+    dev.phdev = phdev
+    dev.dev = out_dev[0]
+    dev.queue_family = out_info[0].to_u32()
+    dev.timestamp_valid_bits = out_info[1].to_u32()
+    dev.sync_file_import_export = out_info[2] != 0
+    dev.implicit_sync_interop = out_info[3] != 0
+    dev.sampler_ycbcr_conversion = out_info[4] != 0
+    dev.timestamp_period = out_f[0]
+    // vulkan_format_props_query for every known format (C loop).
+    for fmt in wlood.render.vulkan.pixel_format.format_list().view_of() {
+        let props = wlood.render.vulkan.pixel_format.query_format_props(dev.dev, fmt, dev.sampler_ycbcr_conversion, mut dev.dmabuf_render_formats, mut dev.dmabuf_texture_formats, mut dev.shm_texture_formats)
+        if props.shm_supported || props.render_mods.len() > 0 || props.texture_mods.len() > 0 {
+            dev.format_props.push(props)
+        }
+    }
+    (true, dev)
+}
+
+/// vulkan_device_destroy (does not destroy the instance).
+pub fn device_destroy(mut dev: Device) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if dev.dev != 0 {
+        wlood.util.vulkan.VulkanShim.vk_device_destroy(dev.dev)
+        dev.dev = 0
+    }
+    if dev.drm_fd >= 0 {
+        let _c = dev.drm_fd
+        dev.drm_fd = -1
+    }
+}
+
+/// vulkan_format_props_from_drm.
+pub fn format_props_from_drm(dev: Device, drm_format: u32) -> (bool, wlood.render.vulkan.pixel_format.FormatProps) {
+    let empty = wlood.render.vulkan.pixel_format.empty_props(wlood.render.vulkan.pixel_format.VkFormat { drm: 0, vk: 0, vk_srgb: 0 })
+    for p in dev.format_props.view_of() {
+        if p.format.drm == drm_format {
+            return (true, p.clone())
+        }
+    }
+    (false, empty)
+}
+
+test "vulkan: ext_in_list and gated instance/phdev/device creation" {
+    assert ext_in_list(["VK_KHR_surface", "VK_EXT_debug_utils"], "VK_KHR_surface")
+    assert !ext_in_list(["VK_KHR_surface2"], "VK_KHR_surface")
+    provide { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+        let (ok, ini) = instance_create(false)
+        if ok {
+            assert ini.handle != 0
+            let phdevs = enumerate_phdevs(ini, 16)
+            assert phdevs.len() >= 1
+            for p in phdevs.view_of() {
+                assert p.handle != 0
+            }
+            let cpu = find_drm_phdev(ini, -1)
+            let first_phdev = if phdevs.len() > 0 { phdevs[0].handle } else { 0 }
+            let target = if cpu != 0 { cpu } else { first_phdev }
+            let (dok, dev) = device_create(ini, target)
+            if dok {
+                assert dev.dev != 0
+                let d2 = dev
+                device_destroy(mut d2)
+            }
+            instance_destroy(ini)
+        }
+    }
+}

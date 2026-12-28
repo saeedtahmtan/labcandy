@@ -1,0 +1,437 @@
+/// Converted from wlroots `render/vulkan/texture.c`: Vulkan textures
+/// (shm upload via staging spans, dmabuf import with
+/// VK_EXT_image_drm_format_modifier, texture views/descriptor sets,
+/// deferred destruction after the recording command buffer).
+/// Adaptations: textures live in `renderer.textures` (Vec indexed by
+/// the returned idx; C: wl_list + addon on buffers — buffer caching
+/// is by buffer_id here); `last_used_cb` is a command-buffer index;
+/// views are per-texture records referencing pipeline-layout records
+/// by index. No C vtables: kind is the wlr_renderer kind check.
+namespace wlood.render.vulkan.texture
+
+pub struct TextureView {
+    pub layout_idx: i64,
+    pub srgb: bool,
+    pub ds: u64,
+    pub image_view: u64,
+    pub ds_pool_idx: i64,
+}
+
+pub struct VkTexture {
+    pub width: i64,
+    pub height: i64,
+    pub drm_format: u32,
+    pub format: wlood.render.vulkan.pixel_format.VkFormat,
+    pub image: u64,
+    pub memories: Vec<u64>,
+    pub dmabuf_imported: bool,
+    pub owned: bool,
+    pub transitioned: bool,
+    pub has_alpha: bool,
+    pub using_mutable_srgb: bool,
+    pub last_used_cb_idx: i64,
+    pub buffer_id: u64,
+    pub views: Vec<TextureView>,
+    pub dmabuf: wlood.types.buffer.buffer.DmabufAttrs,
+    pub destroyed: bool,
+    pub pending_destroy: bool,
+}
+
+pub fn empty_texture() -> VkTexture {
+    VkTexture {
+        width: 0, height: 0, drm_format: 0,
+        format: wlood.render.vulkan.pixel_format.VkFormat { drm: 0, vk: 0, vk_srgb: 0 },
+        image: 0, memories: std.Vec.new(),
+        dmabuf_imported: false, owned: false, transitioned: false,
+        has_alpha: false, using_mutable_srgb: false,
+        last_used_cb_idx: -1, buffer_id: 0,
+        views: std.Vec.new(), destroyed: false, pending_destroy: false,
+        dmabuf: wlood.types.buffer.buffer.empty_dmabuf(),
+    }
+}
+
+fn set_format(mut tex: VkTexture, fmt: wlood.render.vulkan.pixel_format.VkFormat, has_mutable_srgb: bool) {
+    tex.format = fmt
+    tex.using_mutable_srgb = has_mutable_srgb
+    let (found, _) = wlood.render.pixel_format.get_info(fmt.drm)
+    if found {
+        tex.has_alpha = wlood.render.pixel_format.has_alpha(fmt.drm)
+    } else {
+        tex.has_alpha = wlood.render.pixel_format_table.is_opaque(fmt.drm) == false
+    }
+}
+
+/// write_pixels: upload `rects` of `data` (rows of `stride` bytes,
+/// texture coords) through a staging span, transitioning the image
+/// to SHADER_READ_ONLY_OPTIMAL. Mirrors texture.c write_pixels.
+pub fn write_pixels(mut renderer: wlood.render.vulkan.renderer.Renderer, tex_idx: u64, stride: i64, rects: Vec<wlood.util.region.Rect>, data: Vec<u8>, old_layout: i32, src_stage: u32, src_access: u32) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let tex = renderer.textures[tex_idx]
+    let (found, info) = wlood.render.pixel_format.get_info(tex.drm_format)
+    if !found {
+        return false
+    }
+    if wlood.render.pixel_format.pixels_per_block(info) != 1 {
+        return false
+    }
+    let bpp = info.bytes_per_block
+    let bsize: u64 = 0
+    for r in rects.view_of() {
+        let w = r.x1 - r.x0
+        let h = r.y1 - r.y0
+        if w <= 0 || h <= 0 {
+            continue
+        }
+        let packed = wlood.render.pixel_format.min_stride(info, w)
+        bsize = bsize + (h * packed).to_u64()
+    }
+    if bsize == 0 {
+        return false
+    }
+    let span = wlood.render.vulkan.renderer.get_stage_span(mut renderer, bsize, bpp)
+    if span.buffer_idx < 0 || span.size != bsize {
+        return false
+    }
+    let stage_buf = renderer.stage_buffers[span.buffer_idx.to_u64()].clone()
+    // pack rows into the staging span
+    let packed_data: Vec<u8> = std.Vec.new()
+    let buf_off = span.offset
+    for r in rects.view_of() {
+        let w = r.x1 - r.x0
+        let h = r.y1 - r.y0
+        if w <= 0 || h <= 0 {
+            continue
+        }
+        let packed_stride = wlood.render.pixel_format.min_stride(info, w)
+        let y = 0i64
+        while y < h {
+            let src_off = ((r.y0 + y) * stride + r.x0 * bpp.to_i64()).to_u64()
+            let x = 0i64
+            while x < packed_stride {
+                let at = src_off + x.to_u64()
+                if at >= data.len() {
+                    packed_data.push(0u8)
+                } else {
+                    packed_data.push(data[at])
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        let _keep = buf_off
+        buf_off = buf_off + (h * packed_stride).to_u64()
+    }
+    // One write of the packed block at the span offset (copies are
+    // recorded per-rect below with their packed offsets).
+    if wlood.util.vulkan.VulkanShim.vk_memory_write(renderer.dev.dev, stage_buf.memory, span.offset, packed_data.view_of()) != 0 {
+        return false
+    }
+    let cb = wlood.render.vulkan.renderer.record_stage_cb(mut renderer)
+    if cb == 0 {
+        return false
+    }
+    let cb_idx = renderer.stage_cb_idx
+    let img = renderer.textures[tex_idx].image
+    wlood.util.vulkan.VulkanShim.vk_cmd_change_layout(cb, img, old_layout, wlood.util.vulkan.LAYOUT_TRANSFER_DST_OPTIMAL, src_stage, src_access, wlood.util.vulkan.STAGE_TRANSFER, wlood.util.vulkan.ACCESS_TRANSFER_WRITE)
+    let copy_off = span.offset
+    for r in rects.view_of() {
+        let w = r.x1 - r.x0
+        let h = r.y1 - r.y0
+        if w <= 0 || h <= 0 {
+            continue
+        }
+        let packed_stride = wlood.render.pixel_format.min_stride(info, w)
+        wlood.util.vulkan.VulkanShim.vk_cmd_copy_buffer_to_image(cb, stage_buf.buffer, img, copy_off, r.x0.to_i32(), r.y0.to_i32(), w.to_i32(), h.to_i32(), w.to_i32(), h.to_i32())
+        copy_off = copy_off + (h * packed_stride).to_u64()
+    }
+    wlood.util.vulkan.VulkanShim.vk_cmd_change_layout(cb, img, wlood.util.vulkan.LAYOUT_TRANSFER_DST_OPTIMAL, wlood.util.vulkan.LAYOUT_SHADER_READ_ONLY_OPTIMAL, wlood.util.vulkan.STAGE_TRANSFER, wlood.util.vulkan.ACCESS_TRANSFER_WRITE, wlood.util.vulkan.STAGE_ALL_GRAPHICS, wlood.util.vulkan.ACCESS_SHADER_READ)
+    renderer.textures[tex_idx].last_used_cb_idx = cb_idx
+    true
+}
+
+/// Free all Vulkan handles of a texture (C vulkan_texture_destroy
+/// tail). Does not remove the record from renderer.textures.
+pub fn free_texture_handles(mut renderer: wlood.render.vulkan.renderer.Renderer, tex_idx: u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let tex = renderer.textures[tex_idx].clone()
+    if tex.destroyed {
+        return
+    }
+    let dev = renderer.dev.dev
+    for v in tex.views.view_of() {
+        if v.ds_pool_idx >= 0 && v.ds != 0 {
+            wlood.render.vulkan.renderer.free_ds(mut renderer, v.ds_pool_idx.to_u64(), v.ds, false)
+        }
+        if v.image_view != 0 {
+            wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev, v.image_view)
+        }
+    }
+    renderer.textures[tex_idx].views = std.Vec.new()
+    if tex.image != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, tex.image)
+        renderer.textures[tex_idx].image = 0
+    }
+    for m in tex.memories.view_of() {
+        if m != 0 {
+            wlood.util.vulkan.VulkanShim.vk_free_memory(dev, m)
+        }
+    }
+    renderer.textures[tex_idx].memories = std.Vec.new()
+    renderer.textures[tex_idx].destroyed = true
+    renderer.textures[tex_idx].pending_destroy = false
+    renderer.textures[tex_idx].last_used_cb_idx = -1
+}
+
+/// vulkan_texture_destroy entry: deferred if a command buffer that
+/// recorded use of this texture has not completed yet.
+pub fn destroy_texture(mut renderer: wlood.render.vulkan.renderer.Renderer, tex_idx: u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let tex = renderer.textures[tex_idx]
+    if tex.destroyed || tex.pending_destroy {
+        return
+    }
+    if tex.last_used_cb_idx >= 0 {
+        let cb_idx = tex.last_used_cb_idx.to_u64()
+        renderer.command_buffers[cb_idx].destroy_textures.push(tex_idx)
+        renderer.textures[tex_idx].pending_destroy = true
+        return
+    }
+    free_texture_handles(mut renderer, tex_idx)
+}
+
+/// vulkan_texture_get_or_create_view. Returns (ok, view_idx).
+pub fn get_or_create_view(mut renderer: wlood.render.vulkan.renderer.Renderer, tex_idx: u64, layout_idx: i64, srgb: bool) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let tex = renderer.textures[tex_idx]
+    let vi = 0u64
+    while vi < tex.views.len() {
+        let v = tex.views[vi]
+        if v.layout_idx == layout_idx && v.srgb == srgb {
+            return (true, vi)
+        }
+        vi = vi + 1
+    }
+    if srgb && !tex.using_mutable_srgb {
+        return (false, 0)
+    }
+    let layout = renderer.pipeline_layouts[layout_idx.to_u64()]
+    let fmt = if srgb { tex.format.vk_srgb } else { tex.format.vk }
+    let alpha_one = if tex.has_alpha || wlood.render.vulkan.pixel_format.is_ycbcr(tex.format) { 0 } else { 1 }
+    let conversion = if wlood.render.vulkan.pixel_format.is_ycbcr(tex.format) { layout.conversion } else { 0 }
+    let view = wlood.util.vulkan.VulkanShim.vk_create_image_view(renderer.dev.dev, tex.image, fmt, 0, alpha_one, conversion)
+    if view == 0 {
+        return (false, 0)
+    }
+    let (ok_ds, ds, pool_idx) = wlood.render.vulkan.renderer.alloc_texture_ds(mut renderer, layout.ds_layout)
+    if !ok_ds {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(renderer.dev.dev, view)
+        return (false, 0)
+    }
+    wlood.util.vulkan.VulkanShim.vk_update_ds_image(renderer.dev.dev, ds, view, wlood.util.vulkan.LAYOUT_SHADER_READ_ONLY_OPTIMAL, wlood.util.vulkan.DESC_COMBINED_IMAGE_SAMPLER)
+    renderer.textures[tex_idx].views.push(TextureView { layout_idx, srgb, ds, image_view: view, ds_pool_idx: pool_idx.to_i64() })
+    (true, renderer.textures[tex_idx].views.len() - 1)
+}
+
+/// vulkan_import_dmabuf: validates against format props, imports via
+/// the shim. Returns (ok, image, memories, mutable_srgb).
+pub fn import_dmabuf(renderer: wlood.render.vulkan.renderer.Renderer, attrs: wlood.types.buffer.buffer.DmabufAttrs, for_render: bool) -> (bool, u64, Vec<u64>, bool) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let none: Vec<u64> = std.Vec.new()
+    let (found, fmt) = wlood.render.vulkan.vulkan.format_props_from_drm(renderer.dev, attrs.format)
+    if !found {
+        return (false, 0, none, false)
+    }
+    let (mfound, modp) = wlood.render.vulkan.pixel_format.find_modifier(fmt, attrs.modifier, for_render)
+    if !mfound {
+        return (false, 0, none, false)
+    }
+    if attrs.width.to_u64() > modp.max_w || attrs.height.to_u64() > modp.max_h {
+        return (false, 0, none, false)
+    }
+    if modp.plane_count != attrs.planes.len().to_u32() {
+        return (false, 0, none, false)
+    }
+    let fds: Vec<i32> = std.Vec.new()
+    let offs: Vec<u64> = std.Vec.new()
+    let strides: Vec<u64> = std.Vec.new()
+    for p in attrs.planes.view_of() {
+        fds.push(p.fd)
+        offs.push(p.offset)
+        strides.push(p.stride)
+    }
+    let mems: Vec<u64> = wlood.util.vulkan.filled_u64(4)
+    let info: Vec<u64> = wlood.util.vulkan.filled_u64(1)
+    let image = wlood.util.vulkan.VulkanShim.vk_import_dmabuf(renderer.dev.dev, fmt.format.vk, attrs.modifier, attrs.width.to_i32(), attrs.height.to_i32(), if for_render { 1 } else { 0 }, if modp.has_mutable_srgb { 1 } else { 0 }, fmt.format.vk_srgb, fds.view_of(), offs.view_of(), strides.view_of(), mut mems.view_of_mut(), mut info.view_of_mut(), fds.len().to_i32())
+    if image == 0 {
+        return (false, 0, none, false)
+    }
+    let out_mems: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < info[0] {
+        out_mems.push(mems[i])
+        i = i + 1
+    }
+    (true, image, out_mems, modp.has_mutable_srgb)
+}
+
+/// vulkan_texture_from_dmabuf.
+pub fn texture_from_dmabuf(mut renderer: wlood.render.vulkan.renderer.Renderer, attrs: wlood.types.buffer.buffer.DmabufAttrs) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let (found, fmtprops) = wlood.render.vulkan.vulkan.format_props_from_drm(renderer.dev, attrs.format)
+    if !found {
+        return (false, 0)
+    }
+    let (ok, image, memories, mutable) = import_dmabuf(renderer, attrs, false)
+    if !ok {
+        return (false, 0)
+    }
+    let tex = empty_texture()
+    tex.width = attrs.width
+    tex.height = attrs.height
+    tex.drm_format = attrs.format
+    tex.image = image
+    tex.memories = memories
+    tex.dmabuf_imported = true
+    tex.owned = true
+    tex.dmabuf = wlood.types.buffer.buffer.clone_dmabuf(attrs)
+    set_format(mut tex, fmtprops.format, mutable)
+    renderer.textures.push(tex)
+    (true, renderer.textures.len() - 1)
+}
+
+/// vulkan_texture_from_pixels.
+pub fn texture_from_pixels(mut renderer: wlood.render.vulkan.renderer.Renderer, drm_fmt: u32, stride: i64, width: i64, height: i64, data: Vec<u8>) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let (found, fmt) = wlood.render.vulkan.vulkan.format_props_from_drm(renderer.dev, drm_fmt)
+    if !found || wlood.render.vulkan.pixel_format.is_ycbcr(fmt.format) {
+        return (false, 0)
+    }
+    if !fmt.shm_supported {
+        return (false, 0)
+    }
+    if width.to_u64() > fmt.shm_max_w || height.to_u64() > fmt.shm_max_h {
+        return (false, 0)
+    }
+    let dev = renderer.dev.dev
+    let image = wlood.util.vulkan.VulkanShim.vk_create_image(dev, fmt.format.vk, width.to_u32(), height.to_u32(), wlood.render.vulkan.pixel_format.SHM_TEX_USAGE, wlood.util.vulkan.IMAGE_TILING_OPTIMAL, if fmt.shm_has_mutable_srgb { 1 } else { 0 }, fmt.format.vk_srgb, 0, 0)
+    if image == 0 {
+        return (false, 0)
+    }
+    let alloc: Vec<u64> = wlood.util.vulkan.filled_u64(2)
+    if wlood.util.vulkan.VulkanShim.vk_image_alloc(dev, image, wlood.util.vulkan.MEM_DEVICE_LOCAL, mut alloc.view_of_mut()) != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, image)
+        return (false, 0)
+    }
+    if wlood.util.vulkan.VulkanShim.vk_bind_image_memory(dev, image, alloc[0]) != 0 {
+        wlood.util.vulkan.VulkanShim.vk_free_memory(dev, alloc[0])
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, image)
+        return (false, 0)
+    }
+    let tex = empty_texture()
+    tex.width = width
+    tex.height = height
+    tex.drm_format = drm_fmt
+    tex.image = image
+    tex.memories.push(alloc[0])
+    set_format(mut tex, fmt.format, fmt.shm_has_mutable_srgb)
+    renderer.textures.push(tex)
+    let idx = renderer.textures.len() - 1
+    let rects: Vec<wlood.util.region.Rect> = std.Vec.new()
+    rects.push(wlood.util.region.Rect { x0: 0, y0: 0, x1: width, y1: height })
+    if !write_pixels(mut renderer, idx, stride, rects, data, wlood.util.vulkan.LAYOUT_UNDEFINED, wlood.util.vulkan.STAGE_TOP_OF_PIPE, 0) {
+        free_texture_handles(mut renderer, idx)
+        return (false, 0)
+    }
+    (true, idx)
+}
+
+/// vulkan_texture_update_from_buffer (damage region upload).
+pub fn update_from_buffer(mut renderer: wlood.render.vulkan.renderer.Renderer, tex_idx: u64, mut buffer: wlood.types.buffer.buffer.Buffer, damage: Vec<wlood.util.region.Rect>) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let (ok, fmt, stride) = wlood.types.buffer.buffer.begin_data_ptr_access(mut buffer, wlood.types.buffer.buffer.DATA_PTR_ACCESS_READ)
+    if !ok {
+        return false
+    }
+    let tex = renderer.textures[tex_idx]
+    let result = false
+    if fmt == tex.drm_format {
+        let data = buffer.data.clone()
+        result = write_pixels(mut renderer, tex_idx, stride, damage, data, wlood.util.vulkan.LAYOUT_SHADER_READ_ONLY_OPTIMAL, wlood.util.vulkan.STAGE_FRAGMENT_SHADER, wlood.util.vulkan.ACCESS_SHADER_READ)
+    }
+    wlood.types.buffer.buffer.end_data_ptr_access(mut buffer)
+    result
+}
+
+/// vulkan_texture_read_pixels.
+pub fn read_pixels(mut renderer: wlood.render.vulkan.renderer.Renderer, tex_idx: u64, src: wlood.util.box.Box, dst_fmt: u32, dst_stride: i64, mut dst: Vec<u8>, dst_x: i64, dst_y: i64, wait_timeline_id: u64, wait_point: u64, has_wait: bool) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena, wlood.util.drm.DrmShim, std.os.Libc } {
+    let tex = renderer.textures[tex_idx]
+    let b = wlood.render.wlr_texture.get_src_box(wlood.render.wlr_texture.Texture { kind: wlood.render.wlr_texture.ImplKind.Vulkan, width: tex.width, height: tex.height, drm_format: tex.drm_format, pixels: std.Vec.new(), stride_bytes: 0 }, src)
+    wlood.render.vulkan.renderer.read_pixels(mut renderer, tex.format.vk, tex.image, dst_fmt, dst_stride.to_u32(), b.width.to_u32(), b.height.to_u32(), b.x.to_u32(), b.y.to_u32(), dst_x.to_u32(), dst_y.to_u32(), mut dst, wait_timeline_id, wait_point, has_wait)
+}
+
+/// vulkan_texture_preferred_read_format.
+pub fn preferred_read_format(tex: VkTexture) -> u32 {
+    tex.drm_format
+}
+
+/// wlr_vk_texture_has_alpha.
+pub fn has_alpha(tex: VkTexture) -> bool {
+    tex.has_alpha
+}
+
+/// wlr_vk_texture_get_image_attribs: (image, vk_format, layout).
+pub fn image_attribs(tex: VkTexture) -> (u64, i32, i32) {
+    let layout = if tex.transitioned { wlood.util.vulkan.LAYOUT_SHADER_READ_ONLY_OPTIMAL } else { wlood.util.vulkan.LAYOUT_GENERAL }
+    (tex.image, tex.format.vk, layout)
+}
+
+/// vulkan_texture_from_buffer: dmabuf (cached by buffer_id) or data-ptr.
+pub fn texture_from_buffer(mut renderer: wlood.render.vulkan.renderer.Renderer, mut buffer: wlood.types.buffer.buffer.Buffer) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let (has_dmabuf, attrs) = wlood.types.buffer.buffer.get_dmabuf(buffer)
+    if has_dmabuf {
+        let i = 0u64
+        while i < renderer.textures.len() {
+            let t = renderer.textures[i]
+            if t.buffer_id == buffer.id && !t.destroyed && t.dmabuf_imported {
+                wlood.types.buffer.buffer.lock(mut buffer)
+                return (true, i)
+            }
+            i = i + 1
+        }
+        let (ok, idx) = texture_from_dmabuf(mut renderer, attrs)
+        if ok {
+            renderer.textures[idx].buffer_id = buffer.id
+            wlood.types.buffer.buffer.lock(mut buffer)
+        }
+        return (ok, idx)
+    }
+    let (ok2, fmt, stride) = wlood.types.buffer.buffer.begin_data_ptr_access(mut buffer, wlood.types.buffer.buffer.DATA_PTR_ACCESS_READ)
+    if !ok2 {
+        return (false, 0)
+    }
+    let data = buffer.data.clone()
+    let w = buffer.width
+    let h = buffer.height
+    wlood.types.buffer.buffer.end_data_ptr_access(mut buffer)
+    texture_from_pixels(mut renderer, fmt, stride, w, h, data)
+}
+
+test "vulkan texture: gated creation from pixels and readback" {
+    provide { wlood.util.vulkan.VulkanShim, std.mem.Arena, wlood.util.drm.DrmShim, std.os.Libc } {
+        let (ok, ini) = wlood.render.vulkan.vulkan.instance_create(false)
+        if ok {
+            let phdev = wlood.render.vulkan.vulkan.find_drm_phdev(ini, -1)
+            if phdev != 0 {
+                let (dok, dev) = wlood.render.vulkan.vulkan.device_create(ini, phdev)
+                if dok {
+                    let (rk_ok, renderer) = wlood.render.vulkan.renderer.create_for_device(move dev)
+                    assert rk_ok
+                    let data: Vec<u8> = wlood.util.mem.filled_vec(64, 0x80u8)
+                    let (tok, tidx) = texture_from_pixels(mut renderer, wlood.render.drm_fourcc.ARGB8888, 16, 4, 4, data)
+                    if tok {
+                        assert preferred_read_format(renderer.textures[tidx]) == wlood.render.drm_fourcc.ARGB8888
+                        let dst: Vec<u8> = wlood.util.mem.filled_vec(64, 0u8)
+                        let rok = read_pixels(mut renderer, tidx, wlood.util.box.empty_box(), wlood.render.drm_fourcc.ARGB8888, 16, mut dst, 0, 0, 0, 0, false)
+                        assert rok
+                        assert dst[0] == 0x80
+                        destroy_texture(mut renderer, tidx)
+                    }
+                    wlood.render.vulkan.renderer.destroy_renderer(mut renderer)
+                }
+            }
+            // destroy_renderer destroyed the instance (C vulkan_destroy)
+        }
+    }
+}

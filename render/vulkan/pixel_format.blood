@@ -1,0 +1,267 @@
+/// Converted from wlroots `render/vulkan/pixel_format.c`: the DRM ->
+/// Vulkan format mapping table and per-device format/modifier
+/// property queries (shm support, dmabuf render/texture modifiers)
+/// through the VulkanShim format-query primitives.
+/// Adaptations: C's `struct wlr_vk_format` array becomes
+/// `format_list()` returning a Vec; modifier prop arrays become
+/// Vec<ModProps>; the dmabuf format sets are passed in as mut params
+/// (C writes into dev->dmabuf_*_formats directly).
+namespace wlood.render.vulkan.pixel_format
+
+pub const RENDER_USAGE: u32 = wlood.util.vulkan.IMAGE_USAGE_COLOR_ATTACHMENT
+pub const SHM_TEX_USAGE: u32 = wlood.util.vulkan.IMAGE_USAGE_SAMPLED | wlood.util.vulkan.IMAGE_USAGE_TRANSFER_DST | wlood.util.vulkan.IMAGE_USAGE_TRANSFER_SRC
+pub const DMA_TEX_USAGE: u32 = wlood.util.vulkan.IMAGE_USAGE_SAMPLED | wlood.util.vulkan.IMAGE_USAGE_TRANSFER_SRC
+
+pub const RENDER_FEATURES: u64 = wlood.util.vulkan.FORMAT_FEATURE_COLOR_ATTACHMENT | wlood.util.vulkan.FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND
+pub const SHM_TEX_FEATURES: u64 = wlood.util.vulkan.FORMAT_FEATURE_TRANSFER_SRC | wlood.util.vulkan.FORMAT_FEATURE_TRANSFER_DST | wlood.util.vulkan.FORMAT_FEATURE_SAMPLED_IMAGE | wlood.util.vulkan.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR
+pub const DMA_TEX_FEATURES: u64 = wlood.util.vulkan.FORMAT_FEATURE_SAMPLED_IMAGE | wlood.util.vulkan.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR
+pub const YCBCR_TEX_FEATURES: u64 = wlood.util.vulkan.FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER | wlood.util.vulkan.FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES
+
+@derive(Copy)
+pub struct VkFormat {
+    pub drm: u32,
+    pub vk: i32,
+    pub vk_srgb: i32,
+}
+
+@derive(Copy)
+pub struct ModProps {
+    pub modifier: u64,
+    pub tiling_features: u64,
+    pub plane_count: u32,
+    pub max_w: u64,
+    pub max_h: u64,
+    pub has_mutable_srgb: bool,
+}
+
+pub struct FormatProps {
+    pub format: VkFormat,
+    pub shm_supported: bool,
+    pub shm_max_w: u64,
+    pub shm_max_h: u64,
+    pub shm_features: u64,
+    pub shm_has_mutable_srgb: bool,
+    pub render_mods: Vec<ModProps>,
+    pub texture_mods: Vec<ModProps>,
+}
+
+pub fn empty_props(fmt: VkFormat) -> FormatProps {
+    FormatProps { format: fmt, shm_supported: false, shm_max_w: 0, shm_max_h: 0, shm_features: 0, shm_has_mutable_srgb: false, render_mods: std.Vec.new(), texture_mods: std.Vec.new() }
+}
+
+/// The static `formats[]` table from pixel_format.c (little-endian).
+pub fn format_list() -> Vec<VkFormat> {
+    let out: Vec<VkFormat> = std.Vec.new()
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.R8, vk: 9, vk_srgb: 15 }) // VK_FORMAT_R8_UNORM / VK_FORMAT_R8_SRGB
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.R16F, vk: 76, vk_srgb: 0 }) // VK_FORMAT_R16_SFLOAT
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.R32F, vk: 100, vk_srgb: 0 }) // VK_FORMAT_R32_SFLOAT
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.GR88, vk: 16, vk_srgb: 22 }) // VK_FORMAT_R8G8_UNORM / VK_FORMAT_R8G8_SRGB
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.GR1616F, vk: 83, vk_srgb: 0 }) // VK_FORMAT_R16G16_SFLOAT
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.GR3232F, vk: 103, vk_srgb: 0 }) // VK_FORMAT_R32G32_SFLOAT
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.RGB888, vk: 30, vk_srgb: 36 }) // VK_FORMAT_B8G8R8_UNORM / VK_FORMAT_B8G8R8_SRGB
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.BGR888, vk: 23, vk_srgb: 29 }) // VK_FORMAT_R8G8B8_UNORM / VK_FORMAT_R8G8B8_SRGB
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.XRGB8888, vk: 44, vk_srgb: 50 }) // VK_FORMAT_B8G8R8A8_UNORM / VK_FORMAT_B8G8R8A8_SRGB
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.XBGR8888, vk: 37, vk_srgb: 43 }) // VK_FORMAT_R8G8B8A8_UNORM / VK_FORMAT_R8G8B8A8_SRGB
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.ARGB8888, vk: 44, vk_srgb: 0 }) // VK_FORMAT_B8G8R8A8_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.ABGR8888, vk: 37, vk_srgb: 0 }) // VK_FORMAT_R8G8B8A8_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.RGBA4444, vk: 2, vk_srgb: 0 }) // VK_FORMAT_R4G4B4A4_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.RGBX4444, vk: 2, vk_srgb: 0 }) // VK_FORMAT_R4G4B4A4_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.BGRA4444, vk: 3, vk_srgb: 0 }) // VK_FORMAT_B4G4R4A4_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.BGRX4444, vk: 3, vk_srgb: 0 }) // VK_FORMAT_B4G4R4A4_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.RGB565, vk: 4, vk_srgb: 0 }) // VK_FORMAT_R5G6B5_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.BGR565, vk: 5, vk_srgb: 0 }) // VK_FORMAT_B5G6R5_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.RGBA5551, vk: 6, vk_srgb: 0 }) // VK_FORMAT_R5G5B5A1_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.RGBX5551, vk: 6, vk_srgb: 0 }) // VK_FORMAT_R5G5B5A1_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.BGRA5551, vk: 7, vk_srgb: 0 }) // VK_FORMAT_B5G5R5A1_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.BGRX5551, vk: 7, vk_srgb: 0 }) // VK_FORMAT_B5G5R5A1_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.ARGB1555, vk: 8, vk_srgb: 0 }) // VK_FORMAT_A1R5G5B5_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.XRGB1555, vk: 8, vk_srgb: 0 }) // VK_FORMAT_A1R5G5B5_UNORM_PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.ARGB2101010, vk: 58, vk_srgb: 0 }) // VK_FORMAT_A2R10G10B10_UNORM_PACK32
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.XRGB2101010, vk: 58, vk_srgb: 0 }) // VK_FORMAT_A2R10G10B10_UNORM_PACK32
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.ABGR2101010, vk: 64, vk_srgb: 0 }) // VK_FORMAT_A2B10G10R10_UNORM_PACK32
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.XBGR2101010, vk: 64, vk_srgb: 0 }) // VK_FORMAT_A2B10G10R10_UNORM_PACK32
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.BGR161616, vk: 84, vk_srgb: 0 }) // VK_FORMAT_R16G16B16_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.BGR161616F, vk: 90, vk_srgb: 0 }) // VK_FORMAT_R16G16B16_SFLOAT
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.ABGR16161616, vk: 91, vk_srgb: 0 }) // VK_FORMAT_R16G16B16A16_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.XBGR16161616, vk: 91, vk_srgb: 0 }) // VK_FORMAT_R16G16B16A16_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.ABGR16161616F, vk: 97, vk_srgb: 0 }) // VK_FORMAT_R16G16B16A16_SFLOAT
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.XBGR16161616F, vk: 97, vk_srgb: 0 }) // VK_FORMAT_R16G16B16A16_SFLOAT
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.BGR323232F, vk: 106, vk_srgb: 0 }) // VK_FORMAT_R32G32B32_SFLOAT
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.ABGR32323232F, vk: 109, vk_srgb: 0 }) // VK_FORMAT_R32G32B32A32_SFLOAT
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.UYVY, vk: 1000156001, vk_srgb: 0 }) // VK_FORMAT_B8G8R8G8_422_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.YUYV, vk: 1000156000, vk_srgb: 0 }) // VK_FORMAT_G8B8G8R8_422_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.NV12, vk: 1000156003, vk_srgb: 0 }) // VK_FORMAT_G8_B8R8_2PLANE_420_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.NV16, vk: 1000156005, vk_srgb: 0 }) // VK_FORMAT_G8_B8R8_2PLANE_422_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.YUV420, vk: 1000156002, vk_srgb: 0 }) // VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.YUV422, vk: 1000156004, vk_srgb: 0 }) // VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.YUV444, vk: 1000156006, vk_srgb: 0 }) // VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.P010, vk: 1000156013, vk_srgb: 0 }) // VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.P210, vk: 1000156015, vk_srgb: 0 }) // VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.P012, vk: 1000156023, vk_srgb: 0 }) // VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.P016, vk: 1000156030, vk_srgb: 0 }) // VK_FORMAT_G16_B16R16_2PLANE_420_UNORM
+    out.push(VkFormat { drm: wlood.render.drm_fourcc.Q410, vk: 1000156016, vk_srgb: 0 }) // VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16
+    out
+}
+
+/// vulkan_get_format_from_drm.
+pub fn get_format_from_drm(drm: u32) -> (bool, VkFormat) {
+    for f in format_list().view_of() {
+        if f.drm == drm {
+            return (true, f)
+        }
+    }
+    (false, VkFormat { drm: 0, vk: 0, vk_srgb: 0 })
+}
+
+/// vulkan_format_is_ycbcr: pixel_format_is_ycbcr(drm).
+pub fn is_ycbcr_drm(drm: u32) -> bool {
+    wlood.render.pixel_format_table.is_ycbcr(drm)
+}
+
+pub fn is_ycbcr(fmt: VkFormat) -> bool {
+    is_ycbcr_drm(fmt.drm)
+}
+
+fn filled_u32(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < n { v.push(0u32); i = i + 1 }
+    v
+}
+
+/// query_modifier_usage_support for one usage (srgb variant first,
+/// then plain, exactly like C).
+fn query_modifier_usage(dev: u64, fmt: VkFormat, usage: u32, modifier: u64, tiling_features: u64, plane_count: u32) -> (bool, ModProps) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let empty = ModProps { modifier, tiling_features, plane_count, max_w: 0, max_h: 0, has_mutable_srgb: false }
+    let out: Vec<u64> = wlood.util.vulkan.filled_u64(3)
+    let rc = wlood.util.vulkan.VulkanShim.vk_query_modifier(dev, fmt.vk, fmt.vk_srgb, usage, modifier, mut out.view_of_mut())
+    if rc == 0 && out[0] != 0 {
+        return (true, ModProps { modifier, tiling_features, plane_count, max_w: out[1], max_h: out[2], has_mutable_srgb: fmt.vk_srgb != 0 })
+    }
+    if fmt.vk_srgb != 0 {
+        let out2: Vec<u64> = wlood.util.vulkan.filled_u64(3)
+        let rc2 = wlood.util.vulkan.VulkanShim.vk_query_modifier(dev, fmt.vk, 0, usage, modifier, mut out2.view_of_mut())
+        if rc2 == 0 && out2[0] != 0 {
+            return (true, ModProps { modifier, tiling_features, plane_count, max_w: out2[1], max_h: out2[2], has_mutable_srgb: false })
+        }
+    }
+    (false, empty)
+}
+
+/// vulkan_format_props_query: fills props and adds supported
+/// (format, modifier) pairs to the dmabuf sets (LINEAR to the shm
+/// set via the returned shm_supported flag handled by the caller).
+pub fn query_format_props(dev: u64, fmt: VkFormat, sampler_ycbcr: bool, mut dmabuf_render: wlood.render.drm_format_set.DrmFormatSet, mut dmabuf_texture: wlood.render.drm_format_set.DrmFormatSet, mut shm_texture: wlood.render.drm_format_set.DrmFormatSet) -> FormatProps needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let props = empty_props(fmt)
+    if is_ycbcr(fmt) && !sampler_ycbcr {
+        return props
+    }
+    let feats: Vec<u64> = wlood.util.vulkan.filled_u64(4)
+    if wlood.util.vulkan.VulkanShim.vk_format_features(dev, fmt.vk, mut feats.view_of_mut()) != 0 {
+        return props
+    }
+    let optimal = feats[0]
+    let mod_count = feats[3]
+    // shm texture support (query_shm_support)
+    let (found_info, _) = wlood.render.pixel_format.get_info(fmt.drm)
+    if (optimal & SHM_TEX_FEATURES) == SHM_TEX_FEATURES && !is_ycbcr(fmt) && found_info {
+        let out: Vec<u64> = wlood.util.vulkan.filled_u64(3)
+        let rc = wlood.util.vulkan.VulkanShim.vk_query_shm(dev, fmt.vk, fmt.vk_srgb, mut out.view_of_mut())
+        let ok = rc == 0 && out[0] != 0
+        let mutable = fmt.vk_srgb != 0
+        let max_w = out[1]
+        let max_h = out[2]
+        if !ok && fmt.vk_srgb != 0 {
+            let out2: Vec<u64> = wlood.util.vulkan.filled_u64(3)
+            let rc2 = wlood.util.vulkan.VulkanShim.vk_query_shm(dev, fmt.vk, 0, mut out2.view_of_mut())
+            if rc2 == 0 && out2[0] != 0 {
+                ok = true
+                mutable = false
+                max_w = out2[1]
+                max_h = out2[2]
+            }
+        }
+        if ok {
+            props.shm_supported = true
+            props.shm_max_w = max_w
+            props.shm_max_h = max_h
+            props.shm_features = optimal
+            props.shm_has_mutable_srgb = mutable
+            wlood.render.drm_format_set.set_add(mut shm_texture, fmt.drm, wlood.render.wlr_renderer.FORMAT_MOD_LINEAR)
+        }
+    }
+    // dmabuf modifier support (query_modifier_support)
+    if mod_count > 0 {
+        let cap = 512i32
+        let mods: Vec<u64> = wlood.util.vulkan.filled_u64(cap.to_u64())
+        let mfeats: Vec<u64> = wlood.util.vulkan.filled_u64(cap.to_u64())
+        let planes: Vec<u32> = filled_u32(cap.to_u64())
+        let n = wlood.util.vulkan.VulkanShim.vk_drm_modifiers(dev, fmt.vk, mut mods.view_of_mut(), mut mfeats.view_of_mut(), mut planes.view_of_mut(), cap)
+        if n > 0 {
+            let count = if n > cap { cap } else { n }
+            let i = 0i32
+            while i < count {
+                let modifier = mods[i.to_u64()]
+                let tfeats = mfeats[i.to_u64()]
+                let pcount = planes[i.to_u64()]
+                // render usage
+                if (tfeats & RENDER_FEATURES) == RENDER_FEATURES && !is_ycbcr(fmt) {
+                    let (ok, mp) = query_modifier_usage(dev, fmt, RENDER_USAGE, modifier, tfeats, pcount)
+                    if ok {
+                        props.render_mods.push(mp)
+                        wlood.render.drm_format_set.set_add(mut dmabuf_render, fmt.drm, modifier)
+                    }
+                }
+                // texture usage
+                let need = DMA_TEX_FEATURES
+                if is_ycbcr(fmt) {
+                    need = need | YCBCR_TEX_FEATURES
+                }
+                if (tfeats & need) == need {
+                    let (ok2, mp2) = query_modifier_usage(dev, fmt, DMA_TEX_USAGE, modifier, tfeats, pcount)
+                    if ok2 {
+                        props.texture_mods.push(mp2)
+                        wlood.render.drm_format_set.set_add(mut dmabuf_texture, fmt.drm, modifier)
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+    props
+}
+
+/// vulkan_format_props_find_modifier.
+pub fn find_modifier(props: FormatProps, modifier: u64, render: bool) -> (bool, ModProps) {
+    let empty = ModProps { modifier: 0, tiling_features: 0, plane_count: 0, max_w: 0, max_h: 0, has_mutable_srgb: false }
+    if render {
+        for m in props.render_mods.view_of() {
+            if m.modifier == modifier {
+                return (true, m)
+            }
+        }
+    } else {
+        for m in props.texture_mods.view_of() {
+            if m.modifier == modifier {
+                return (true, m)
+            }
+        }
+    }
+    (false, empty)
+}
+
+test "vulkan pixel_format: table mappings and ycbcr predicate" {
+    let list = format_list()
+    assert list.len() > 30
+    let (ok, f) = get_format_from_drm(wlood.render.drm_fourcc.XRGB8888)
+    assert ok && f.vk != 0 && f.vk_srgb != 0
+    let (ok2, _) = get_format_from_drm(wlood.render.drm_fourcc.ARGB8888)
+    assert ok2
+    let (bad, _) = get_format_from_drm(0xdeadbeef)
+    assert !bad
+    assert is_ycbcr_drm(wlood.render.drm_fourcc.NV12)
+    assert !is_ycbcr_drm(wlood.render.drm_fourcc.XRGB8888)
+    let p = empty_props(f)
+    let (found, _) = find_modifier(p, 0x1234, true)
+    assert !found
+}

@@ -1,0 +1,795 @@
+/// Converted from wlroots `backend/x11/backend.c` (+ the shared
+/// `include/backend/x11.h` state structs):
+/// formatting table (drm/depth/bpp), extension probing
+/// (DRI3/SHM/Present/XFIXES/XInput with wlroots' required
+/// versions), screen/depth/visual pick, colormap + transparent
+/// cursor creation, format-set queries, DRI3 drm-fd query with
+/// render-node fixup (in the shim), backend start (keyboard
+/// new_input + requested outputs), destroy, and the X event
+/// dispatch loop (Expose/ConfigureNotify/ClientMessage/
+/// GE-generic/Error) over `xcb_poll_for_event` records.
+///
+/// Adaptations (no C pointers/wl_signal/wl_list in Blood):
+/// - `struct wlr_x11_backend` / `wlr_x11_output` (the shared
+///   x11.h header) become the explicit `X11Backend` /
+///   `X11Output` records here; `wl_list` outputs/buffers/
+///   touchpoints become Vec fields, located by window id /
+///   pixmap / x11 touch id by linear scan (C list walk).
+/// - `wl_event_loop_add_fd` on the xcb fd becomes caller-side
+///   polling of `fd` (util.eventloop.poll_all) plus
+///   `poll_events`, which drains `poll_event` records exactly
+///   like `x11_event`'s while loop; an X connection error
+///   destroys the backend as in C.
+/// - signals (`new_input`, `new_output`, output destroy) become
+///   returned event records (`BackendEvent`, `StartRecord`).
+/// - DRI3/SHM/Present/... wire calls go through the
+///   `wlood.util.x11.X11Shim` extern service (native/x11shim.c,
+///   dlopen libxcb); extension-version checks keep C semantics,
+///   including SHM's `major>=1 || minor>=2` test.
+/// - `xcb_errors` name lookup has no portable equivalent here:
+///   errors surface as raw (opcode, code, sequence, value).
+/// - wlroots never sets a keymap in backend.c itself; here we
+///   try the xkbcommon-x11 dump via the shim and fall back to
+///   the default evdev/us keymap (util.xkb), recording which
+///   source won in `keymap_source` ("x11"/"default"/"none").
+namespace wlood.backend.x11.backend
+
+pub const MOD_INVALID: u64 = wlood.render.wlr_renderer.FORMAT_MOD_INVALID
+
+@derive(Copy)
+pub struct X11Format {
+    pub drm: u32,
+    pub depth: i64,
+    pub bpp: i64,
+}
+
+/// `formats[]` in backend.c (dri2_format_for_depth table).
+pub fn format_from_depth(depth: i64) -> (bool, X11Format) {
+    if depth == 24 {
+        return (true, X11Format { drm: wlood.render.drm_fourcc.XRGB8888, depth: 24, bpp: 32 })
+    }
+    if depth == 32 {
+        return (true, X11Format { drm: wlood.render.drm_fourcc.ARGB8888, depth: 32, bpp: 32 })
+    }
+    (false, X11Format { drm: 0, depth: 0, bpp: 0 })
+}
+
+@derive(Copy)
+pub struct Touchpoint {
+    pub x11_id: u32,
+    pub wayland_id: i64,
+}
+
+/// `struct wlr_x11_buffer`: a locked wlr_buffer + its pixmap.
+pub struct X11BufferRec {
+    pub pixmap: u32,
+    pub buffer: wlood.types.buffer.buffer.Buffer,
+    pub n_busy: u64,
+}
+
+/// `struct wlr_x11_output` (x11.h).
+pub struct X11Output {
+    pub output: wlood.types.output.output.Output,
+    pub win: u32,
+    pub present_event_id: u32,
+    pub win_width: i64,
+    pub win_height: i64,
+    pub exposed: wlood.util.region.Region,
+    pub last_msc: u64,
+    pub cursor_pic: u32,
+    pub has_cursor_pic: bool,
+    pub cursor_hotx: i64,
+    pub cursor_hoty: i64,
+    pub buffers: Vec<X11BufferRec>,
+    pub touchpoints: Vec<Touchpoint>,
+    pub pointer: wlood.types.wlr_pointer.Pointer,
+    pub touch: wlood.types.wlr_touch.Touch,
+    pub destroyed: bool,
+    pub title: str,
+}
+
+/// `struct wlr_x11_backend` (x11.h) + the core Backend.
+pub struct X11Backend {
+    pub core: wlood.backend.backend.Backend,
+    pub conn: u64,
+    pub fd: i32,
+    pub root: u32,
+    pub screen_width: i64,
+    pub screen_height: i64,
+    pub vendor: str,
+    pub proto_major: i64,
+    pub proto_minor: i64,
+    pub depth: i64,
+    pub visual: u32,
+    pub colormap: u32,
+    pub transparent_cursor: u32,
+    pub argb32: u32,
+    pub wm_protocols: u32,
+    pub wm_delete_window: u32,
+    pub net_wm_name: u32,
+    pub utf8_string: u32,
+    pub variable_refresh: u32,
+    pub have_shm: bool,
+    pub have_dri3: bool,
+    pub dri3_major: i64,
+    pub dri3_minor: i64,
+    pub present_opcode: i64,
+    pub xinput_opcode: i64,
+    pub x11_format: X11Format,
+    pub requested_outputs: i64,
+    pub outputs: Vec<X11Output>,
+    pub keyboard: wlood.types.wlr_keyboard.Keyboard,
+    pub dri3_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub shm_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub primary_dri3_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub primary_shm_formats: wlood.render.drm_format_set.DrmFormatSet,
+    pub last_time_ms: u32,
+    pub next_device_id: u64,
+    pub keymap_source: str,
+    pub last_released_keys: u64,
+}
+
+fn empty_output() -> X11Output {
+    X11Output {
+        output: wlood.types.output.output.new_output(""),
+        win: 0, present_event_id: 0, win_width: 0, win_height: 0,
+        exposed: wlood.util.region.new_region(), last_msc: 0,
+        cursor_pic: 0, has_cursor_pic: false, cursor_hotx: 0, cursor_hoty: 0,
+        buffers: std.Vec.new(), touchpoints: std.Vec.new(),
+        pointer: wlood.types.wlr_pointer.init_pointer(0, 0, ""),
+        touch: wlood.types.wlr_touch.init_touch(0, 0, ""),
+        destroyed: false, title: "".clone(),
+    }
+}
+
+/// Disconnected state (also the clean-failure result of create).
+pub fn new_disconnected() -> X11Backend {
+    X11Backend {
+        core: wlood.backend.backend.init_backend(wlood.backend.backend.BackendKind.X11, 0, false),
+        conn: 0, fd: -1, root: 0, screen_width: 0, screen_height: 0,
+        vendor: "".clone(), proto_major: 0, proto_minor: 0,
+        depth: 0, visual: 0, colormap: 0, transparent_cursor: 0, argb32: 0,
+        wm_protocols: 0, wm_delete_window: 0, net_wm_name: 0, utf8_string: 0,
+        variable_refresh: 0, have_shm: false, have_dri3: false,
+        dri3_major: 0, dri3_minor: 0, present_opcode: -1, xinput_opcode: -1,
+        x11_format: X11Format { drm: 0, depth: 0, bpp: 0 },
+        requested_outputs: 0, outputs: std.Vec.new(),
+        keyboard: wlood.types.wlr_keyboard.init_keyboard(1, "x11-keyboard"),
+        dri3_formats: wlood.render.drm_format_set.new_set(),
+        shm_formats: wlood.render.drm_format_set.new_set(),
+        primary_dri3_formats: wlood.render.drm_format_set.new_set(),
+        primary_shm_formats: wlood.render.drm_format_set.new_set(),
+        last_time_ms: 0, next_device_id: 2, keymap_source: "none".clone(),
+        last_released_keys: 0,
+    }
+}
+
+pub fn is_x11(b: X11Backend) -> bool {
+    b.core.kind is .X11
+}
+
+pub fn get_drm_fd(b: X11Backend) -> i32 {
+    b.core.drm_fd
+}
+
+/// get_x11_output_from_window_id: index or -1.
+pub fn output_index_for_window(b: X11Backend, win: u32) -> i64 {
+    let i = 0u64
+    while i < b.outputs.len() {
+        if b.outputs[i].win == win {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn touchpoint_index(o: X11Output, x11_id: u32) -> i64 {
+    let i = 0u64
+    while i < o.touchpoints.len() {
+        if o.touchpoints[i].x11_id == x11_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// query_formats core (pure part): for each screen depth with a
+/// known format, add MOD_INVALID to shm set and/or dri3 set;
+/// `dri3_modifiers` are the already-queried modifiers for that
+/// depth's format (empty when DRI3 < 1.2, C skips the query).
+pub fn populate_formats(mut b: X11Backend, depths: [i64], dri3_modifiers: [u64]) -> bool {
+    let i = 0u64
+    while i < depths.len() {
+        let (known, fmt) = format_from_depth(depths[i])
+        if known {
+            if b.have_shm {
+                wlood.render.drm_format_set.set_add(mut b.shm_formats, fmt.drm, MOD_INVALID)
+            }
+            if b.have_dri3 {
+                wlood.render.drm_format_set.set_add(mut b.dri3_formats, fmt.drm, MOD_INVALID)
+                for m in dri3_modifiers {
+                    wlood.render.drm_format_set.set_add(mut b.dri3_formats, fmt.drm, m)
+                }
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Primary-format derivation (backend.c tail of create): the
+/// window depth's format in dri3 (MOD_INVALID + modifiers) /
+/// shm (MOD_INVALID) sets. Returns (dri3_primary, shm_primary).
+pub fn populate_primary(mut b: X11Backend) -> (bool, bool) {
+    let dri3_primary = false
+    if b.have_dri3 {
+        let (has, f) = wlood.render.drm_format_set.set_get(b.dri3_formats, b.x11_format.drm)
+        if has {
+            wlood.render.drm_format_set.set_add(mut b.primary_dri3_formats, f.format, MOD_INVALID)
+            for m in f.modifiers.view_of() {
+                wlood.render.drm_format_set.set_add(mut b.primary_dri3_formats, f.format, m)
+            }
+            dri3_primary = true
+        }
+    }
+    let shm_primary = false
+    if b.have_shm {
+        let (has, f) = wlood.render.drm_format_set.set_get(b.shm_formats, b.x11_format.drm)
+        if has {
+            wlood.render.drm_format_set.set_add(mut b.primary_shm_formats, f.format, MOD_INVALID)
+            shm_primary = true
+        }
+    }
+    (dri3_primary, shm_primary)
+}
+
+fn version_major(packed: i32) -> i64 {
+    if packed < 0 { return -1 }
+    (packed >> 16).to_i64()
+}
+
+fn version_minor(packed: i32) -> i64 {
+    if packed < 0 { return -1 }
+    (packed & 0xffff).to_i64()
+}
+
+fn depth_list(conn: u64) -> Vec<i64> needs { wlood.util.x11.X11Shim } {
+    let depths_buf = std.buf.filled(64, 0u32)
+    let visuals_buf = std.buf.filled(64, 0u32)
+    let n = wlood.util.x11.X11Shim.depths(conn, mut std.buf.view_of_mut(mut depths_buf), mut std.buf.view_of_mut(mut visuals_buf))
+    let out: Vec<i64> = std.Vec.new()
+    if n <= 0 {
+        return out
+    }
+    let dv = std.buf.view_of(depths_buf)
+    let i = 0u64
+    while i < n.to_u64() && i < 64 {
+        out.push(dv[i].to_i64())
+        i = i + 1
+    }
+    out
+}
+
+fn pick_visual(conn: u64, want_depth: i64) -> u32 needs { wlood.util.x11.X11Shim } {
+    let depths_buf = std.buf.filled(64, 0u32)
+    let visuals_buf = std.buf.filled(64, 0u32)
+    let n = wlood.util.x11.X11Shim.depths(conn, mut std.buf.view_of_mut(mut depths_buf), mut std.buf.view_of_mut(mut visuals_buf))
+    if n <= 0 {
+        return 0
+    }
+    let dv = std.buf.view_of(depths_buf)
+    let vv = std.buf.view_of(visuals_buf)
+    let i = 0u64
+    while i < n.to_u64() && i < 64 {
+        if dv[i].to_i64() == want_depth {
+            return vv[i]
+        }
+        i = i + 1
+    }
+    0
+}
+
+fn vendor_string(conn: u64) -> str needs { wlood.util.x11.X11Shim } {
+    let buf = std.buf.filled(512, 0u8)
+    let n = wlood.util.x11.X11Shim.vendor(conn, mut std.buf.view_of_mut(mut buf))
+    if n <= 0 {
+        return "".clone()
+    }
+    let bv = std.buf.view_of(buf)
+    let bytes: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i < n.to_u64() && i < 512 {
+        std.Vec.push_byte(mut bytes, bv[i])
+        i = i + 1
+    }
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => "".clone() }
+}
+
+/// Keymap acquisition: xkbcommon-x11 dump via shim, else the
+/// default evdev/us keymap; sets the keyboard keymap when a
+/// dump is available and records the source.
+pub fn acquire_keymap(mut b: X11Backend) -> str needs { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc, std.sys.FsSys, std.mem.Arena } fails { std.Malformed } {
+    if b.conn != 0 && wlood.util.x11.X11Shim.xkb_available() != 0 {
+        let buf = std.buf.filled(262144, 0u8)
+        let n = wlood.util.x11.X11Shim.xkb_keymap_dump(b.conn, mut std.buf.view_of_mut(mut buf))
+        if n > 0 {
+            let bv = std.buf.view_of(buf)
+            let dump: Vec<u8> = std.Vec.new()
+            let i = 0u64
+            while i < n.to_u64() {
+                std.Vec.push_byte(mut dump, bv[i])
+                i = i + 1
+            }
+            if wlood.types.wlr_keyboard.set_keymap(mut b.keyboard, dump.view_of())? {
+                b.keymap_source = "x11".clone()
+                return b.keymap_source.clone()
+            }
+        }
+    }
+    let (ok, dump) = wlood.util.xkb.default_keymap_dump()?
+    if ok && dump.len() > 0 && wlood.types.wlr_keyboard.set_keymap(mut b.keyboard, dump.view_of())? {
+        b.keymap_source = "default".clone()
+        return b.keymap_source.clone()
+    }
+    b.keymap_source = "none".clone()
+    b.keymap_source.clone()
+}
+
+/// wlr_x11_backend_create. On any failure returns (false, clean
+/// disconnected state) with the connection released, mirroring
+/// the C goto error_x11/error_display/error_event unwind.
+pub fn create(display: str) -> (bool, X11Backend) needs { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc, std.sys.FsSys, std.mem.Arena } fails { std.Malformed } {
+    let b = new_disconnected()
+    let conn = wlood.util.x11.connect_display(display.clone())?
+    if conn == 0 {
+        return (false, b)
+    }
+    b.conn = conn
+    let info = std.buf.filled(12, 0u32)
+    if wlood.util.x11.X11Shim.screen_info(conn, mut std.buf.view_of_mut(mut info)) == 0 {
+        wlood.util.x11.X11Shim.disconnect(conn)
+        b.conn = 0
+        return (false, b)
+    }
+    let iv = std.buf.view_of(info)
+    b.root = iv[0]
+    b.screen_width = iv[1].to_i64()
+    b.screen_height = iv[2].to_i64()
+    b.proto_major = iv[5].to_i64()
+    b.proto_minor = iv[6].to_i64()
+    b.vendor = vendor_string(conn)
+    b.present_opcode = iv[9].to_i64()
+    b.xinput_opcode = iv[8].to_i64()
+    b.fd = wlood.util.x11.X11Shim.fd(conn)
+    // atoms (only-if-exists, C order)
+    b.wm_protocols = wlood.util.x11.X11Shim.intern_atom(conn, std.ffi.CStr.from_str("WM_PROTOCOLS")?, 1)
+    b.wm_delete_window = wlood.util.x11.X11Shim.intern_atom(conn, std.ffi.CStr.from_str("WM_DELETE_WINDOW")?, 1)
+    b.net_wm_name = wlood.util.x11.X11Shim.intern_atom(conn, std.ffi.CStr.from_str("_NET_WM_NAME")?, 1)
+    b.utf8_string = wlood.util.x11.X11Shim.intern_atom(conn, std.ffi.CStr.from_str("UTF8_STRING")?, 1)
+    b.variable_refresh = wlood.util.x11.X11Shim.intern_atom(conn, std.ffi.CStr.from_str("_VARIABLE_REFRESH")?, 1)
+    // DRI3 (optional)
+    if wlood.util.x11.X11Shim.extension_opcode(conn, std.ffi.CStr.from_str("DRI3")?) >= 0 {
+        let v = wlood.util.x11.X11Shim.query_version(conn, 0, 1, 2)
+        if version_major(v) >= 1 {
+            b.have_dri3 = true
+            b.dri3_major = version_major(v)
+            b.dri3_minor = version_minor(v)
+        }
+    }
+    // SHM (optional; shared pixmaps required)
+    if wlood.util.x11.X11Shim.extension_opcode(conn, std.ffi.CStr.from_str("SHM")?) >= 0 {
+        let v = wlood.util.x11.X11Shim.query_version(conn, 1, 1, 2)
+        let maj = version_major(v)
+        let min = version_minor(v)
+        if maj >= 1 || min >= 2 {
+            if wlood.util.x11.X11Shim.shm_shared_pixmaps(conn) != 0 {
+                b.have_shm = true
+            }
+        }
+    }
+    // Present (required >= 1.0)
+    let present_op = wlood.util.x11.X11Shim.extension_opcode(conn, std.ffi.CStr.from_str("Present")?)
+    if present_op < 0 {
+        wlood.util.x11.X11Shim.disconnect(conn)
+        b.conn = 0
+        return (false, b)
+    }
+    b.present_opcode = present_op.to_i64()
+    let pv = wlood.util.x11.X11Shim.query_version(conn, 2, 1, 2)
+    if version_major(pv) < 1 {
+        wlood.util.x11.X11Shim.disconnect(conn)
+        b.conn = 0
+        return (false, b)
+    }
+    // Xfixes (required >= 4.0)
+    if wlood.util.x11.X11Shim.extension_opcode(conn, std.ffi.CStr.from_str("XFIXES")?) < 0 {
+        wlood.util.x11.X11Shim.disconnect(conn)
+        b.conn = 0
+        return (false, b)
+    }
+    let fv = wlood.util.x11.X11Shim.query_version(conn, 3, 4, 0)
+    if version_major(fv) < 4 {
+        wlood.util.x11.X11Shim.disconnect(conn)
+        b.conn = 0
+        return (false, b)
+    }
+    // XInput (required >= 2.0)
+    let xi_op = wlood.util.x11.X11Shim.extension_opcode(conn, std.ffi.CStr.from_str("XInputExtension")?)
+    if xi_op < 0 {
+        wlood.util.x11.X11Shim.disconnect(conn)
+        b.conn = 0
+        return (false, b)
+    }
+    b.xinput_opcode = xi_op.to_i64()
+    let xv = wlood.util.x11.X11Shim.query_version(conn, 4, 2, 0)
+    if version_major(xv) < 2 {
+        wlood.util.x11.X11Shim.disconnect(conn)
+        b.conn = 0
+        return (false, b)
+    }
+    if b.have_dri3 {
+        b.core.buffer_caps = b.core.buffer_caps | wlood.backend.backend.BUFFER_CAP_DMABUF
+    }
+    if b.have_shm {
+        b.core.buffer_caps = b.core.buffer_caps | wlood.backend.backend.BUFFER_CAP_SHM
+    }
+    // 24-bit depth + true-color visual (get_depth/pick_visualid)
+    b.depth = 0
+    for d in depth_list(conn).view_of() {
+        if d == 24 {
+            b.depth = 24
+        }
+    }
+    if b.depth == 0 {
+        wlood.util.x11.X11Shim.disconnect(conn)
+        b.conn = 0
+        return (false, b)
+    }
+    b.visual = pick_visual(conn, 24)
+    if b.visual == 0 {
+        wlood.util.x11.X11Shim.disconnect(conn)
+        b.conn = 0
+        return (false, b)
+    }
+    let (fmt_ok, fmt) = format_from_depth(b.depth)
+    if !fmt_ok {
+        wlood.util.x11.X11Shim.disconnect(conn)
+        b.conn = 0
+        return (false, b)
+    }
+    b.x11_format = fmt
+    b.colormap = wlood.util.x11.X11Shim.create_colormap(conn, b.visual)
+    if b.colormap == 0 {
+        wlood.util.x11.X11Shim.disconnect(conn)
+        b.conn = 0
+        return (false, b)
+    }
+    // query_formats with real modifier queries
+    let depths = depth_list(conn)
+    let di = 0u64
+    while di < depths.len() {
+        let d = depths[di]
+        let (known, f) = format_from_depth(d)
+        if known {
+            if b.have_shm {
+                wlood.render.drm_format_set.set_add(mut b.shm_formats, f.drm, MOD_INVALID)
+            }
+            if b.have_dri3 {
+                wlood.render.drm_format_set.set_add(mut b.dri3_formats, f.drm, MOD_INVALID)
+                let need_mods = !(b.dri3_major == 1 && b.dri3_minor < 2)
+                if need_mods {
+                    let n = wlood.util.x11.X11Shim.dri3_modifiers(conn, f.drm, depth_to_i32(d), f.bpp.to_i32())
+                    if n < 0 {
+                        wlood.util.x11.X11Shim.disconnect(conn)
+                        b.conn = 0
+                        return (false, b)
+                    }
+                    let mi = 0i32
+                    while mi < n {
+                        wlood.render.drm_format_set.set_add(mut b.dri3_formats, f.drm, wlood.util.x11.X11Shim.dri3_modifier_at(conn, mi))
+                        mi = mi + 1
+                    }
+                }
+            }
+        }
+        di = di + 1
+    }
+    // DRI3 drm fd (optional in effect: failure disables DRI3)
+    if b.have_dri3 {
+        let drm_fd = wlood.util.x11.X11Shim.dri3_open_fd(conn)
+        if drm_fd < 0 {
+            b.have_dri3 = false
+            b.core.drm_fd = -1
+        } else {
+            b.core.drm_fd = drm_fd
+        }
+    }
+    let _prim = populate_primary(mut b)
+    b.transparent_cursor = wlood.util.x11.X11Shim.create_transparent_cursor(conn)
+    let argb = wlood.util.x11.X11Shim.render_argb32(conn)
+    if argb > 0 {
+        b.argb32 = argb.to_u32()
+    }
+    let _km = acquire_keymap(mut b)?
+    (true, b)
+}
+
+fn depth_to_i32(d: i64) -> i32 {
+    d.to_i32()
+}
+
+pub struct StartRecord {
+    pub keyboard_announced: bool,
+    pub outputs_created: i64,
+}
+
+/// backend_start: mark started, announce keyboard (new_input),
+/// then create each requested output.
+pub fn start_backend(mut b: X11Backend) -> StartRecord needs { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc } {
+    b.core.started = true
+    let requested = b.requested_outputs
+    b.requested_outputs = 0
+    let created = 0i64
+    let i = 0i64
+    while i < requested {
+        if wlood.backend.x11.output.create_output(mut b) {
+            created = created + 1
+        }
+        i = i + 1
+    }
+    StartRecord { keyboard_announced: true, outputs_created: created }
+}
+
+/// backend_destroy: destroy outputs, finish keyboard, drop
+/// format sets, close drm fd, disconnect. Returns released
+/// key count from keyboard finish.
+pub fn destroy_backend(mut b: X11Backend) -> u64 needs { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc } {
+    while b.outputs.len() > 0 {
+        wlood.backend.x11.output.destroy_output_at(mut b, 0)
+    }
+    let released = wlood.types.wlr_keyboard.finish(mut b.keyboard)
+    b.last_released_keys = released.len()
+    b.dri3_formats = wlood.render.drm_format_set.new_set()
+    b.shm_formats = wlood.render.drm_format_set.new_set()
+    b.primary_dri3_formats = wlood.render.drm_format_set.new_set()
+    b.primary_shm_formats = wlood.render.drm_format_set.new_set()
+    if b.core.drm_fd >= 0 {
+        std.os.close_quiet(std.os.from_raw(b.core.drm_fd))
+        b.core.drm_fd = -1
+    }
+    if b.conn != 0 {
+        wlood.util.x11.X11Shim.disconnect(b.conn)
+        b.conn = 0
+    }
+    wlood.backend.backend.destroy_backend(mut b.core)
+    released.len()
+}
+
+/// Deep clone of an output record (Vec removal helper; Blood
+/// cannot move elements out of a Vec by index).
+pub fn clone_x11_output(o: X11Output) -> X11Output {
+    let bufs: Vec<X11BufferRec> = std.Vec.new()
+    for r in o.buffers.view_of() {
+        bufs.push(X11BufferRec { pixmap: r.pixmap, buffer: wlood.types.wlr_compositor.clone_buffer(r.buffer), n_busy: r.n_busy })
+    }
+    let exposed = wlood.util.region.new_region()
+    for q in wlood.util.region.rectangles(o.exposed).view_of() {
+        exposed = wlood.util.region.add_rect(exposed, q)
+    }
+    X11Output {
+        output: wlood.types.output.output.clone_output(o.output),
+        win: o.win, present_event_id: o.present_event_id,
+        win_width: o.win_width, win_height: o.win_height,
+        exposed, last_msc: o.last_msc,
+        cursor_pic: o.cursor_pic, has_cursor_pic: o.has_cursor_pic,
+        cursor_hotx: o.cursor_hotx, cursor_hoty: o.cursor_hoty,
+        buffers: bufs, touchpoints: o.touchpoints.clone(),
+        pointer: wlood.types.wlr_pointer.clone_pointer(o.pointer),
+        touch: wlood.types.wlr_touch.clone_touch(o.touch),
+        destroyed: o.destroyed, title: o.title.clone(),
+    }
+}
+
+/// Event kinds for BackendEvent.
+pub const EVK_NONE: i64 = 0
+pub const EVK_EXPOSE: i64 = 1
+pub const EVK_CONFIGURE: i64 = 2
+pub const EVK_CLIENT_DELETE: i64 = 3
+pub const EVK_INPUT: i64 = 4
+pub const EVK_PRESENT: i64 = 5
+pub const EVK_ERROR: i64 = 6
+pub const EVK_IGNORED: i64 = 7
+pub const EVK_UNKNOWN: i64 = 8
+pub const EVK_CONNECTION_ERROR: i64 = 9
+
+pub struct BackendEvent {
+    pub kind: i64,
+    pub output_idx: i64,
+    pub width: i64,
+    pub height: i64,
+    pub needs_frame: bool,
+    pub request_state: bool,
+    pub input: wlood.backend.x11.input_device.InputRecord,
+    pub present: wlood.backend.x11.output.PresentRecord,
+    pub error_code: u32,
+    pub major_opcode: u32,
+    pub minor_opcode: u32,
+    pub sequence: u32,
+    pub bad_value: u32,
+    pub response_type: u32,
+}
+
+fn empty_backend_event() -> BackendEvent {
+    BackendEvent {
+        kind: EVK_NONE, output_idx: -1, width: 0, height: 0,
+        needs_frame: false, request_state: false,
+        input: wlood.backend.x11.input_device.empty_record(),
+        present: wlood.backend.x11.output.empty_present(),
+        error_code: 0, major_opcode: 0, minor_opcode: 0, sequence: 0,
+        bad_value: 0, response_type: 0,
+    }
+}
+
+/// handle_x11_event dispatch for one decoded record.
+pub fn handle_event(mut b: X11Backend, ev: wlood.util.x11.RawEvent) -> BackendEvent needs { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc } {
+    let out = empty_backend_event()
+    out.response_type = ev.response_type
+    let masked = wlood.util.x11.masked_type(ev)
+    if masked == 0 {
+        // XCB error: handle_x11_error (raw fields; no xcb_errors names)
+        out.kind = EVK_ERROR
+        out.error_code = ev.error_code
+        out.major_opcode = ev.major_opcode
+        out.minor_opcode = ev.minor_opcode
+        out.sequence = ev.sequence
+        out.bad_value = ev.bad_value
+        return out
+    }
+    if masked == wlood.util.x11.EV_EXPOSE {
+        out.kind = EVK_EXPOSE
+        let idx = output_index_for_window(b, ev.window)
+        out.output_idx = idx
+        if idx >= 0 {
+            let u = idx.to_u64()
+            let rect = wlood.util.region.Rect { x0: ev.x, y0: ev.y, x1: ev.x + ev.width, y1: ev.y + ev.height }
+            let merged = wlood.util.region.add_rect(b.outputs[u].exposed, rect)
+            b.outputs[u].exposed = merged
+            out.needs_frame = wlood.types.output.output.update_needs_frame(mut b.outputs[u].output)
+        }
+        return out
+    }
+    if masked == wlood.util.x11.EV_CONFIGURE_NOTIFY {
+        out.kind = EVK_CONFIGURE
+        out.width = ev.width
+        out.height = ev.height
+        let idx = output_index_for_window(b, ev.window)
+        out.output_idx = idx
+        if idx >= 0 {
+            out.request_state = wlood.backend.x11.output.handle_configure_notify(mut b, idx.to_u64(), ev.width, ev.height)
+        }
+        return out
+    }
+    if masked == wlood.util.x11.EV_CLIENT_MESSAGE {
+        if ev.data0 == b.wm_delete_window && b.wm_delete_window != 0 {
+            out.kind = EVK_CLIENT_DELETE
+            let idx = output_index_for_window(b, ev.window)
+            out.output_idx = idx
+            if idx >= 0 {
+                wlood.backend.x11.output.destroy_output_at(mut b, idx.to_u64())
+            }
+        } else {
+            out.kind = EVK_UNKNOWN
+        }
+        return out
+    }
+    if masked == wlood.util.x11.EV_GE_GENERIC {
+        if ev.extension == b.xinput_opcode.to_u32() && b.xinput_opcode >= 0 {
+            out.kind = EVK_INPUT
+            out.input = wlood.backend.x11.input_device.handle_xinput(mut b, ev)
+            out.output_idx = out.input.output_idx
+            return out
+        }
+        if ev.extension == b.present_opcode.to_u32() && b.present_opcode >= 0 {
+            out.kind = EVK_PRESENT
+            out.present = wlood.backend.x11.output.handle_present(mut b, ev)
+            out.output_idx = out.present.output_idx
+            return out
+        }
+        out.kind = EVK_UNKNOWN
+        return out
+    }
+    if masked == wlood.util.x11.EV_DESTROY_NOTIFY || masked == wlood.util.x11.EV_MAP_NOTIFY || masked == wlood.util.x11.EV_UNMAP_NOTIFY {
+        out.kind = EVK_IGNORED
+        return out
+    }
+    out.kind = EVK_UNKNOWN
+    out
+}
+
+/// x11_event loop body: drain poll_event records; on connection
+/// error after draining, destroy the backend (C semantics).
+pub fn poll_events(mut b: X11Backend) -> Vec<BackendEvent> needs { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc } {
+    let out: Vec<BackendEvent> = std.Vec.new()
+    if b.conn == 0 {
+        return out
+    }
+    let guard = 0u64
+    while guard < 10000 {
+        let (got, ev) = wlood.util.x11.poll_event(b.conn)
+        if !got {
+            break
+        }
+        out.push(handle_event(mut b, ev))
+        guard = guard + 1
+    }
+    if wlood.util.x11.X11Shim.has_error(b.conn) != 0 {
+        let ev = empty_backend_event()
+        ev.kind = EVK_CONNECTION_ERROR
+        out.push(ev)
+        let _ = destroy_backend(mut b)
+    }
+    out
+}
+
+test "x11 backend: format table, populate_formats/primary, window lookup" {
+    let (ok24, f24) = format_from_depth(24)
+    assert ok24 && f24.drm == wlood.render.drm_fourcc.XRGB8888 && f24.bpp == 32
+    let (ok32, f32) = format_from_depth(32)
+    assert ok32 && f32.drm == wlood.render.drm_fourcc.ARGB8888
+    let (ok8, _) = format_from_depth(8)
+    assert !ok8
+    let b = new_disconnected()
+    assert is_x11(b) && get_drm_fd(b) == -1 && b.conn == 0
+    b.have_shm = true
+    b.have_dri3 = true
+    let _r = populate_formats(mut b, [24, 32, 8], [0x1234u64])
+    assert wlood.render.drm_format_set.set_has(b.shm_formats, f24.drm, MOD_INVALID)
+    assert wlood.render.drm_format_set.set_has(b.dri3_formats, f32.drm, 0x1234)
+    b.x11_format = f24
+    let (pd, ps) = populate_primary(mut b)
+    assert pd && ps
+    assert wlood.render.drm_format_set.set_has(b.primary_dri3_formats, f24.drm, 0x1234)
+    assert output_index_for_window(b, 999) == -1
+}
+
+test "x11 backend: create with bogus display fails clean (or succeeds gated)" {
+    provide { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc, std.sys.FsSys, std.mem.Arena } {
+        let (ok, b) = create("%%definitely-not-an-x-display%%:9999")?
+        if ok {
+            assert b.conn != 0
+            let _n = destroy_backend(mut b)
+            assert b.conn == 0 && b.core.destroyed
+        } else {
+            assert b.conn == 0 && !b.core.started && b.outputs.len() == 0
+            assert b.fd == -1 || b.conn == 0
+        }
+    }
+}
+
+test "x11 backend: handle_event expose/configure/error on disconnected outputs" {
+    // Pure dispatch with no outputs: records classify correctly.
+    let b = new_disconnected()
+    b.wm_delete_window = 271
+    provide { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc } {
+        let ev = wlood.util.x11.RawEvent {
+            response_type: 12, detail: 0, time_ms: 0, window: 55, event_window: 0,
+            x: 0, y: 0, width: 100, height: 50, data0: 0, extension: 0, event_type: 0,
+            mods_base: 0, mods_latched: 0, mods_locked: 0, group_eff: 0, pixmap: 0,
+            serial: 0, msc: 0, ust: 0, mode: 0, flags: 0, error_code: 0,
+            major_opcode: 0, minor_opcode: 0, sequence: 0, bad_value: 0,
+        }
+        let r = handle_event(mut b, ev)
+        assert r.kind == EVK_EXPOSE && r.output_idx == -1 && !r.needs_frame
+        let ev2 = wlood.util.x11.RawEvent {
+            response_type: 0, detail: 0, time_ms: 0, window: 0, event_window: 0,
+            x: 0, y: 0, width: 0, height: 0, data0: 0, extension: 0, event_type: 0,
+            mods_base: 0, mods_latched: 0, mods_locked: 0, group_eff: 0, pixmap: 0,
+            serial: 0, msc: 0, ust: 0, mode: 0, flags: 0, error_code: 9,
+            major_opcode: 98, minor_opcode: 3, sequence: 7, bad_value: 1234,
+        }
+        let r2 = handle_event(mut b, ev2)
+        assert r2.kind == EVK_ERROR && r2.error_code == 9 && r2.bad_value == 1234
+    }
+}

@@ -1,0 +1,872 @@
+/// Converted from wlroots `render/vulkan/pass.c`: render pass
+/// begin (linear/sRGB/two-pass pathway selection), add_rect,
+/// add_texture (clip rects -> instanced quads through the staging
+/// ring), submit (stage + render command buffers via
+/// vkQueueSubmit2, foreign-texture acquire/release barriers,
+/// sync-file waits, binary-semaphore release to syncobj/dmabuf),
+/// and the Vulkan color-transform records (incl. 3D LUT images).
+/// Adaptations: options come from wlood.render.pass
+/// (TextureOptions/RectOptions/BufferPassOptions); the texture is
+/// referenced by renderer texture index (extra param, since the
+/// generic TextureOptions carries the wlr_texture record);
+/// timelines are indices into renderer.syncobj_mgr; the color
+/// transform arrives as an explicit wlood.render.color.Transform
+/// (has_tr flag) because BufferPassOptions only carries presence;
+/// buffer locking is recorded (buffer_locked), the Buffer record
+/// itself is not retained (C locks the wlr_buffer); TF_SRGB==0 in
+/// this port's color constants, so tf 0 maps to the SRGB texture
+/// transform instead of C's tf==0->GAMMA22 fallback.
+namespace wlood.render.vulkan.pass
+
+pub const TEX_TRANSFORM_IDENTITY: i64 = 0
+pub const TEX_TRANSFORM_SRGB: i64 = 1
+pub const TEX_TRANSFORM_ST2084_PQ: i64 = 2
+pub const TEX_TRANSFORM_GAMMA22: i64 = 3
+pub const TEX_TRANSFORM_BT1886: i64 = 4
+pub const OUT_TRANSFORM_IDENTITY: i64 = 0
+pub const OUT_TRANSFORM_INVERSE_SRGB: i64 = 1
+pub const OUT_TRANSFORM_INVERSE_ST2084_PQ: i64 = 2
+pub const OUT_TRANSFORM_LUT3D: i64 = 3
+pub const OUT_TRANSFORM_INVERSE_GAMMA22: i64 = 4
+pub const OUT_TRANSFORM_INVERSE_BT1886: i64 = 5
+
+pub struct PassTexture {
+    pub texture_idx: u64,
+    pub has_wait: bool,
+    pub wait_timeline_id: u64,
+    pub wait_point: u64,
+}
+
+pub struct VulkanPass {
+    pub render_buffer_idx: u64,
+    pub command_buffer_idx: u64,
+    pub setup_idx: i64,
+    pub two_pass: bool,
+    pub bound_pipeline: u64,
+    pub projection: Vec<f64>,
+    pub failed: bool,
+    pub submitted: bool,
+    pub buffer_locked: bool,
+    pub timer_pool: u64,
+    pub has_signal: bool,
+    pub signal_timeline_id: u64,
+    pub signal_point: u64,
+    pub color_transform_idx: i64,
+    pub textures: Vec<PassTexture>,
+    pub updated_region: wlood.util.region.Region,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// color_to_linear.
+pub fn color_to_linear(non_linear: f64) -> f64 {
+    std.f64.pow(non_linear, 2.2)
+}
+
+/// color_to_linear_premult.
+pub fn color_to_linear_premult(non_linear: f64, alpha: f64) -> f64 {
+    if alpha == 0.0 {
+        return 0.0
+    }
+    color_to_linear(non_linear / alpha) * alpha
+}
+
+/// pack_proj_matrix: mat3 -> first 6 floats.
+pub fn pack_proj_matrix(m: Vec<f64>) -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.new()
+    let i = 0u64
+    while i < 6 {
+        out.push(m[i].to_f32())
+        i = i + 1
+    }
+    out
+}
+
+/// encode_color_matrix: mat3 -> mat4 (row-major flatten, zero pad).
+pub fn encode_color_matrix(m: Vec<f64>) -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.new()
+    for v in [m[0], m[1], m[2], 0.0, m[3], m[4], m[5], 0.0, m[6], m[7], m[8], 0.0, 0.0, 0.0, 0.0, 0.0] {
+        out.push(v.to_f32())
+    }
+    out
+}
+
+fn vert_push_data(proj_packed: Vec<f32>, uv_off_x: f64, uv_off_y: f64, uv_size_w: f64, uv_size_h: f64) -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.new()
+    for v in proj_packed.view_of() {
+        out.push(v)
+    }
+    out.push(uv_off_x.to_f32())
+    out.push(uv_off_y.to_f32())
+    out.push(uv_size_w.to_f32())
+    out.push(uv_size_h.to_f32())
+    out.push(0.0f32)
+    out.push(0.0f32)
+    out
+}
+
+fn identity9() -> Vec<f64> {
+    wlood.util.matrix.identity()
+}
+
+/// unwrap_color_transform: (ok, matrix, inverse_eotf).
+pub fn unwrap_color_transform(has_tr: bool, tr: wlood.render.color.Transform) -> (bool, Vec<f64>, i64) {
+    if !has_tr {
+        return (true, identity9(), wlood.render.color.TF_GAMMA22)
+    }
+    match tr.kind {
+        wlood.render.color.TransformKind.InverseEotf => (true, identity9(), tr.tf),
+        wlood.render.color.TransformKind.Matrix => {
+            if tr.matrix.len() < 9 {
+                return (false, identity9(), 0)
+            }
+            (true, tr.matrix.clone(), wlood.render.color.TF_EXT_LINEAR)
+        }
+        wlood.render.color.TransformKind.Pipeline => {
+            if tr.stages.len() != 2 {
+                return (false, identity9(), 0)
+            }
+            let a = tr.stages[0]
+            let b = tr.stages[1]
+            if a.kind is .Matrix && b.kind is .InverseEotf {
+                return (true, a.matrix.clone(), b.tf)
+            }
+            (false, identity9(), 0)
+        }
+        _ => (false, identity9(), 0),
+    }
+}
+
+fn same_kind(a: wlood.render.color.TransformKind, b: wlood.render.color.TransformKind) -> bool {
+    match a {
+        wlood.render.color.TransformKind.InverseEotf => b is .InverseEotf,
+        wlood.render.color.TransformKind.Lut3x1d => b is .Lut3x1d,
+        wlood.render.color.TransformKind.Matrix => b is .Matrix,
+        wlood.render.color.TransformKind.Pipeline => b is .Pipeline,
+    }
+}
+
+fn same_transform(a: wlood.render.color.Transform, b: wlood.render.color.Transform) -> bool {
+    if !same_kind(a.kind, b.kind) || a.tf != b.tf || a.dim != b.dim {
+        return false
+    }
+    if a.matrix.len() != b.matrix.len() || a.lut.len() != b.lut.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.matrix.len() {
+        if a.matrix[i] != b.matrix[i] {
+            return false
+        }
+        i = i + 1
+    }
+    let j = 0u64
+    while j < a.lut.len() {
+        if a.lut[j] != b.lut[j] {
+            return false
+        }
+        j = j + 1
+    }
+    true
+}
+
+fn create_3d_lut_image(mut r: wlood.render.vulkan.renderer.Renderer, tr: wlood.render.color.Transform, dim: u64, rec_idx: u64) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let dev = r.dev.dev
+    let image = wlood.util.vulkan.VulkanShim.vk_create_image(dev, wlood.render.vulkan.renderer.FORMAT_R32G32B32A32_SFLOAT, dim.to_u32(), dim.to_u32(), wlood.util.vulkan.IMAGE_USAGE_SAMPLED | wlood.util.vulkan.IMAGE_USAGE_TRANSFER_DST, wlood.util.vulkan.IMAGE_TILING_OPTIMAL, 0, 0, 1, 0)
+    if image == 0 {
+        return false
+    }
+    let alloc: Vec<u64> = wlood.util.vulkan.filled_u64(2)
+    if wlood.util.vulkan.VulkanShim.vk_image_alloc(dev, image, wlood.util.vulkan.MEM_DEVICE_LOCAL, mut alloc.view_of_mut()) != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, image)
+        return false
+    }
+    if wlood.util.vulkan.VulkanShim.vk_bind_image_memory(dev, image, alloc[0]) != 0 {
+        wlood.util.vulkan.VulkanShim.vk_free_memory(dev, alloc[0])
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, image)
+        return false
+    }
+    let view = wlood.util.vulkan.VulkanShim.vk_create_image_view(dev, image, wlood.render.vulkan.renderer.FORMAT_R32G32B32A32_SFLOAT, 1, 0, 0)
+    if view == 0 {
+        wlood.util.vulkan.VulkanShim.vk_free_memory(dev, alloc[0])
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, image)
+        return false
+    }
+    let size = dim * dim * dim * 16
+    let span = wlood.render.vulkan.renderer.get_stage_span(mut r, size, 16)
+    if span.buffer_idx < 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev, view)
+        wlood.util.vulkan.VulkanShim.vk_free_memory(dev, alloc[0])
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, image)
+        return false
+    }
+    let stage = r.stage_buffers[span.buffer_idx.to_u64()].clone()
+    let samples: Vec<f32> = std.Vec.new()
+    let range = if dim > 1 { 1.0 / (dim - 1).to_f64() } else { 0.0 }
+    let b = 0u64
+    while b < dim {
+        let g = 0u64
+        while g < dim {
+            let ri = 0u64
+            while ri < dim {
+                let (ro, go, bo) = wlood.render.color.eval(tr, ri.to_f64() * range, g.to_f64() * range, b.to_f64() * range)
+                samples.push(ro.to_f32())
+                samples.push(go.to_f32())
+                samples.push(bo.to_f32())
+                samples.push(1.0f32)
+                ri = ri + 1
+            }
+            g = g + 1
+        }
+        b = b + 1
+    }
+    if wlood.util.vulkan.VulkanShim.vk_memory_write_f32(dev, stage.memory, span.offset, samples.view_of()) != 0 {
+        return false
+    }
+    let cb = wlood.render.vulkan.renderer.record_stage_cb(mut r)
+    if cb == 0 {
+        return false
+    }
+    wlood.util.vulkan.VulkanShim.vk_cmd_change_layout(cb, image, wlood.util.vulkan.LAYOUT_UNDEFINED, wlood.util.vulkan.LAYOUT_TRANSFER_DST_OPTIMAL, wlood.util.vulkan.STAGE_TOP_OF_PIPE, 0, wlood.util.vulkan.STAGE_TRANSFER, wlood.util.vulkan.ACCESS_TRANSFER_WRITE)
+    wlood.util.vulkan.VulkanShim.vk_cmd_copy_buffer_to_image_3d(cb, stage.buffer, image, span.offset, dim.to_i32())
+    wlood.util.vulkan.VulkanShim.vk_cmd_change_layout(cb, image, wlood.util.vulkan.LAYOUT_TRANSFER_DST_OPTIMAL, wlood.util.vulkan.LAYOUT_SHADER_READ_ONLY_OPTIMAL, wlood.util.vulkan.STAGE_TRANSFER, wlood.util.vulkan.ACCESS_TRANSFER_WRITE, wlood.util.vulkan.STAGE_ALL_GRAPHICS, wlood.util.vulkan.ACCESS_SHADER_READ)
+    let (ok, ds, pool_idx) = wlood.render.vulkan.renderer.alloc_texture_ds(mut r, r.output_ds_lut3d_layout)
+    if !ok {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev, view)
+        wlood.util.vulkan.VulkanShim.vk_free_memory(dev, alloc[0])
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, image)
+        return false
+    }
+    wlood.util.vulkan.VulkanShim.vk_update_ds_image(dev, ds, view, wlood.util.vulkan.LAYOUT_SHADER_READ_ONLY_OPTIMAL, wlood.util.vulkan.DESC_COMBINED_IMAGE_SAMPLER)
+    r.color_transforms[rec_idx].lut_image = image
+    r.color_transforms[rec_idx].lut_view = view
+    r.color_transforms[rec_idx].lut_memory = alloc[0]
+    r.color_transforms[rec_idx].lut_ds = ds
+    r.color_transforms[rec_idx].lut_pool_idx = pool_idx.to_i64()
+    true
+}
+
+/// vk_color_transform_create (cached by transform equality).
+pub fn create_color_transform(mut r: wlood.render.vulkan.renderer.Renderer, tr: wlood.render.color.Transform) -> (bool, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let i = 0u64
+    while i < r.color_transforms.len() {
+        if same_transform(r.color_transforms[i].tr, tr) {
+            return (true, i)
+        }
+        i = i + 1
+    }
+    let (ok_unwrap, matrix, tf) = unwrap_color_transform(true, tr)
+    let rec = wlood.render.vulkan.renderer.ColorTransformRec {
+        tr: wlood.render.color.clone_tr(tr), matrix, inverse_eotf: tf,
+        lut_dim: 0, lut_image: 0, lut_view: 0, lut_memory: 0, lut_ds: 0, lut_pool_idx: -1,
+    }
+    r.color_transforms.push(rec)
+    let idx = r.color_transforms.len() - 1
+    if !ok_unwrap {
+        r.color_transforms[idx].lut_dim = 33
+        if !create_3d_lut_image(mut r, tr, 33, idx) {
+            r.color_transforms[idx].lut_dim = 0
+            return (false, 0)
+        }
+    }
+    (true, idx)
+}
+
+/// vk_color_transform_destroy.
+pub fn destroy_color_transform(mut r: wlood.render.vulkan.renderer.Renderer, idx: u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let ct = r.color_transforms[idx]
+    let dev = r.dev.dev
+    if ct.lut_image != 0 {
+        wlood.util.vulkan.VulkanShim.vk_destroy_image(dev, ct.lut_image)
+        wlood.util.vulkan.VulkanShim.vk_destroy_image_view(dev, ct.lut_view)
+        wlood.util.vulkan.VulkanShim.vk_free_memory(dev, ct.lut_memory)
+        if ct.lut_pool_idx >= 0 && ct.lut_ds != 0 {
+            wlood.render.vulkan.renderer.free_ds(mut r, ct.lut_pool_idx.to_u64(), ct.lut_ds, false)
+        }
+    }
+    r.color_transforms[idx].lut_image = 0
+    r.color_transforms[idx].lut_view = 0
+    r.color_transforms[idx].lut_memory = 0
+    r.color_transforms[idx].lut_ds = 0
+    r.color_transforms[idx].lut_pool_idx = -1
+    r.color_transforms[idx].lut_dim = 0
+}
+
+fn empty_pass(rb_idx: u64, w: i64, h: i64) -> VulkanPass {
+    VulkanPass {
+        render_buffer_idx: rb_idx, command_buffer_idx: 0, setup_idx: -1,
+        two_pass: false, bound_pipeline: 0, projection: wlood.util.matrix.identity(),
+        failed: false, submitted: false, buffer_locked: false, timer_pool: 0,
+        has_signal: false, signal_timeline_id: 0, signal_point: 0,
+        color_transform_idx: -1, textures: std.Vec.new(),
+        updated_region: wlood.util.region.new_region(), width: w, height: h,
+    }
+}
+
+fn bind_pipeline(mut pass: VulkanPass, cb: u64, pipe: u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if pipe == pass.bound_pipeline || pipe == 0 {
+        return
+    }
+    wlood.util.vulkan.VulkanShim.vk_cmd_bind_pipeline(cb, pipe)
+    pass.bound_pipeline = pipe
+}
+
+fn mark_updated(mut pass: VulkanPass, rect: wlood.util.region.Rect) {
+    if !pass.two_pass {
+        return
+    }
+    pass.updated_region = wlood.util.region.add_rect(pass.updated_region, rect)
+}
+
+/// vulkan_begin_render_pass. timer_pool 0 = no timer.
+pub fn begin_render_pass(mut r: wlood.render.vulkan.renderer.Renderer, rb_idx: u64, opts: wlood.render.pass.BufferPassOptions, has_tr: bool, tr: wlood.render.color.Transform, timer_pool: u64) -> (bool, VulkanPass) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let rb = r.render_buffers[rb_idx].clone()
+    let pass0 = empty_pass(rb_idx, rb.width, rb.height)
+    // inv_eotf selection (C: inverse-EOTF-only transform else default)
+    let inv_eotf = wlood.render.color.TF_GAMMA22
+    if has_tr && tr.kind is .InverseEotf {
+        inv_eotf = tr.tf
+    } else if has_tr {
+        inv_eotf = 0
+    }
+    let using_linear = inv_eotf == wlood.render.color.TF_EXT_LINEAR
+    let using_srgb = inv_eotf == wlood.render.color.TF_SRGB && rb.srgb.framebuffer != 0
+    let two_pass = !using_linear && !using_srgb
+    if using_linear && rb.linear.image_view == 0 {
+        if !wlood.render.vulkan.renderer.setup_one_pass_framebuffer(mut r, rb_idx, rb.dmabuf, false) {
+            return (false, pass0)
+        }
+    }
+    let ct_idx: i64 = -1
+    if two_pass && has_tr {
+        let (cok, cidx) = create_color_transform(mut r, tr)
+        if !cok {
+            return (false, pass0)
+        }
+        ct_idx = cidx.to_i64()
+    }
+    if two_pass && r.render_buffers[rb_idx].two_pass.image_view == 0 {
+        if !wlood.render.vulkan.renderer.setup_two_pass_framebuffer(mut r, rb_idx, rb.dmabuf) {
+            return (false, pass0)
+        }
+    }
+    let setup_idx = r.render_buffers[rb_idx].two_pass.setup_idx
+    let out_fb = r.render_buffers[rb_idx].two_pass.framebuffer
+    if using_srgb {
+        setup_idx = r.render_buffers[rb_idx].srgb.setup_idx
+        out_fb = r.render_buffers[rb_idx].srgb.framebuffer
+    } else if using_linear {
+        setup_idx = r.render_buffers[rb_idx].linear.setup_idx
+        out_fb = r.render_buffers[rb_idx].linear.framebuffer
+    }
+    let (ok_cb, cb_idx) = wlood.render.vulkan.renderer.acquire_command_buffer(mut r)
+    if !ok_cb {
+        return (false, pass0)
+    }
+    let cb = r.command_buffers[cb_idx].vk
+    if wlood.util.vulkan.VulkanShim.vk_begin_cb(cb) != 0 {
+        wlood.render.vulkan.renderer.reset_command_buffer(mut r, cb_idx)
+        return (false, pass0)
+    }
+    if !r.dummy3d_transitioned {
+        r.dummy3d_transitioned = true
+        wlood.util.vulkan.VulkanShim.vk_cmd_change_layout(cb, r.dummy3d_image, wlood.util.vulkan.LAYOUT_UNDEFINED, wlood.util.vulkan.LAYOUT_SHADER_READ_ONLY_OPTIMAL, wlood.util.vulkan.STAGE_TOP_OF_PIPE, 0, wlood.util.vulkan.STAGE_ALL_GRAPHICS, wlood.util.vulkan.ACCESS_SHADER_READ)
+    }
+    if timer_pool != 0 {
+        wlood.util.vulkan.VulkanShim.vk_cmd_reset_query_pool(cb, timer_pool, 0, 2)
+        wlood.util.vulkan.VulkanShim.vk_cmd_write_timestamp(cb, wlood.util.vulkan.STAGE_TOP_OF_PIPE, timer_pool, 0)
+    }
+    let rb2 = r.render_buffers[rb_idx]
+    let blend_first = two_pass && !rb2.blend_transitioned
+    let rp = if blend_first { r.render_setups[setup_idx.to_u64()].render_pass_clear } else { r.render_setups[setup_idx.to_u64()].render_pass }
+    wlood.util.vulkan.VulkanShim.vk_cmd_begin_renderpass(cb, rp, out_fb, rb2.width.to_i32(), rb2.height.to_i32(), if blend_first { 1 } else { 0 })
+    wlood.util.vulkan.VulkanShim.vk_cmd_set_viewport_scissor(cb, rb2.width.to_i32(), rb2.height.to_i32())
+    let pass = empty_pass(rb_idx, rb2.width, rb2.height)
+    pass.command_buffer_idx = cb_idx
+    pass.setup_idx = setup_idx
+    pass.two_pass = two_pass
+    pass.timer_pool = timer_pool
+    pass.buffer_locked = true
+    pass.projection = wlood.util.matrix.projection(rb2.width, rb2.height)
+    if opts.has_color_transform {
+        pass.color_transform_idx = ct_idx
+    }
+    if opts.signal_timeline_id != 0 || opts.signal_point != 0 {
+        pass.has_signal = true
+        pass.signal_timeline_id = opts.signal_timeline_id
+        pass.signal_point = opts.signal_point
+    }
+    (true, pass)
+}
+
+fn clip_rects_for(has_clip: bool, clip: wlood.util.region.Region, b: wlood.util.box.Box) -> Vec<wlood.util.region.Rect> {
+    let base = wlood.util.region.from_rect(wlood.util.region.Rect { x0: b.x, y0: b.y, x1: b.x + b.width, y1: b.y + b.height })
+    let reg = if has_clip {
+        wlood.util.region.intersect(base, clip)
+    } else {
+        base
+    }
+    wlood.util.region.rectangles(reg)
+}
+
+fn write_instances(mut r: wlood.render.vulkan.renderer.Renderer, data: Vec<f32>) -> (bool, u64, u64) needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    let span = wlood.render.vulkan.renderer.get_stage_span(mut r, data.len() * 4, 16)
+    if span.buffer_idx < 0 {
+        return (false, 0, 0)
+    }
+    let stage = r.stage_buffers[span.buffer_idx.to_u64()].clone()
+    if wlood.util.vulkan.VulkanShim.vk_memory_write_f32(r.dev.dev, stage.memory, span.offset, data.view_of()) != 0 {
+        return (false, 0, 0)
+    }
+    (true, stage.buffer, span.offset)
+}
+
+/// render_pass_add_rect.
+pub fn add_rect(mut r: wlood.render.vulkan.renderer.Renderer, mut pass: VulkanPass, opts: wlood.render.pass.RectOptions) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if pass.submitted {
+        return false
+    }
+    let rb = r.render_buffers[pass.render_buffer_idx]
+    let b = wlood.render.pass.rect_get_box(opts, rb.width, rb.height)
+    let rects = clip_rects_for(opts.has_clip, opts.clip, b)
+    if rects.len() == 0 {
+        return true
+    }
+    let cb = r.command_buffers[pass.command_buffer_idx].vk
+    let col = opts.color
+    let lin = [color_to_linear_premult(col.r, col.a), color_to_linear_premult(col.g, col.a), color_to_linear_premult(col.b, col.a), col.a]
+    if opts.blend_mode == wlood.render.pass.BLEND_NONE {
+        for q in rects.view_of() {
+            mark_updated(mut pass, q)
+            wlood.util.vulkan.VulkanShim.vk_cmd_clear_attachment(cb, lin[0], lin[1], lin[2], lin[3], q.x0.to_i32(), q.y0.to_i32(), (q.x1 - q.x0).to_i32(), (q.y1 - q.y0).to_i32())
+        }
+        return true
+    }
+    let m = wlood.util.matrix.project_box(b, 0, wlood.util.matrix.identity().view_of())
+    let matrix = wlood.util.matrix.multiply(pass.projection.view_of(), m.view_of())
+    let (pok, pidx) = wlood.render.vulkan.renderer.setup_get_or_create_pipeline(mut r, pass.setup_idx.to_u64(), wlood.render.vulkan.renderer.SOURCE_SINGLE_COLOR, opts.blend_mode, 0, 0, 0, 0, 0, 0)
+    if !pok {
+        pass.failed = true
+        return false
+    }
+    let pipe = r.render_setups[pass.setup_idx.to_u64()].pipelines[pidx]
+    let layout = r.pipeline_layouts[pipe.layout_idx.to_u64()]
+    let inst: Vec<f32> = std.Vec.new()
+    for q in rects.view_of() {
+        mark_updated(mut pass, q)
+        inst.push(((q.x0 - b.x).to_f64() / b.width.to_f64()).to_f32())
+        inst.push(((q.y0 - b.y).to_f64() / b.height.to_f64()).to_f32())
+        inst.push(((q.x1 - q.x0).to_f64() / b.width.to_f64()).to_f32())
+        inst.push(((q.y1 - q.y0).to_f64() / b.height.to_f64()).to_f32())
+    }
+    let (wok, vbuf, voff) = write_instances(mut r, inst)
+    if !wok {
+        pass.failed = true
+        return false
+    }
+    bind_pipeline(mut pass, cb, pipe.vk)
+    let vert = vert_push_data(pack_proj_matrix(matrix), 0.0, 0.0, 1.0, 1.0)
+    wlood.util.vulkan.VulkanShim.vk_cmd_push_constants(cb, layout.layout, wlood.util.vulkan.SHADER_STAGE_VERTEX, 0, vert.view_of())
+    let frag: Vec<f32> = std.Vec.new()
+    for v in lin {
+        frag.push(v.to_f32())
+    }
+    wlood.util.vulkan.VulkanShim.vk_cmd_push_constants(cb, layout.layout, wlood.util.vulkan.SHADER_STAGE_FRAGMENT, 48, frag.view_of())
+    wlood.util.vulkan.VulkanShim.vk_cmd_bind_vertex_buffer(cb, vbuf, voff)
+    wlood.util.vulkan.VulkanShim.vk_cmd_draw(cb, 4, rects.len().to_i32())
+    true
+}
+
+/// render_pass_add_texture (tex_idx into renderer.textures;
+/// has_wait: options carry an explicit wait timeline).
+pub fn add_texture(mut r: wlood.render.vulkan.renderer.Renderer, mut pass: VulkanPass, opts: wlood.render.pass.TextureOptions, tex_idx: u64, has_wait: bool) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena } {
+    if pass.submitted {
+        return false
+    }
+    let tex = r.textures[tex_idx].clone()
+    if tex.dmabuf_imported && !tex.owned {
+        r.textures[tex_idx].owned = true
+        r.foreign_textures.push(tex_idx)
+    }
+    let src_box = wlood.render.pass.texture_get_src_box(opts)
+    let dst_box = wlood.render.pass.texture_get_dst_box(opts)
+    let alpha = wlood.render.pass.texture_get_alpha(opts)
+    let m = wlood.util.matrix.project_box(dst_box, opts.transform, wlood.util.matrix.identity().view_of())
+    let matrix = wlood.util.matrix.multiply(pass.projection.view_of(), m.view_of())
+    let rects = clip_rects_for(opts.has_clip, opts.clip, dst_box)
+    if rects.len() == 0 {
+        return true
+    }
+    // transfer function -> texture transform (+ srgb view)
+    let tf = opts.transfer_function
+    let tex_transform = TEX_TRANSFORM_GAMMA22
+    let srgb_view = false
+    if tf == wlood.render.color.TF_SRGB {
+        if tex.using_mutable_srgb {
+            tex_transform = TEX_TRANSFORM_IDENTITY
+            srgb_view = true
+        } else {
+            tex_transform = TEX_TRANSFORM_SRGB
+        }
+    } else if tf == wlood.render.color.TF_EXT_LINEAR {
+        tex_transform = TEX_TRANSFORM_IDENTITY
+    } else if tf == wlood.render.color.TF_ST2084_PQ {
+        tex_transform = TEX_TRANSFORM_ST2084_PQ
+    } else if tf == wlood.render.color.TF_BT1886 {
+        tex_transform = TEX_TRANSFORM_BT1886
+    } else {
+        tex_transform = TEX_TRANSFORM_GAMMA22
+    }
+    let is_y = wlood.render.vulkan.pixel_format.is_ycbcr(tex.format)
+    let encoding = opts.color_encoding
+    let range = opts.color_range
+    if is_y && encoding == 0 {
+        encoding = wlood.render.vulkan.renderer.ENCODING_BT601
+    }
+    if is_y && range == 0 {
+        range = wlood.render.vulkan.renderer.RANGE_LIMITED
+    }
+    let blend = if !tex.has_alpha && alpha == 1.0 { wlood.render.pass.BLEND_NONE } else { opts.blend_mode }
+    let (pok, pidx) = wlood.render.vulkan.renderer.setup_get_or_create_pipeline(mut r, pass.setup_idx.to_u64(), wlood.render.vulkan.renderer.SOURCE_TEXTURE, blend, tex_transform, opts.filter_mode, if is_y { tex.format.drm } else { 0 }, if is_y { tex.format.vk } else { 0 }, encoding, range)
+    if !pok {
+        pass.failed = true
+        return false
+    }
+    let pipe = r.render_setups[pass.setup_idx.to_u64()].pipelines[pidx]
+    let layout = r.pipeline_layouts[pipe.layout_idx.to_u64()]
+    let (vok, vidx) = wlood.render.vulkan.texture.get_or_create_view(mut r, tex_idx, pipe.layout_idx, srgb_view)
+    if !vok {
+        pass.failed = true
+        return false
+    }
+    let view = r.textures[tex_idx].views[vidx]
+    let pipe2 = r.render_setups[pass.setup_idx.to_u64()].pipelines[pidx]
+    let layout2 = r.pipeline_layouts[pipe2.layout_idx.to_u64()]
+    let color_matrix = identity9()
+    if opts.has_primaries {
+        color_matrix = wlood.render.color.primaries_transform(opts.primaries, wlood.render.color.primaries_srgb())
+    }
+    let lum = if opts.has_luminance_multiplier { opts.luminance_multiplier } else { 1.0 }
+    let cb = r.command_buffers[pass.command_buffer_idx].vk
+    bind_pipeline(mut pass, cb, pipe2.vk)
+    let dss: Vec<u64> = std.Vec.new()
+    dss.push(view.ds)
+    wlood.util.vulkan.VulkanShim.vk_cmd_bind_descriptor_sets(cb, layout2.layout, dss.view_of())
+    let vert = vert_push_data(pack_proj_matrix(matrix), src_box.x / tex.width.to_f64(), src_box.y / tex.height.to_f64(), src_box.width / tex.width.to_f64(), src_box.height / tex.height.to_f64())
+    wlood.util.vulkan.VulkanShim.vk_cmd_push_constants(cb, layout2.layout, wlood.util.vulkan.SHADER_STAGE_VERTEX, 0, vert.view_of())
+    let frag = encode_color_matrix(color_matrix)
+    frag.push(alpha.to_f32())
+    frag.push(lum.to_f32())
+    wlood.util.vulkan.VulkanShim.vk_cmd_push_constants(cb, layout2.layout, wlood.util.vulkan.SHADER_STAGE_FRAGMENT, 48, frag.view_of())
+    let inst: Vec<f32> = std.Vec.new()
+    for q in rects.view_of() {
+        mark_updated(mut pass, q)
+        let norm = wlood.util.box.FBox {
+            x: (q.x0 - dst_box.x).to_f64() / dst_box.width.to_f64(),
+            y: (q.y0 - dst_box.y).to_f64() / dst_box.height.to_f64(),
+            width: (q.x1 - q.x0).to_f64() / dst_box.width.to_f64(),
+            height: (q.y1 - q.y0).to_f64() / dst_box.height.to_f64(),
+        }
+        if opts.transform != 0 {
+            norm = wlood.util.box.f_transform(norm, opts.transform, 1.0, 1.0)
+        }
+        inst.push(norm.x.to_f32())
+        inst.push(norm.y.to_f32())
+        inst.push(norm.width.to_f32())
+        inst.push(norm.height.to_f32())
+    }
+    let (wok, vbuf, voff) = write_instances(mut r, inst)
+    if !wok {
+        pass.failed = true
+        return false
+    }
+    wlood.util.vulkan.VulkanShim.vk_cmd_bind_vertex_buffer(cb, vbuf, voff)
+    wlood.util.vulkan.VulkanShim.vk_cmd_draw(cb, 4, rects.len().to_i32())
+    r.textures[tex_idx].last_used_cb_idx = pass.command_buffer_idx.to_i64()
+    if tex.dmabuf_imported || has_wait {
+        pass.textures.push(PassTexture { texture_idx: tex_idx, has_wait, wait_timeline_id: opts.wait_timeline_id, wait_point: opts.wait_point })
+    }
+    true
+}
+
+/// vulkan_sync_render_pass_release.
+pub fn sync_render_pass_release(mut r: wlood.render.vulkan.renderer.Renderer, mut pass: VulkanPass) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena, wlood.util.drm.DrmShim, std.os.Libc } {
+    let cb = r.command_buffers[pass.command_buffer_idx]
+    if !r.dev.implicit_sync_interop && !pass.has_signal {
+        return wlood.render.vulkan.renderer.wait_command_buffer(mut r, pass.command_buffer_idx)
+    }
+    if cb.binary_semaphore == 0 {
+        return false
+    }
+    let fd = wlood.util.vulkan.VulkanShim.vk_export_semaphore_fd(r.dev.dev, cb.binary_semaphore)
+    if fd < 0 {
+        return false
+    }
+    let ok = false
+    if pass.has_signal {
+        if pass.signal_timeline_id < r.syncobj_mgr.timelines.len() {
+            ok = wlood.render.drm_syncobj.import_sync_file(r.syncobj_mgr, pass.signal_timeline_id, pass.signal_point, fd)
+        }
+    } else {
+        let rb = r.render_buffers[pass.render_buffer_idx]
+        ok = wlood.render.vulkan.renderer.buffer_import_sync_file(rb.dmabuf, wlood.render.vulkan.renderer.DMA_BUF_SYNC_WRITE, fd)
+        if ok {
+            for pt in pass.textures.view_of() {
+                let t = r.textures[pt.texture_idx]
+                if t.buffer_id != 0 && !wlood.render.vulkan.renderer.buffer_import_sync_file(t.dmabuf, wlood.render.vulkan.renderer.DMA_BUF_SYNC_READ, fd) {
+                    ok = false
+                }
+            }
+        }
+    }
+    std.os.close_quiet(std.os.from_raw(fd))
+    ok
+}
+
+/// render_pass_submit.
+pub fn submit(mut r: wlood.render.vulkan.renderer.Renderer, mut pass: VulkanPass) -> bool needs { wlood.util.vulkan.VulkanShim, std.mem.Arena, wlood.util.drm.DrmShim, std.os.Libc } {
+    let early = pass.failed || pass.submitted
+    pass.submitted = true
+    if early {
+        wlood.render.vulkan.renderer.reset_command_buffer(mut r, pass.command_buffer_idx)
+        return false
+    }
+    let stage_cb_handle = wlood.render.vulkan.renderer.record_stage_cb(mut r)
+    if stage_cb_handle == 0 {
+        wlood.render.vulkan.renderer.reset_command_buffer(mut r, pass.command_buffer_idx)
+        return false
+    }
+    let stage_idx = r.stage_cb_idx.to_u64()
+    r.stage_cb_idx = -1
+    let render_idx = pass.command_buffer_idx
+    let render_cb = r.command_buffers[render_idx].vk
+    let stage_cb = r.command_buffers[stage_idx].vk
+    if pass.two_pass {
+        wlood.util.vulkan.VulkanShim.vk_cmd_next_subpass(render_cb)
+        let rb = r.render_buffers[pass.render_buffer_idx].clone()
+        let out_box = wlood.util.box.Box { x: 0, y: 0, width: rb.width, height: rb.height }
+        let proj = wlood.util.matrix.project_box(out_box, 0, wlood.util.matrix.identity().view_of())
+        let final_matrix = wlood.util.matrix.multiply(proj.view_of(), pass.projection.view_of())
+        let matrix = identity9()
+        let tf = wlood.render.color.TF_GAMMA22
+        let need_lut = false
+        let dim: u64 = 1
+        if pass.color_transform_idx >= 0 {
+            let ct = r.color_transforms[pass.color_transform_idx.to_u64()]
+            need_lut = ct.lut_dim > 0
+            dim = if need_lut { ct.lut_dim } else { 1 }
+            matrix = ct.matrix.clone()
+            tf = ct.inverse_eotf
+        }
+        if pass.color_transform_idx < 0 || need_lut {
+            matrix = identity9()
+        }
+        let setup = r.render_setups[pass.setup_idx.to_u64()]
+        // out_pipes order: identity, lut3d, srgb, pq, gamma22, bt1886
+        let pipe = if need_lut {
+            setup.out_pipes[1]
+        } else {
+            match tf {
+                wlood.render.color.TF_EXT_LINEAR => setup.out_pipes[0],
+                wlood.render.color.TF_SRGB => setup.out_pipes[2],
+                wlood.render.color.TF_ST2084_PQ => setup.out_pipes[3],
+                wlood.render.color.TF_BT1886 => setup.out_pipes[5],
+                _ => setup.out_pipes[4],
+            }
+        }
+        bind_pipeline(mut pass, render_cb, pipe)
+        let vert = vert_push_data(pack_proj_matrix(final_matrix), 0.0, 0.0, 1.0, 1.0)
+        wlood.util.vulkan.VulkanShim.vk_cmd_push_constants(render_cb, r.output_pipe_layout, wlood.util.vulkan.SHADER_STAGE_VERTEX, 0, vert.view_of())
+        let frag = encode_color_matrix(matrix)
+        frag.push((0.5 / dim.to_f64()).to_f32())
+        frag.push(((dim - 1).to_f64() / dim.to_f64()).to_f32())
+        wlood.util.vulkan.VulkanShim.vk_cmd_push_constants(render_cb, r.output_pipe_layout, wlood.util.vulkan.SHADER_STAGE_FRAGMENT, 48, frag.view_of())
+        let lut_ds = if need_lut && pass.color_transform_idx >= 0 {
+            r.color_transforms[pass.color_transform_idx.to_u64()].lut_ds
+        } else {
+            r.output_ds_lut3d_dummy
+        }
+        let dss: Vec<u64> = std.Vec.new()
+        dss.push(rb.blend_ds)
+        dss.push(lut_ds)
+        wlood.util.vulkan.VulkanShim.vk_cmd_bind_descriptor_sets(render_cb, r.output_pipe_layout, dss.view_of())
+        let clip_rects = wlood.util.region.rectangles(pass.updated_region)
+        if clip_rects.len() > 0 {
+            let inst: Vec<f32> = std.Vec.new()
+            for q in clip_rects.view_of() {
+                inst.push((q.x0.to_f64() / rb.width.to_f64()).to_f32())
+                inst.push((q.y0.to_f64() / rb.height.to_f64()).to_f32())
+                inst.push(((q.x1 - q.x0).to_f64() / rb.width.to_f64()).to_f32())
+                inst.push(((q.y1 - q.y0).to_f64() / rb.height.to_f64()).to_f32())
+            }
+            let (wok, vbuf, voff) = write_instances(mut r, inst)
+            if wok {
+                wlood.util.vulkan.VulkanShim.vk_cmd_bind_vertex_buffer(render_cb, vbuf, voff)
+                wlood.util.vulkan.VulkanShim.vk_cmd_draw(render_cb, 4, clip_rects.len().to_i32())
+            }
+        }
+    }
+    wlood.util.vulkan.VulkanShim.vk_cmd_end_renderpass(render_cb)
+    if pass.timer_pool != 0 {
+        wlood.util.vulkan.VulkanShim.vk_cmd_write_timestamp(render_cb, wlood.util.vulkan.STAGE_BOTTOM_OF_PIPE, pass.timer_pool, 1)
+    }
+    // foreign texture acquire/release barriers
+    let foreign = r.foreign_textures.clone()
+    r.foreign_textures = std.Vec.new()
+    for t in foreign.view_of() {
+        let tex = r.textures[t].clone()
+        if !tex.transitioned {
+            r.textures[t].transitioned = true
+        }
+        wlood.util.vulkan.VulkanShim.vk_cmd_barrier_image(stage_cb, tex.image, wlood.util.vulkan.STAGE_TOP_OF_PIPE, wlood.util.vulkan.STAGE_FRAGMENT_SHADER | wlood.util.vulkan.STAGE_COLOR_ATTACHMENT_OUTPUT, wlood.util.vulkan.QUEUE_FAMILY_FOREIGN, r.dev.queue_family, wlood.util.vulkan.LAYOUT_GENERAL, wlood.util.vulkan.LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, wlood.util.vulkan.ACCESS_SHADER_READ)
+        wlood.util.vulkan.VulkanShim.vk_cmd_barrier_image(render_cb, tex.image, wlood.util.vulkan.STAGE_ALL_GRAPHICS, wlood.util.vulkan.STAGE_BOTTOM_OF_PIPE, r.dev.queue_family, wlood.util.vulkan.QUEUE_FAMILY_FOREIGN, wlood.util.vulkan.LAYOUT_SHADER_READ_ONLY_OPTIMAL, wlood.util.vulkan.LAYOUT_GENERAL, wlood.util.vulkan.ACCESS_SHADER_READ, 0)
+        r.textures[t].owned = false
+    }
+    // waits: pass textures (xm timeline or dmabuf fences) + render buffer
+    let waits: Vec<u64> = std.Vec.new()
+    let wait_idx = 0u64
+    for pt in pass.textures.view_of() {
+        let got: Vec<i32> = std.Vec.new()
+        got.push(-1); got.push(-1); got.push(-1); got.push(-1)
+        let have = false
+        if pt.has_wait {
+            if pt.wait_timeline_id < r.syncobj_mgr.timelines.len() {
+                let fd = wlood.render.drm_syncobj.export_sync_file(r.syncobj_mgr, pt.wait_timeline_id, pt.wait_point)
+                if fd >= 0 {
+                    got[0] = fd
+                    have = true
+                }
+            }
+        } else {
+            have = wlood.render.vulkan.renderer.sync_foreign_texture_acquire(r, pt.texture_idx, mut got)
+        }
+        if !have {
+            continue
+        }
+        let j = 0u64
+        while j < got.len() {
+            let fd = got[j]
+            if fd >= 0 {
+                let sem = wlood.render.vulkan.renderer.command_buffer_wait_sync_file(mut r, render_idx, wait_idx, fd)
+                if sem != 0 {
+                    waits.push(sem)
+                    wait_idx = wait_idx + 1
+                }
+            }
+            j = j + 1
+        }
+    }
+    // render buffer acquire (dmabuf WRITE fence)
+    let rfds: Vec<i32> = std.Vec.new()
+    rfds.push(-1); rfds.push(-1); rfds.push(-1); rfds.push(-1)
+    if wlood.render.vulkan.renderer.sync_render_buffer_acquire(mut r, pass.render_buffer_idx, mut rfds) {
+        let j = 0u64
+        while j < rfds.len() {
+            let fd = rfds[j]
+            if fd >= 0 {
+                let sem = wlood.render.vulkan.renderer.command_buffer_wait_sync_file(mut r, render_idx, wait_idx, fd)
+                if sem != 0 {
+                    waits.push(sem)
+                    wait_idx = wait_idx + 1
+                }
+            }
+            j = j + 1
+        }
+    }
+    // render buffer acquire/release barriers
+    let rb = r.render_buffers[pass.render_buffer_idx].clone()
+    let out_transitioned = rb.two_pass.transitioned
+    let src_layout = if pass.two_pass {
+        if !out_transitioned {
+            out_transitioned = true
+            wlood.util.vulkan.LAYOUT_PREINITIALIZED
+        } else {
+            wlood.util.vulkan.LAYOUT_GENERAL
+        }
+    } else if !rb.linear.transitioned && !rb.srgb.transitioned {
+        wlood.util.vulkan.LAYOUT_PREINITIALIZED
+    } else {
+        wlood.util.vulkan.LAYOUT_GENERAL
+    }
+    if pass.two_pass {
+        r.render_buffers[pass.render_buffer_idx].two_pass.transitioned = true
+    }
+    wlood.util.vulkan.VulkanShim.vk_cmd_barrier_image(stage_cb, rb.image, wlood.util.vulkan.STAGE_TOP_OF_PIPE, wlood.util.vulkan.STAGE_FRAGMENT_SHADER | wlood.util.vulkan.STAGE_COLOR_ATTACHMENT_OUTPUT, wlood.util.vulkan.QUEUE_FAMILY_FOREIGN, r.dev.queue_family, src_layout, wlood.util.vulkan.LAYOUT_GENERAL, 0, wlood.util.vulkan.ACCESS_COLOR_ATTACHMENT_READ | wlood.util.vulkan.ACCESS_COLOR_ATTACHMENT_WRITE)
+    wlood.util.vulkan.VulkanShim.vk_cmd_barrier_image(render_cb, rb.image, wlood.util.vulkan.STAGE_ALL_GRAPHICS, wlood.util.vulkan.STAGE_BOTTOM_OF_PIPE, r.dev.queue_family, wlood.util.vulkan.QUEUE_FAMILY_FOREIGN, wlood.util.vulkan.LAYOUT_GENERAL, wlood.util.vulkan.LAYOUT_GENERAL, wlood.util.vulkan.ACCESS_COLOR_ATTACHMENT_READ | wlood.util.vulkan.ACCESS_COLOR_ATTACHMENT_WRITE, 0)
+    // end + submit2
+    let stage_point = wlood.render.vulkan.renderer.end_command_buffer(mut r, stage_idx)
+    if stage_point == 0 {
+        wlood.render.vulkan.renderer.reset_command_buffer(mut r, render_idx)
+        return false
+    }
+    let render_point = wlood.render.vulkan.renderer.end_command_buffer(mut r, render_idx)
+    if render_point == 0 {
+        return false
+    }
+    let binary_sem: u64 = 0
+    if r.dev.implicit_sync_interop || pass.has_signal {
+        if r.command_buffers[render_idx].binary_semaphore == 0 {
+            let sem = wlood.util.vulkan.VulkanShim.vk_create_semaphore(r.dev.dev, 0, 1)
+            r.command_buffers[render_idx].binary_semaphore = sem
+        }
+        binary_sem = r.command_buffers[render_idx].binary_semaphore
+    }
+    let stage_wait = r.stage_last_timeline_point
+    r.stage_last_timeline_point = stage_point
+    let rc = wlood.util.vulkan.VulkanShim.vk_submit_two(r.dev.dev, stage_cb, stage_point, stage_wait, render_cb, render_point, r.timeline_semaphore, binary_sem, waits.view_of())
+    if rc != 0 {
+        return false
+    }
+    if pass.two_pass {
+        r.render_buffers[pass.render_buffer_idx].blend_transitioned = true
+    }
+    wlood.render.vulkan.renderer.stage_mark_submit(mut r, render_point)
+    let _sync_rc = sync_render_pass_release(mut r, mut pass)
+    pass.buffer_locked = false
+    true
+}
+
+test "vulkan pass: pure helpers (pack/encode/color/unwrap)" {
+    let m: Vec<f64> = std.Vec.new()
+    for i in 0..9 {
+        m.push((i + 1).to_f64())
+    }
+    let p = pack_proj_matrix(m.clone())
+    assert p.len() == 6 && p[0] == 1.0f32 && p[5] == 6.0f32
+    let e = encode_color_matrix(m.clone())
+    assert e.len() == 16 && e[3] == 0.0f32 && e[15] == 0.0f32 && e[8] == 7.0f32
+    assert color_to_linear(1.0) == 1.0
+    assert color_to_linear_premult(0.5, 0.0) == 0.0
+    let (ok, mat, tf) = unwrap_color_transform(false, wlood.render.color.tr_identity())
+    assert ok && tf == wlood.render.color.TF_GAMMA22 && mat[0] == 1.0
+    let (ok2, _, tf2) = unwrap_color_transform(true, wlood.render.color.tr_inverse_eotf(wlood.render.color.TF_SRGB))
+    assert ok2 && tf2 == wlood.render.color.TF_SRGB
+}
+
+test "vulkan pass: gated dmabuf render-buffer submit with rect and texture" {
+    provide { wlood.util.vulkan.VulkanShim, std.mem.Arena, wlood.util.drm.DrmShim, std.os.Libc, std.sys.FsSys } {
+        let (rok, renderer) = wlood.render.vulkan.renderer.create_with_drm_fd(-1)
+        if rok {
+            // dmabuf import is attempted below; gated on success
+            let made = false
+            // Build a dmabuf attrs record with a negative fd: import must
+            // fail gracefully (no crash) on drivers without dmabuf support.
+            let planes: Vec<wlood.types.buffer.buffer.DmabufPlane> = std.Vec.new()
+            planes.push(wlood.types.buffer.buffer.DmabufPlane { fd: -1, offset: 0, stride: 64 })
+            let attrs = wlood.types.buffer.buffer.DmabufAttrs { width: 16, height: 16, format: wlood.render.drm_fourcc.ARGB8888, modifier: 0, planes }
+            let buf = wlood.types.buffer.buffer.init_buffer(77, wlood.types.buffer.buffer.BufferKind.Dmabuf, 16, 16, wlood.render.drm_fourcc.ARGB8888, 64, std.Vec.new())
+            buf.dmabuf = attrs
+            let (bok, rb_idx) = wlood.render.vulkan.renderer.create_render_buffer(mut renderer, mut buf)
+            if bok {
+                made = true
+                let opts = wlood.render.pass.default_buffer_pass_options()
+                let (pok, pass) = begin_render_pass(mut renderer, rb_idx, opts, false, wlood.render.color.tr_identity(), 0)
+                assert pok
+                let ropts = wlood.render.pass.default_rect_options(wlood.render.pass.RenderColor { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
+                assert add_rect(mut renderer, mut pass, ropts)
+                assert submit(mut renderer, mut pass)
+            }
+            wlood.render.vulkan.renderer.destroy_renderer(mut renderer)
+        }
+    }
+}

@@ -1,0 +1,758 @@
+/// Converted from wlroots `backend/x11/output.c`:
+/// X11 output create (1024x768 custom mode, X11-N name,
+/// make/model from xcb setup, window with exposure+structure
+/// events, XInput + Present selection, WM_PROTOCOLS /
+/// _VARIABLE_REFRESH properties, adaptive sync on), custom
+/// mode via ConfigureWindow, test (supported-state mask, buffer
+/// size/format/stride, refresh rejection), commit (map/unmap,
+/// Present pixmap with XFixes damage region, notify-msc when
+/// bufferless), dmabuf/shm buffer import to pixmaps (shm fd
+/// attach, with a put-image copy fallback when shm attach is
+/// unavailable), cursor picture/cursor setting, and
+/// Present idle/complete handling.
+///
+/// Adaptations:
+/// - The static `last_output_num` becomes the core backend's
+///   `next_output_num` counter (no globals in Blood).
+/// - `wl_list` buffers become Vec<X11BufferRec> in the shared
+///   backend state; "buffer destroy listener" becomes explicit
+///   release in `release_buffer` (present-idle / output destroy).
+/// - Buffer import failures return -1/0 pixmap exactly as C
+///   returns XCB_PIXMAP_NONE; the copy fallback (create pixmap
+///   + GC + PutImage from the Blood buffer's data) covers the
+///   no-shm-attach case the shim cannot serve.
+/// - Cursor textures: C reads pixels through the renderer; here
+///   the caller supplies ARGB pixel bytes (the same bytes the
+///   texture read would produce), then the identical
+///   pixmap/picture/GC/PutImage sequence runs via the shim.
+/// - Present events return a PresentRecord (C signals).
+namespace wlood.backend.x11.output
+
+pub const ATOM_ATOM: u32 = 4
+pub const ATOM_CARDINAL: u32 = 6
+pub const PRESENT_COMPLETE_MODE_FLIP: u32 = 1
+pub const PRESENT_COMPLETE_MODE_SKIP: u32 = 2
+pub const PRESENT_EVENT_IDLE_NOTIFY: u32 = 2
+pub const PRESENT_EVENT_COMPLETE_NOTIFY: u32 = 1
+pub const PRESENT_ZERO_COPY: u64 = 8
+
+/// SUPPORTED_OUTPUT_STATE (backend-optional|buffer|enabled|
+/// mode|adaptive-sync).
+pub const SUPPORTED: u64 = wlood.types.output.state.ST_BACKEND_OPTIONAL | wlood.types.output.state.ST_BUFFER | wlood.types.output.state.ST_ENABLED | wlood.types.output.state.ST_MODE | wlood.types.output.state.ST_ADAPTIVE_SYNC_ENABLED
+
+pub struct PresentRecord {
+    pub kind: i64,
+    pub output_idx: i64,
+    pub pixmap: u32,
+    pub serial: u32,
+    pub msc: u64,
+    pub ust: u64,
+    pub presented: bool,
+    pub zero_copy: bool,
+    pub frame_sent: bool,
+    pub when_sec: i64,
+    pub when_nsec: i64,
+}
+
+pub fn empty_present() -> PresentRecord {
+    PresentRecord { kind: 0, output_idx: -1, pixmap: 0, serial: 0, msc: 0, ust: 0, presented: false, zero_copy: false, frame_sent: false, when_sec: 0, when_nsec: 0 }
+}
+
+/// parse_xcb_setup: make = vendor, model = "major.minor".
+pub fn setup_model(proto_major: i64, proto_minor: i64) -> str {
+    "${proto_major}.${proto_minor}".clone()
+}
+
+/// Pure record construction used by create_output and tests.
+/// Names X11-N, custom mode 1024x768, adaptive sync enabled,
+/// pointer/touch devices named after the output.
+pub fn make_output_record(b: wlood.backend.x11.backend.X11Backend, num: u64, win: u32) -> wlood.backend.x11.backend.X11Output {
+    let name = "X11-${num}".clone()
+    let o = wlood.types.output.output.new_output(name.clone())
+    wlood.types.output.output.set_custom_mode(mut o, 1024, 768, 0)
+    wlood.types.output.output.set_make_model_serial(mut o, b.vendor.clone(), setup_model(b.proto_major, b.proto_minor), "".clone())
+    wlood.types.output.output.set_description(mut o, "X11 output ${num}")
+    o.adaptive_sync_status = wlood.types.output.output.ADAPTIVE_SYNC_ENABLED
+    o.adaptive_sync_supported = true
+    let ptr = wlood.types.wlr_pointer.init_pointer(1000 + num * 10, 0, "x11-pointer")
+    let ptr2 = ptr
+    ptr2.output_name = name.clone()
+    let tch = wlood.types.wlr_touch.init_touch(1001 + num * 10, 0, "x11-touch")
+    let tch2 = tch
+    tch2.output_name = name.clone()
+    wlood.backend.x11.backend.X11Output {
+        output: o, win, present_event_id: 0, win_width: 1024, win_height: 768,
+        exposed: wlood.util.region.new_region(), last_msc: 0,
+        cursor_pic: 0, has_cursor_pic: false, cursor_hotx: 0, cursor_hoty: 0,
+        buffers: std.Vec.new(), touchpoints: std.Vec.new(),
+        pointer: ptr2, touch: tch2, destroyed: false,
+        title: "wlroots - ${name}".clone(),
+    }
+}
+
+/// Test/disconnected helper: append a record-mode output.
+pub fn make_output(mut b: wlood.backend.x11.backend.X11Backend, win: u32, width: i64, height: i64) -> u64 {
+    b.core.next_output_num = b.core.next_output_num + 1
+    let num = b.core.next_output_num
+    let rec = make_output_record(b, num, win)
+    let rec2 = rec
+    wlood.types.output.output.set_custom_mode(mut rec2.output, width, height, 0)
+    rec2.win_width = width
+    rec2.win_height = height
+    let idx = b.outputs.len()
+    b.outputs.push(rec2)
+    idx
+}
+
+pub fn output_name_at(b: wlood.backend.x11.backend.X11Backend, idx: u64) -> str {
+    if idx >= b.outputs.len() {
+        return "".clone()
+    }
+    b.outputs[idx].output.name.clone()
+}
+
+/// wlr_x11_output_create. False (and requested_outputs++) when
+/// the backend has not started, exactly as C.
+pub fn create_output(mut b: wlood.backend.x11.backend.X11Backend) -> bool needs { wlood.util.x11.X11Shim } {
+    if !b.core.started {
+        b.requested_outputs = b.requested_outputs + 1
+        return false
+    }
+    b.core.next_output_num = b.core.next_output_num + 1
+    let num = b.core.next_output_num
+    let rec = make_output_record(b, num, 0)
+    let rec2 = rec
+    if b.conn != 0 {
+        let win = wlood.util.x11.X11Shim.create_window(b.conn, b.depth.to_i32(), 0, 0, 1024, 768, b.visual, b.colormap, b.transparent_cursor)
+        rec2.win = win
+        let _xi = wlood.util.x11.X11Shim.select_xinput(b.conn, win)
+        rec2.present_event_id = wlood.util.x11.X11Shim.generate_id(b.conn)
+        let present_mask = 4 | 2
+        let _ps = wlood.util.x11.X11Shim.present_select_input(b.conn, rec2.present_event_id, win, present_mask)
+        if b.wm_protocols != 0 {
+            wlood.util.x11.X11Shim.change_property_u32(b.conn, win, b.wm_protocols, ATOM_ATOM, b.wm_delete_window)
+        }
+        if b.variable_refresh != 0 {
+            wlood.util.x11.X11Shim.change_property_u32(b.conn, win, b.variable_refresh, ATOM_CARDINAL, 1)
+        }
+        let title = rec2.title.clone()
+        if b.net_wm_name != 0 && b.utf8_string != 0 {
+            wlood.util.x11.X11Shim.change_property_bytes(b.conn, win, b.net_wm_name, b.utf8_string, std.bytes.of_str(title).view_of())
+        }
+        let _f = wlood.util.x11.X11Shim.flush(b.conn)
+    }
+    b.outputs.push(rec2)
+    true
+}
+
+/// output_test (pure): unsupported fields, buffer size/format/
+/// stride, adaptive-sync-off rejection, refresh rejection.
+pub fn test_output(b: wlood.backend.x11.backend.X11Backend, idx: u64, st: wlood.types.output.state.OutputState) -> bool {
+    if idx >= b.outputs.len() {
+        return false
+    }
+    let unsupported = st.committed & ~SUPPORTED
+    if unsupported != 0 {
+        return false
+    }
+    let o = b.outputs[idx].output
+    if (st.committed & wlood.types.output.state.ST_BUFFER) != 0 {
+        let (pw, ph) = wlood.types.output.state.pending_resolution(o, st)
+        if st.buffer.width != pw || st.buffer.height != ph {
+            return false
+        }
+        // Source crop: OutputState src box is the whole buffer
+        // by construction (see output.buffer_src_box), so the C
+        // crop check passes whenever sizes match.
+        let format = wlood.types.buffer.buffer.get_drm_format(st.buffer)
+        if format != b.x11_format.drm {
+            return false
+        }
+        let (has_shm, shm) = wlood.types.buffer.buffer.get_shm(st.buffer)
+        if has_shm {
+            let (known, info) = wlood.render.pixel_format.get_info(format)
+            if known && shm.stride != wlood.render.pixel_format.min_stride(info, shm.width) {
+                return false
+            }
+        }
+    }
+    if (st.committed & wlood.types.output.state.ST_ADAPTIVE_SYNC_ENABLED) != 0 {
+        if !st.adaptive_sync_enabled {
+            return false
+        }
+    }
+    if (st.committed & wlood.types.output.state.ST_MODE) != 0 {
+        if st.mode_type == wlood.types.output.state.MODE_CUSTOM && st.custom_refresh != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// output_set_custom_mode: ConfigureWindow checked; no-op when
+/// size unchanged. Disconnected (conn==0) updates bookkeeping
+/// only, so pure tests can drive sizing logic.
+pub fn set_custom_mode(mut b: wlood.backend.x11.backend.X11Backend, idx: u64, width: i64, height: i64, refresh: i64) -> bool needs { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb } {
+    if idx >= b.outputs.len() {
+        return false
+    }
+    if width == b.outputs[idx].win_width && height == b.outputs[idx].win_height {
+        return true
+    }
+    if b.conn != 0 {
+        if wlood.util.x11.X11Shim.configure_window(b.conn, b.outputs[idx].win, width.to_i32(), height.to_i32()) == 0 {
+            return false
+        }
+    }
+    b.outputs[idx].win_width = width
+    b.outputs[idx].win_height = height
+    wlood.types.output.output.set_custom_mode(mut b.outputs[idx].output, width, height, refresh)
+    let _p = wlood.backend.x11.input_device.update_pointer_position(mut b, idx, b.last_time_ms)
+    true
+}
+
+/// handle_x11_configure_notify: ignore 0 sizes; update window
+/// size and report whether a request-state emission is due.
+pub fn handle_configure_notify(mut b: wlood.backend.x11.backend.X11Backend, idx: u64, width: i64, height: i64) -> bool {
+    if idx >= b.outputs.len() {
+        return false
+    }
+    if width == 0 || height == 0 {
+        return false
+    }
+    b.outputs[idx].win_width = width
+    b.outputs[idx].win_height = height
+    let st = wlood.types.output.state.init_state()
+    wlood.types.output.state.set_custom_mode(mut st, width, height, 0)
+    let (emit, _changed) = wlood.types.output.output.request_state(b.outputs[idx].output, st)
+    emit
+}
+
+fn remove_buffer_rec(mut b: wlood.backend.x11.backend.X11Backend, out_idx: u64, rec_idx: u64) needs { std.os.Libc, wlood.util.x11.X11Shim } {
+    let pixmap = b.outputs[out_idx].buffers[rec_idx].pixmap
+    let _fired = wlood.types.buffer.buffer.unlock(mut b.outputs[out_idx].buffers[rec_idx].buffer)
+    if b.conn != 0 && pixmap != 0 {
+        wlood.util.x11.X11Shim.free_pixmap(b.conn, pixmap)
+    }
+    let kept: Vec<wlood.backend.x11.backend.X11BufferRec> = std.Vec.new()
+    let i = 0u64
+    while i < b.outputs[out_idx].buffers.len() {
+        if i != rec_idx {
+            let r = b.outputs[out_idx].buffers[i]
+            let nr = wlood.backend.x11.backend.X11BufferRec { pixmap: r.pixmap, buffer: wlood.types.wlr_compositor.clone_buffer(r.buffer), n_busy: r.n_busy }
+            kept.push(nr)
+        }
+        i = i + 1
+    }
+    b.outputs[out_idx].buffers = kept
+}
+
+/// destroy_x11_buffer / present-idle release: decrement busy,
+/// unlock; frees the pixmap and drops the record at zero busy.
+pub fn release_buffer_pixmap(mut b: wlood.backend.x11.backend.X11Backend, out_idx: u64, pixmap: u32) -> bool needs { wlood.util.x11.X11Shim, std.os.Libc } {
+    if out_idx >= b.outputs.len() {
+        return false
+    }
+    let i = 0u64
+    while i < b.outputs[out_idx].buffers.len() {
+        if b.outputs[out_idx].buffers[i].pixmap == pixmap {
+            if b.outputs[out_idx].buffers[i].n_busy > 0 {
+                b.outputs[out_idx].buffers[i].n_busy = b.outputs[out_idx].buffers[i].n_busy - 1
+            }
+            if b.outputs[out_idx].buffers[i].n_busy == 0 {
+                remove_buffer_rec(mut b, out_idx, i)
+            } else {
+                let _fired = wlood.types.buffer.buffer.unlock(mut b.outputs[out_idx].buffers[i].buffer)
+            }
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn import_shm_pixmap(b: wlood.backend.x11.backend.X11Backend, out_idx: u64, buffer: wlood.types.buffer.buffer.Buffer) -> u32 needs { wlood.util.x11.X11Shim } {
+    let (has_shm, shm) = wlood.types.buffer.buffer.get_shm(buffer)
+    if !has_shm || b.conn == 0 {
+        return 0
+    }
+    if shm.format != b.x11_format.drm {
+        return 0
+    }
+    let (known, info) = wlood.render.pixel_format.get_info(shm.format)
+    if known && shm.stride != wlood.render.pixel_format.min_stride(info, shm.width) {
+        return 0
+    }
+    if buffer.shm_fd < 0 {
+        return 0
+    }
+    let _ = out_idx
+    wlood.util.x11.X11Shim.shm_create_pixmap(b.conn, b.outputs[out_idx].win, shm.width.to_i32(), shm.height.to_i32(), b.x11_format.depth.to_i32(), buffer.shm_fd, shm.offset)
+}
+
+/// Copy fallback: pixmap + GC + PutImage from buffer data.
+fn import_copy_pixmap(b: wlood.backend.x11.backend.X11Backend, out_idx: u64, buffer: wlood.types.buffer.buffer.Buffer) -> u32 needs { wlood.util.x11.X11Shim } {
+    if b.conn == 0 {
+        return 0
+    }
+    let need = (buffer.stride * buffer.height).to_u64()
+    if buffer.data.len() < need || buffer.width <= 0 || buffer.height <= 0 {
+        return 0
+    }
+    let pixmap = wlood.util.x11.X11Shim.create_pixmap(b.conn, b.x11_format.depth.to_i32(), buffer.width.to_u64(), buffer.height.to_u64(), b.outputs[out_idx].win)
+    if pixmap == 0 {
+        return 0
+    }
+    let gc = wlood.util.x11.X11Shim.create_gc(b.conn, pixmap)
+    if gc != 0 {
+        let data: Vec<u8> = buffer.data.clone()
+        wlood.util.x11.X11Shim.put_image(b.conn, pixmap, gc, buffer.width.to_i32(), buffer.height.to_i32(), b.x11_format.depth.to_i32(), data.view_of())
+        wlood.util.x11.X11Shim.free_gc(b.conn, gc)
+    }
+    pixmap
+}
+
+fn import_dmabuf_pixmap(b: wlood.backend.x11.backend.X11Backend, out_idx: u64, buffer: wlood.types.buffer.buffer.Buffer) -> u32 needs { wlood.util.x11.X11Shim } {
+    let (has_dmabuf, dmabuf) = wlood.types.buffer.buffer.get_dmabuf(buffer)
+    if !has_dmabuf || b.conn == 0 {
+        return 0
+    }
+    if dmabuf.format != b.x11_format.drm {
+        return 0
+    }
+    let n = dmabuf.planes.len()
+    if n == 0 || n > 4 {
+        return 0
+    }
+    if !(b.dri3_major > 1 || b.dri3_minor >= 2) {
+        if n != 1 || dmabuf.modifier != wlood.backend.x11.backend.MOD_INVALID {
+            return 0
+        }
+    }
+    let fds: Vec<i32> = std.Vec.new()
+    let so: Vec<u64> = std.Vec.new()
+    for p in dmabuf.planes.view_of() {
+        fds.push(p.fd)
+        so.push(p.stride)
+        so.push(p.offset)
+    }
+    wlood.util.x11.X11Shim.dri3_pixmap_from_buffers(b.conn, b.outputs[out_idx].win, n.to_i32(), dmabuf.width.to_i32(), dmabuf.height.to_i32(), b.x11_format.depth.to_i32(), b.x11_format.bpp.to_i32(), dmabuf.modifier, fds.view_of(), so.view_of())
+}
+
+/// get_or_create_x11_buffer: existing (lock+busy++) or import.
+/// Returns buffer-record index or -1. The stored buffer is a
+/// locked clone (C locks the wlr_buffer).
+pub fn get_or_create_buffer(mut b: wlood.backend.x11.backend.X11Backend, out_idx: u64, buffer: wlood.types.buffer.buffer.Buffer) -> i64 needs { wlood.util.x11.X11Shim } {
+    if out_idx >= b.outputs.len() {
+        return -1
+    }
+    let i = 0u64
+    while i < b.outputs[out_idx].buffers.len() {
+        let existing_id = b.outputs[out_idx].buffers[i].buffer.id
+        if existing_id == buffer.id && buffer.id != 0 {
+            wlood.types.buffer.buffer.lock(mut b.outputs[out_idx].buffers[i].buffer)
+            b.outputs[out_idx].buffers[i].n_busy = b.outputs[out_idx].buffers[i].n_busy + 1
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    let pixmap = import_dmabuf_pixmap(b, out_idx, buffer)
+    if pixmap == 0 {
+        pixmap = import_shm_pixmap(b, out_idx, buffer)
+    }
+    if pixmap == 0 {
+        pixmap = import_copy_pixmap(b, out_idx, buffer)
+    }
+    if pixmap == 0 {
+        return -1
+    }
+    let stored = wlood.types.wlr_compositor.clone_buffer(buffer)
+    wlood.types.buffer.buffer.lock(mut stored)
+    let rec = wlood.backend.x11.backend.X11BufferRec { pixmap, buffer: stored, n_busy: 1 }
+    let idx = b.outputs[out_idx].buffers.len()
+    b.outputs[out_idx].buffers.push(rec)
+    idx.to_i64()
+}
+
+/// output_commit_buffer: damage union -> XFixes region ->
+/// PresentPixmap; exposed cleared. target_msc = last+1 or 0.
+pub fn commit_buffer(mut b: wlood.backend.x11.backend.X11Backend, out_idx: u64, st: wlood.types.output.state.OutputState) -> bool needs { wlood.util.x11.X11Shim, std.os.Libc } {
+    if out_idx >= b.outputs.len() {
+        return false
+    }
+    let rec_idx = get_or_create_buffer(mut b, out_idx, st.buffer)
+    if rec_idx < 0 {
+        return false
+    }
+    let pixmap = b.outputs[out_idx].buffers[rec_idx.to_u64()].pixmap
+    let reg_id = 0u32
+    if (st.committed & wlood.types.output.state.ST_DAMAGE) != 0 {
+        let merged = wlood.util.region.union(b.outputs[out_idx].exposed, st.damage)
+        b.outputs[out_idx].exposed = merged
+        let rects = wlood.util.region.rectangles(b.outputs[out_idx].exposed)
+        let packed: Vec<i32> = std.Vec.new()
+        for q in rects.view_of() {
+            packed.push(q.x0.to_i32())
+            packed.push(q.y0.to_i32())
+            packed.push((q.x1 - q.x0).to_i32())
+            packed.push((q.y1 - q.y0).to_i32())
+        }
+        if b.conn != 0 && packed.len() > 0 {
+            reg_id = wlood.util.x11.X11Shim.xfixes_create_region(b.conn, packed.view_of())
+        }
+    }
+    b.outputs[out_idx].exposed = wlood.util.region.new_region()
+    let serial = b.outputs[out_idx].output.commit_seq.to_u32()
+    let target_msc = if b.outputs[out_idx].last_msc != 0 { b.outputs[out_idx].last_msc + 1 } else { 0u64 }
+    if b.conn != 0 {
+        wlood.util.x11.X11Shim.present_pixmap(b.conn, b.outputs[out_idx].win, pixmap, serial, reg_id, target_msc)
+        if reg_id != 0 {
+            wlood.util.x11.X11Shim.xfixes_destroy_region(b.conn, reg_id)
+        }
+    }
+    true
+}
+
+/// output_commit: test, enabled map/unmap, mode resize,
+/// buffer present or notify-msc, flush.
+pub fn commit_output(mut b: wlood.backend.x11.backend.X11Backend, out_idx: u64, st: wlood.types.output.state.OutputState) -> bool needs { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc } {
+    if !test_output(b, out_idx, st) {
+        return false
+    }
+    if (st.committed & wlood.types.output.state.ST_ENABLED) != 0 && b.conn != 0 {
+        if st.enabled {
+            wlood.util.x11.X11Shim.map_window(b.conn, b.outputs[out_idx].win)
+        } else {
+            wlood.util.x11.X11Shim.unmap_window(b.conn, b.outputs[out_idx].win)
+        }
+    }
+    if (st.committed & wlood.types.output.state.ST_MODE) != 0 {
+        let (w, h, r) = if st.mode_type == wlood.types.output.state.MODE_CUSTOM {
+            (st.custom_width, st.custom_height, st.custom_refresh)
+        } else {
+            (st.mode.width, st.mode.height, st.mode.refresh_mhz)
+        }
+        if !set_custom_mode(mut b, out_idx, w, h, r) {
+            return false
+        }
+    }
+    if (st.committed & wlood.types.output.state.ST_BUFFER) != 0 {
+        if !commit_buffer(mut b, out_idx, st) {
+            return false
+        }
+    } else if wlood.types.output.state.pending_enabled(b.outputs[out_idx].output, st) && b.conn != 0 {
+        let serial = b.outputs[out_idx].output.commit_seq.to_u32()
+        let target_msc = if b.outputs[out_idx].last_msc != 0 { b.outputs[out_idx].last_msc + 1 } else { 0u64 }
+        wlood.util.x11.X11Shim.present_notify_msc(b.conn, b.outputs[out_idx].win, serial, target_msc)
+    }
+    if b.conn != 0 {
+        let _f = wlood.util.x11.X11Shim.flush(b.conn)
+    }
+    true
+}
+
+pub fn clamp_hotspot(hotx: i64, hoty: i64, width: i64, height: i64) -> (i64, i64) {
+    let x = if hotx < 0 { 0 } else if hotx > width { width } else { hotx }
+    let y = if hoty < 0 { 0 } else if hoty > height { height } else { hoty }
+    (x, y)
+}
+
+fn update_cursor(mut b: wlood.backend.x11.backend.X11Backend, out_idx: u64, hotx: i64, hoty: i64) needs { wlood.util.x11.X11Shim } {
+    b.outputs[out_idx].cursor_hotx = hotx
+    b.outputs[out_idx].cursor_hoty = hoty
+    if b.conn == 0 {
+        return
+    }
+    let cursor = b.transparent_cursor
+    let temp = false
+    if b.outputs[out_idx].has_cursor_pic {
+        cursor = wlood.util.x11.X11Shim.render_create_cursor(b.conn, b.outputs[out_idx].cursor_pic, hotx.to_i32(), hoty.to_i32())
+        temp = true
+    }
+    wlood.util.x11.X11Shim.change_window_cursor(b.conn, b.outputs[out_idx].win, cursor)
+    let _f = wlood.util.x11.X11Shim.flush(b.conn)
+    if temp && cursor != b.transparent_cursor && cursor != 0 {
+        wlood.util.x11.X11Shim.free_cursor(b.conn, cursor)
+    }
+}
+
+/// output_cursor_to_picture + output_set_cursor with caller-
+/// supplied ARGB bytes. Empty data = NULL buffer (clear).
+pub fn set_cursor(mut b: wlood.backend.x11.backend.X11Backend, out_idx: u64, move data: Vec<u8>, width: i64, height: i64, hotx: i64, hoty: i64) -> bool needs { wlood.util.x11.X11Shim } {
+    if out_idx >= b.outputs.len() {
+        return false
+    }
+    if b.conn != 0 && b.argb32 == 0 {
+        return false
+    }
+    let hx = hotx
+    let hy = hoty
+    if data.len() > 0 {
+        let (cx, cy) = clamp_hotspot(hotx, hoty, width, height)
+        hx = cx
+        hy = cy
+    }
+    // free old picture
+    if b.outputs[out_idx].has_cursor_pic {
+        if b.conn != 0 && b.outputs[out_idx].cursor_pic != 0 {
+            wlood.util.x11.X11Shim.render_free_picture(b.conn, b.outputs[out_idx].cursor_pic)
+        }
+        b.outputs[out_idx].cursor_pic = 0
+        b.outputs[out_idx].has_cursor_pic = false
+    }
+    if data.len() == 0 {
+        update_cursor(mut b, out_idx, hx, hy)
+        return true
+    }
+    let ok = true
+    if b.conn != 0 {
+        let pix = wlood.util.x11.X11Shim.create_pixmap(b.conn, 32, width.to_u64(), height.to_u64(), b.outputs[out_idx].win)
+        if pix == 0 {
+            ok = false
+        } else {
+            let pic = wlood.util.x11.X11Shim.render_create_picture(b.conn, pix, b.argb32)
+            b.outputs[out_idx].cursor_pic = pic
+            b.outputs[out_idx].has_cursor_pic = pic != 0
+            let gc = wlood.util.x11.X11Shim.create_gc(b.conn, pix)
+            if gc != 0 {
+                wlood.util.x11.X11Shim.put_image(b.conn, pix, gc, width.to_i32(), height.to_i32(), 32, data.view_of())
+                wlood.util.x11.X11Shim.free_gc(b.conn, gc)
+            }
+            wlood.util.x11.X11Shim.free_pixmap(b.conn, pix)
+        }
+    } else {
+        // Disconnected: record-hotspot bookkeeping only.
+        b.outputs[out_idx].has_cursor_pic = true
+        b.outputs[out_idx].cursor_pic = 1
+    }
+    update_cursor(mut b, out_idx, hx, hy)
+    ok
+}
+
+/// output_move_cursor: C always returns true (TODO comment).
+pub fn move_cursor() -> bool {
+    true
+}
+
+/// output_get_primary_formats selection: 0 none, 1 dri3, 2 shm.
+pub fn primary_formats_kind(b: wlood.backend.x11.backend.X11Backend, buffer_caps: u64) -> i64 {
+    if b.have_dri3 && (buffer_caps & wlood.backend.backend.BUFFER_CAP_DMABUF) != 0 {
+        return 1
+    }
+    if b.have_shm && (buffer_caps & wlood.backend.backend.BUFFER_CAP_SHM) != 0 {
+        return 2
+    }
+    0
+}
+
+/// wlr_x11_output_set_title: default "wlroots - <name>".
+pub fn set_title(mut b: wlood.backend.x11.backend.X11Backend, out_idx: u64, title: str) -> str needs { wlood.util.x11.X11Shim } {
+    if out_idx >= b.outputs.len() {
+        return "".clone()
+    }
+    let actual = if title.len() == 0 {
+        "wlroots - ${b.outputs[out_idx].output.name}".clone()
+    } else {
+        title.clone()
+    }
+    b.outputs[out_idx].title = actual.clone()
+    if b.conn != 0 && b.net_wm_name != 0 && b.utf8_string != 0 {
+        wlood.util.x11.X11Shim.change_property_bytes(b.conn, b.outputs[out_idx].win, b.net_wm_name, b.utf8_string, std.bytes.of_str(actual.clone()).view_of())
+    }
+    actual
+}
+
+/// output_destroy for one output (index-stable removal).
+pub fn destroy_output_at(mut b: wlood.backend.x11.backend.X11Backend, idx: u64) needs { wlood.util.x11.X11Shim, std.os.Libc } {
+    if idx >= b.outputs.len() {
+        return
+    }
+    let _fin = wlood.types.output.output.finish_output(mut b.outputs[idx].output)
+    while b.outputs[idx].buffers.len() > 0 {
+        let pix = b.outputs[idx].buffers[0].pixmap
+        let _r = release_buffer_pixmap(mut b, idx, pix)
+        if b.outputs[idx].buffers.len() > 0 && b.outputs[idx].buffers[0].pixmap == pix {
+            // pixmap 0 / stuck record: drop directly
+            remove_buffer_rec(mut b, idx, 0)
+        }
+    }
+    let _ptr = wlood.types.wlr_pointer.finish_now(mut b.outputs[idx].pointer)
+    let _tch_cancelled = wlood.types.wlr_touch.finish(mut b.outputs[idx].touch)
+    b.outputs[idx].touchpoints = std.Vec.new()
+    if b.conn != 0 {
+        if b.outputs[idx].has_cursor_pic && b.outputs[idx].cursor_pic != 0 {
+            wlood.util.x11.X11Shim.render_free_picture(b.conn, b.outputs[idx].cursor_pic)
+        }
+        if b.outputs[idx].present_event_id != 0 {
+            let _s = wlood.util.x11.X11Shim.present_select_input(b.conn, b.outputs[idx].present_event_id, b.outputs[idx].win, 0)
+        }
+        if b.outputs[idx].win != 0 {
+            wlood.util.x11.X11Shim.destroy_window(b.conn, b.outputs[idx].win)
+        }
+        let _f = wlood.util.x11.X11Shim.flush(b.conn)
+    }
+    b.outputs[idx].destroyed = true
+    let kept: Vec<wlood.backend.x11.backend.X11Output> = std.Vec.new()
+    let i = 0u64
+    while i < b.outputs.len() {
+        if i != idx {
+            kept.push(wlood.backend.x11.backend.clone_x11_output(b.outputs[i]))
+        }
+        i = i + 1
+    }
+    b.outputs = kept
+}
+
+/// handle_x11_present_event.
+pub fn handle_present(mut b: wlood.backend.x11.backend.X11Backend, ev: wlood.util.x11.RawEvent) -> PresentRecord needs { wlood.util.x11.X11Shim, std.os.Libc } {
+    let rec = empty_present()
+    let idx = wlood.backend.x11.backend.output_index_for_window(b, ev.window)
+    rec.output_idx = idx
+    if ev.event_type == PRESENT_EVENT_IDLE_NOTIFY {
+        rec.kind = 1
+        rec.pixmap = ev.pixmap
+        if idx >= 0 {
+            let _r = release_buffer_pixmap(mut b, idx.to_u64(), ev.pixmap)
+        }
+        return rec
+    }
+    if ev.event_type == PRESENT_EVENT_COMPLETE_NOTIFY {
+        rec.kind = 2
+        rec.serial = ev.serial
+        rec.msc = ev.msc
+        rec.ust = ev.ust
+        rec.zero_copy = ev.mode == PRESENT_COMPLETE_MODE_FLIP
+        rec.presented = ev.mode != PRESENT_COMPLETE_MODE_SKIP
+        if idx >= 0 {
+            let u = idx.to_u64()
+            b.outputs[u].last_msc = ev.msc
+            let ts = wlood.util.time.from_nsec((ev.ust * 1000).to_i64())
+            let pe = wlood.types.output.output.PresentEvent {
+                output_name: b.outputs[u].output.name.clone(),
+                commit_seq: ev.serial.to_u64(), presented: rec.presented,
+                when_sec: ts.sec, when_nsec: ts.nsec, seq: ev.msc,
+                refresh_nsec: 0, flags: if rec.zero_copy { PRESENT_ZERO_COPY } else { 0 },
+            }
+            let sent = wlood.types.output.output.send_present(b.outputs[u].output, pe)
+            rec.when_sec = sent.when_sec
+            rec.when_nsec = sent.when_nsec
+            let frame = wlood.types.output.output.send_frame_event(mut b.outputs[u].output)
+            rec.frame_sent = frame.emit
+        }
+        return rec
+    }
+    rec.kind = 3
+    rec
+}
+
+test "x11 output: record naming, setup model, title, cursor clamp" {
+    let b = new_disconnected_for_test()
+    provide { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc } {
+        let idx = make_output(mut b, 4242, 1024, 768)
+        assert b.outputs[idx].output.name == "X11-1"
+        assert b.outputs[idx].output.description == "X11 output 1"
+        assert b.outputs[idx].win_width == 1024 && b.outputs[idx].win_height == 768
+        assert b.outputs[idx].output.current_mode == 0
+        assert setup_model(1, 21) == "1.21"
+        let t = set_title(mut b, idx, "".clone())
+        assert t == "wlroots - X11-1"
+        let (c1, c2) = clamp_hotspot(-5, 9999, 800, 600)
+        assert c1 == 0 && c2 == 600
+        assert move_cursor()
+        // configure notify: zero ignored, real size requests state
+        assert !handle_configure_notify(mut b, idx, 0, 0)
+        assert handle_configure_notify(mut b, idx, 1280, 720)
+        assert b.outputs[idx].win_width == 1280
+        // cursor set/clear disconnected bookkeeping
+        assert set_cursor(mut b, idx, wlood.util.mem.filled_vec(16, 0xff), 2, 2, -3, 99)
+        assert b.outputs[idx].cursor_hotx == 0 && b.outputs[idx].cursor_hoty == 2
+        assert set_cursor(mut b, idx, std.Vec.new(), 0, 0, 3, 4)
+        assert !b.outputs[idx].has_cursor_pic
+    }
+}
+
+fn new_disconnected_for_test() -> wlood.backend.x11.backend.X11Backend {
+    wlood.backend.x11.backend.new_disconnected()
+}
+
+test "x11 output: test_output mask/format/stride/refresh rules" {
+    let b = new_disconnected_for_test()
+    b.x11_format = wlood.backend.x11.backend.X11Format { drm: wlood.render.drm_fourcc.XRGB8888, depth: 24, bpp: 32 }
+    provide { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc } {
+        let idx = make_output(mut b, 77, 800, 600)
+        // unsupported field (SCALE) rejected
+        let st = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_scale(mut st, 2.0)
+        assert !test_output(b, idx, st)
+        // custom mode refresh rejected
+        let st2 = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_custom_mode(mut st2, 800, 600, 60000)
+        assert !test_output(b, idx, st2)
+        let st2b = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_custom_mode(mut st2b, 800, 600, 0)
+        assert test_output(b, idx, st2b)
+        // adaptive sync disable rejected
+        let st3 = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_adaptive_sync(mut st3, false)
+        assert !test_output(b, idx, st3)
+        // buffer size mismatch rejected
+        let buf = wlood.types.buffer.buffer.init_buffer(9, wlood.types.buffer.buffer.BufferKind.Shm, 640, 480, wlood.render.drm_fourcc.XRGB8888, 2560, wlood.util.mem.filled_vec(2560 * 480, 0))
+        let st4 = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_buffer(mut st4, buf)
+        assert !test_output(b, idx, st4)
+        // correct size/format/stride accepted (connected-independent)
+        let buf2 = wlood.types.buffer.buffer.init_buffer(10, wlood.types.buffer.buffer.BufferKind.Shm, 800, 600, wlood.render.drm_fourcc.XRGB8888, 3200, wlood.util.mem.filled_vec(3200 * 600, 0))
+        let st5 = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_buffer(mut st5, buf2)
+        assert test_output(b, idx, st5)
+        // format mismatch rejected
+        let buf3 = wlood.types.buffer.buffer.init_buffer(11, wlood.types.buffer.buffer.BufferKind.Shm, 800, 600, wlood.render.drm_fourcc.ARGB8888, 3200, wlood.util.mem.filled_vec(3200 * 600, 0))
+        let st6 = wlood.types.output.state.init_state()
+        wlood.types.output.state.set_buffer(mut st6, buf3)
+        assert !test_output(b, idx, st6)
+    }
+}
+
+test "x11 output: present complete/idle records, destroy drops output" {
+    let b = new_disconnected_for_test()
+    provide { wlood.util.x11.X11Shim, wlood.util.xkb.Xkb, std.os.Libc } {
+        let idx = make_output(mut b, 555, 800, 600)
+        b.outputs[idx].output.frame_pending = true
+        let ev = wlood.util.x11.RawEvent {
+            response_type: 35, detail: 0, time_ms: 0, window: 555, event_window: 0,
+            x: 0, y: 0, width: 0, height: 0, data0: 0, extension: 99, event_type: 1,
+            mods_base: 0, mods_latched: 0, mods_locked: 0, group_eff: 0, pixmap: 0,
+            serial: 42, msc: 100, ust: 2000, mode: 1, flags: 0, error_code: 0,
+            major_opcode: 0, minor_opcode: 0, sequence: 0, bad_value: 0,
+        }
+        let r = handle_present(mut b, ev)
+        assert r.kind == 2 && r.presented && r.zero_copy && r.serial == 42
+        assert b.outputs[idx].last_msc == 100
+        assert r.frame_sent && r.when_sec == 0 && r.when_nsec == 2000000
+        // SKIP mode: not presented
+        let ev2 = wlood.util.x11.RawEvent {
+            response_type: 35, detail: 0, time_ms: 0, window: 555, event_window: 0,
+            x: 0, y: 0, width: 0, height: 0, data0: 0, extension: 99, event_type: 1,
+            mods_base: 0, mods_latched: 0, mods_locked: 0, group_eff: 0, pixmap: 0,
+            serial: 43, msc: 101, ust: 3000, mode: 2, flags: 0, error_code: 0,
+            major_opcode: 0, minor_opcode: 0, sequence: 0, bad_value: 0,
+        }
+        let r2 = handle_present(mut b, ev2)
+        assert !r2.presented && !r2.zero_copy
+        destroy_output_at(mut b, idx)
+        assert b.outputs.len() == 0
+    }
+}
+
+test "x11 output: primary formats kind selection, create before start defers" {
+    let b = new_disconnected_for_test()
+    provide { wlood.util.x11.X11Shim } {
+        assert !create_output(mut b)
+        assert b.requested_outputs == 1 && b.outputs.len() == 0
+        b.have_dri3 = true
+        b.have_shm = true
+        assert primary_formats_kind(b, wlood.backend.backend.BUFFER_CAP_DMABUF) == 1
+        assert primary_formats_kind(b, wlood.backend.backend.BUFFER_CAP_SHM) == 2
+        assert primary_formats_kind(b, 0) == 0
+    }
+}

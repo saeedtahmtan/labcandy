@@ -1,0 +1,187 @@
+/// XCB/XKE bindings (native/x11shim.c dlopen shim).
+/// Handles travel as u64 (0 = null). Event records are a flat
+/// u32[32] slot array filled by the shim; layout below mirrors
+/// x11shim.c exactly.
+/// Slots: 0 response_type(raw) 1 detail 2 time_ms 3 window
+/// 4 event_window/above_sibling 5 x(i32 bits) 6 y 7 width 8 height
+/// 9 data32[0] 10 extension_opcode/type 11 event_type(GE)
+/// 12 mods_base 13 latched 14 locked 15 group_eff 16 pixmap
+/// 17 serial 18 msc_lo 19 msc_hi 20 ust_lo 21 ust_hi 22 present mode
+/// 24 flags/count/border 25 error_code 26 major_opcode 27 minor_opcode
+/// 28 sequence 29 bad_value. (23 unused.)
+namespace wlood.util.x11
+
+pub const EV_SLOTS: u64 = 32
+pub const EV_EXPOSE: u32 = 12
+pub const EV_CONFIGURE_NOTIFY: u32 = 22
+pub const EV_CLIENT_MESSAGE: u32 = 33
+pub const EV_GE_GENERIC: u32 = 35
+pub const EV_DESTROY_NOTIFY: u32 = 17
+pub const EV_MAP_NOTIFY: u32 = 19
+pub const EV_UNMAP_NOTIFY: u32 = 18
+pub const RESPONSE_TYPE_MASK: u32 = 0x7f
+
+@derive(Copy)
+pub struct RawEvent {
+    pub response_type: u32,
+    pub detail: u32,
+    pub time_ms: u32,
+    pub window: u32,
+    pub event_window: u32,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+    pub data0: u32,
+    pub extension: u32,
+    pub event_type: u32,
+    pub mods_base: u32,
+    pub mods_latched: u32,
+    pub mods_locked: u32,
+    pub group_eff: u32,
+    pub pixmap: u32,
+    pub serial: u32,
+    pub msc: u64,
+    pub ust: u64,
+    pub mode: u32,
+    pub flags: u32,
+    pub error_code: u32,
+    pub major_opcode: u32,
+    pub minor_opcode: u32,
+    pub sequence: u32,
+    pub bad_value: u32,
+}
+
+pub fn masked_type(ev: RawEvent) -> u32 {
+    ev.response_type & RESPONSE_TYPE_MASK
+}
+
+/// Sign-extend a u32 bit pattern to i64 (C int16/int32 coords).
+pub fn sign_extend32(v: u32) -> i64 {
+    if v >= 2147483648 {
+        return v.to_i64() - 4294967296
+    }
+    v.to_i64()
+}
+
+pub fn empty_event() -> RawEvent {
+    RawEvent {
+        response_type: 0, detail: 0, time_ms: 0, window: 0, event_window: 0,
+        x: 0, y: 0, width: 0, height: 0, data0: 0, extension: 0, event_type: 0,
+        mods_base: 0, mods_latched: 0, mods_locked: 0, group_eff: 0,
+        pixmap: 0, serial: 0, msc: 0, ust: 0, mode: 0, flags: 0,
+        error_code: 0, major_opcode: 0, minor_opcode: 0, sequence: 0, bad_value: 0,
+    }
+}
+
+/// Decode a raw slot array (as filled by the shim) into a RawEvent.
+/// Pure logic - this is the testable translation surface.
+pub fn decode_event(slots: [u32]) -> RawEvent {
+    if slots.len() < 32 {
+        return empty_event()
+    }
+    let msc = slots[18].to_u64() | (slots[19].to_u64() << 32)
+    let ust = slots[20].to_u64() | (slots[21].to_u64() << 32)
+    RawEvent {
+        response_type: slots[0], detail: slots[1], time_ms: slots[2],
+        window: slots[3], event_window: slots[4],
+        x: sign_extend32(slots[5]), y: sign_extend32(slots[6]),
+        width: sign_extend32(slots[7]), height: sign_extend32(slots[8]),
+        data0: slots[9], extension: slots[10], event_type: slots[11],
+        mods_base: slots[12], mods_latched: slots[13], mods_locked: slots[14],
+        group_eff: slots[15], pixmap: slots[16], serial: slots[17],
+        msc, ust, mode: slots[22], flags: slots[24],
+        error_code: slots[25], major_opcode: slots[26], minor_opcode: slots[27],
+        sequence: slots[28], bad_value: slots[29],
+    }
+}
+
+/// xcb_poll_for_event equivalent: (got, event). False on empty/error.
+pub fn poll_event(conn: u64) -> (bool, RawEvent) needs { X11Shim } {
+    let buf = std.buf.filled(32, 0u32)
+    let n = X11Shim.poll_event(conn, mut std.buf.view_of_mut(mut buf))
+    if n <= 0 {
+        return (false, empty_event())
+    }
+    (true, decode_event(std.buf.view_of(buf)))
+}
+
+/// Convenience: connect by display name ("" = $DISPLAY via xcb).
+pub fn connect_display(display: str) -> u64 needs { X11Shim, std.mem.Arena } fails { std.Malformed } {
+    X11Shim.connect(std.ffi.CStr.from_str(display)?)
+}
+
+test "x11 util: slot decode, sign extension, masked type" {
+    let slots = std.buf.filled(32, 0u32)
+    let v = std.buf.view_of_mut(mut slots)
+    v[0] = 35
+    v[1] = 42
+    v[2] = 1000
+    v[3] = 777
+    v[4] = 777
+    v[5] = 4294967295
+    v[6] = 600
+    v[18] = 5
+    v[19] = 1
+    let ev = decode_event(std.buf.view_of(slots))
+    assert masked_type(ev) == 35 && ev.detail == 42 && ev.time_ms == 1000
+    assert ev.window == 777 && ev.x == -1 && ev.y == 600
+    assert ev.msc == 4294967301
+    assert sign_extend32(2147483648) == -2147483648
+    assert sign_extend32(12) == 12
+    let short = decode_event([1u32, 2u32])
+    assert short.response_type == 0
+}
+shareable extern service X11Shim {
+    fn available() -> i32 = "wlood_x11_available"
+    fn connect(display: std.ffi.CStr) -> u64 = "wlood_x11_connect"
+    fn disconnect(conn: u64) = "wlood_x11_disconnect"
+    fn fd(conn: u64) -> i32 = "wlood_x11_fd"
+    fn has_error(conn: u64) -> i32 = "wlood_x11_has_error"
+    fn flush(conn: u64) -> i32 = "wlood_x11_flush"
+    fn generate_id(conn: u64) -> u32 = "wlood_x11_generate_id"
+    fn screen_info(conn: u64, mut out: [u32]) -> i32 = "wlood_x11_screen_info"
+    fn vendor(conn: u64, mut out: [u8]) -> i64 = "wlood_x11_vendor"
+    fn depths(conn: u64, mut depths: [u32], mut visuals: [u32]) -> i32 = "wlood_x11_depths"
+    fn intern_atom(conn: u64, name: std.ffi.CStr, only_if_exists: i32) -> u32 = "wlood_x11_intern_atom"
+    fn extension_opcode(conn: u64, name: std.ffi.CStr) -> i32 = "wlood_x11_extension_opcode"
+    fn query_version(conn: u64, kind: i32, major: i32, minor: i32) -> i32 = "wlood_x11_query_version"
+    fn shm_shared_pixmaps(conn: u64) -> i32 = "wlood_x11_shm_shared_pixmaps"
+    fn render_argb32(conn: u64) -> i32 = "wlood_x11_render_argb32"
+    fn create_colormap(conn: u64, visual: u32) -> u32 = "wlood_x11_create_colormap"
+    fn create_gc(conn: u64, drawable: u32) -> u32 = "wlood_x11_create_gc"
+    fn free_gc(conn: u64, gc: u32) = "wlood_x11_free_gc"
+    fn create_pixmap(conn: u64, depth: i32, width: u64, height: u64, root: u32) -> u32 = "wlood_x11_create_pixmap"
+    fn free_pixmap(conn: u64, pixmap: u32) = "wlood_x11_free_pixmap"
+    fn put_image(conn: u64, pixmap: u32, gc: u32, width: i32, height: i32, depth: i32, data: [u8]) = "wlood_x11_put_image"
+    fn poly_fill_rect(conn: u64, pixmap: u32, gc: u32) = "wlood_x11_poly_fill_rect"
+    fn create_transparent_cursor(conn: u64) -> u32 = "wlood_x11_create_transparent_cursor"
+    fn free_cursor(conn: u64, cursor: u32) = "wlood_x11_free_cursor"
+    fn create_window(conn: u64, depth: i32, x: i32, y: i32, width: i32, height: i32, visual: u32, colormap: u32, cursor: u32) -> u32 = "wlood_x11_create_window"
+    fn destroy_window(conn: u64, win: u32) = "wlood_x11_destroy_window"
+    fn map_window(conn: u64, win: u32) = "wlood_x11_map_window"
+    fn unmap_window(conn: u64, win: u32) = "wlood_x11_unmap_window"
+    fn configure_window(conn: u64, win: u32, width: i32, height: i32) -> i32 = "wlood_x11_configure_window"
+    fn change_window_cursor(conn: u64, win: u32, cursor: u32) = "wlood_x11_change_window_cursor"
+    fn change_property_u32(conn: u64, win: u32, atom: u32, type_atom: u32, value: u32) = "wlood_x11_change_property_u32"
+    fn change_property_bytes(conn: u64, win: u32, atom: u32, type_atom: u32, data: [u8]) = "wlood_x11_change_property_bytes"
+    fn select_xinput(conn: u64, win: u32) -> i32 = "wlood_x11_select_xinput"
+    fn present_select_input(conn: u64, event_id: u32, win: u32, mask: u32) -> i32 = "wlood_x11_present_select_input"
+    fn xfixes_create_region(conn: u64, rects: [i32]) -> u32 = "wlood_x11_xfixes_create_region"
+    fn xfixes_destroy_region(conn: u64, reg_id: u32) = "wlood_x11_xfixes_destroy_region"
+    fn present_pixmap(conn: u64, win: u32, pixmap: u32, serial: u32, reg_id: u32, target_msc: u64) = "wlood_x11_present_pixmap"
+    fn present_notify_msc(conn: u64, win: u32, serial: u32, target_msc: u64) = "wlood_x11_present_notify_msc"
+    fn render_create_picture(conn: u64, pixmap: u32, pictformat: u32) -> u32 = "wlood_x11_render_create_picture"
+    fn render_free_picture(conn: u64, pic: u32) = "wlood_x11_render_free_picture"
+    fn render_create_cursor(conn: u64, picture: u32, hotx: i32, hoty: i32) -> u32 = "wlood_x11_render_create_cursor"
+    fn shm_create_pixmap(conn: u64, win: u32, width: i32, height: i32, depth: i32, fd: i32, offset: i64) -> u32 = "wlood_x11_shm_create_pixmap"
+    fn dri3_pixmap_from_buffers(conn: u64, win: u32, n_planes: i32, width: i32, height: i32, depth: i32, bpp: i32, modifier: u64, fds: [i32], strides_offs: [u64]) -> u32 = "wlood_x11_dri3_pixmap_from_buffers"
+    fn dri3_open_fd(conn: u64) -> i32 = "wlood_x11_dri3_open_fd"
+    fn dri3_modifiers(conn: u64, drm_format: u32, depth: i32, bpp: i32) -> i32 = "wlood_x11_dri3_modifiers"
+    fn dri3_modifier_at(conn: u64, idx: i32) -> u64 = "wlood_x11_dri3_modifier_at"
+    fn modifier_mapping(conn: u64, mut out: [u32]) -> i32 = "wlood_x11_modifier_mapping"
+    fn query_pointer(conn: u64, win: u32, mut out: [u32]) -> i32 = "wlood_x11_query_pointer"
+    fn poll_event(conn: u64, mut out: [u32]) -> i32 = "wlood_x11_poll_event"
+    fn xkb_available() -> i32 = "wlood_x11_xkb_available"
+    fn xkb_keymap_dump(conn: u64, mut out: [u8]) -> i64 = "wlood_x11_xkb_keymap_dump"
+}

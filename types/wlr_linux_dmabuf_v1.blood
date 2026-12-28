@@ -156,7 +156,8 @@ pub fn create_common(mut p: BufferParams, buffer_id: u64, width: i64, height: i6
     attrs.modifier = p.modifier
     let j = 0u64
     while j < n_planes {
-        attrs.planes.push(p.planes[j])
+        let pl = p.planes[j]
+        attrs.planes.push(wlood.types.buffer.buffer.DmabufPlane { fd: pl.fd, offset: pl.offset, stride: pl.stride })
         j = j + 1
     }
     let buf = wlood.types.buffer.dmabuf.create(buffer_obj_id, attrs)

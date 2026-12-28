@@ -36,9 +36,9 @@ glue modules are marked `extra`.
 | `backend/wayland/pointer.c` | `backend/wayland/pointer.blood` | converted: wl_pointer events staged until frame, enter/leave/motion/button/axis forwarding |
 | `backend/wayland/seat.c` | `backend/wayland/seat.blood` | converted (keyboard half): keymap capture via ancillary fd + pread, enter/leave/key/modifiers events |
 | `backend/wayland/tablet_v2.c` | `backend/wayland/tablet_v2.blood` | converted (sub-agent): tablet seat/tool/pad dispatch with frame batching, duplicate-object rejection, manager bind/seat init (verified in isolation) |
-| `backend/x11/backend.c` | `backend/x11/backend.blood` | pending |
-| `backend/x11/input_device.c` | `backend/x11/input_device.blood` | pending |
-| `backend/x11/output.c` | `backend/x11/output.blood` | pending |
+| `backend/x11/backend.c` | `backend/x11/backend.blood` | converted (sub-agent): X11 backend create/start, extension probing, keymap acquisition, dispatch loop |
+| `backend/x11/input_device.c` | `backend/x11/input_device.blood` | converted (sub-agent): key/button/axis/motion/touch translation from X events |
+| `backend/x11/output.c` | `backend/x11/output.blood` | converted (sub-agent): X11 output create/test/commit (Present/SHM paths), cursor pictures |
 | `examples/cairo-buffer.c` | `examples/cairo-buffer.blood` | pending |
 | `examples/cat.c` | `examples/cat.blood` | pending |
 | `examples/embedded.c` | `examples/embedded.blood` | pending |
@@ -77,12 +77,12 @@ glue modules are marked `extra`.
 | `render/pixman/pixel_format_table.c` | `render/pixman/pixel_format_table.blood` | converted: generated LE table (script from C table + drm_fourcc.h + pixman.h) |
 | `render/pixman/renderer.c` | `render/pixman/renderer.blood` | converted: pixman create, texture_from_buffer (data-ptr snapshot), buffer image access, format sets |
 | `render/swapchain.c` | `render/swapchain.blood` | converted: 4-slot acquire/release/reuse incl last-free-slot allocation semantics |
-| `render/vulkan/pass.c` | `render/vulkan/pass.blood` | pending |
-| `render/vulkan/pixel_format.c` | `render/vulkan/pixel_format.blood` | pending |
-| `render/vulkan/renderer.c` | `render/vulkan/renderer.blood` | pending |
-| `render/vulkan/texture.c` | `render/vulkan/texture.blood` | pending |
-| `render/vulkan/util.c` | `render/vulkan/util.blood` | pending |
-| `render/vulkan/vulkan.c` | `render/vulkan/vulkan.blood` | pending |
+| `render/vulkan/pass.c` | `render/vulkan/pass.blood` | converted (sub-agent): render pass submit (textured quads/rects, scissor) |
+| `render/vulkan/pixel_format.c` | `render/vulkan/pixel_format.blood` | converted (sub-agent): DRM<->Vk format/modifier tables |
+| `render/vulkan/renderer.c` | `render/vulkan/renderer.blood` | converted (sub-agent): renderer creation, embedded SPIR-V pipelines, format sets |
+| `render/vulkan/texture.c` | `render/vulkan/texture.blood` | converted (sub-agent): texture from dmabuf/pixels, readback |
+| `render/vulkan/util.c` | `render/vulkan/util.blood` | converted (sub-agent): Vulkan helpers (spirv, errors) |
+| `render/vulkan/vulkan.c` | `render/vulkan/vulkan.blood` | converted (sub-agent): Vulkan instance/device selection via dlopen shim |
 | `render/wlr_renderer.c` | `render/wlr_renderer.blood` | converted: renderer dispatch + pixman create/formats (buffer-pass pending types/wlr_buffer) |
 | `render/wlr_texture.c` | `render/wlr_texture.blood` | converted: texture wrapper, src-box/data-offset helpers, pixman read_pixels/from_pixels (gles/vulkan impls pending their files) |
 | `test/bench_render_pass.c` | `test/bench_render_pass.blood` | pending |
@@ -134,7 +134,7 @@ glue modules are marked `extra`.
 | `types/wlr_damage_ring.c` | `types/wlr_damage_ring.blood` | converted: DamageRing accumulate/commit on util/region algebra, tested |
 | `types/wlr_data_control_v1.c` | `types/wlr_data_control_v1.blood` | pending |
 | `types/wlr_drm.c` | `types/wlr_drm.blood` | pending |
-| `types/wlr_drm_lease_v1.c` | `types/wlr_drm_lease_v1.blood` | pending |
+| `types/wlr_drm_lease_v1.c` | `types/wlr_drm_lease_v1.blood` | converted: lease request/submit/grant/revoke lifecycle over libdrm lease shim |
 | `types/wlr_export_dmabuf_v1.c` | `types/wlr_export_dmabuf_v1.blood` | pending |
 | `types/wlr_ext_background_effect_v1.c` | `types/wlr_ext_background_effect_v1.blood` | pending |
 | `types/wlr_ext_data_control_v1.c` | `types/wlr_ext_data_control_v1.blood` | pending |

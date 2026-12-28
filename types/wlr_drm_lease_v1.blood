@@ -1,0 +1,208 @@
+/// Converted from wlroots `types/wlr_drm_lease_v1.c`:
+/// DRM lease negotiation: per-device connector offers,
+/// lease requests (connector collection with wrong-device/
+/// duplicate errors), submit -> compositor grant/reject,
+/// lease fd delivery, revoke on output destroy.
+namespace wlood.types.wlr_drm_lease_v1
+
+pub const ERR_WRONG_DEVICE: i64 = 0
+pub const ERR_DUPLICATE_CONNECTOR: i64 = 1
+pub const ERR_EMPTY_LEASE: i64 = 2
+
+pub struct Connector {
+    pub output_name: str,
+    pub drm_connector_id: u32,
+    pub device_id: u64,
+    pub withdrawn: bool,
+    pub leased_by: i64,
+}
+
+pub struct LeaseRequest {
+    pub device_id: u64,
+    pub connectors: Vec<u64>,
+    pub invalid: bool,
+    pub done: bool,
+    pub lease_idx: i64,
+}
+
+pub struct Lease {
+    pub lessee_id: u32,
+    pub fd: i32,
+    pub connectors: Vec<u64>,
+    pub revoked: bool,
+}
+
+pub struct LeaseEvent {
+    pub kind: i64,
+    pub lease_idx: i64,
+    pub fd: i32,
+}
+// kind: 1 = lease_fd sent, 2 = finished sent
+
+pub struct LeaseManager {
+    pub connectors: Vec<Connector>,
+    pub requests: Vec<LeaseRequest>,
+    pub leases: Vec<Lease>,
+    pub events: Vec<LeaseEvent>,
+}
+
+pub fn new_manager() -> LeaseManager {
+    LeaseManager { connectors: std.Vec.new(), requests: std.Vec.new(), leases: std.Vec.new(), events: std.Vec.new() }
+}
+
+pub fn add_connector(mut mgr: LeaseManager, output_name: str, drm_connector_id: u32, device_id: u64) -> u64 {
+    let at = mgr.connectors.len()
+    mgr.connectors.push(Connector { output_name: output_name.clone(), drm_connector_id, device_id, withdrawn: false, leased_by: -1 })
+    at
+}
+
+pub fn withdraw_connector(mut mgr: LeaseManager, idx: u64) {
+    mgr.connectors[idx].withdrawn = true
+}
+
+pub fn create_request(mut mgr: LeaseManager, device_id: u64) -> u64 {
+    let at = mgr.requests.len()
+    mgr.requests.push(LeaseRequest { device_id, connectors: std.Vec.new(), invalid: false, done: false, lease_idx: -1 })
+    at
+}
+
+/// drm_lease_request_v1_handle_request_connector.
+/// Returns (ok, error_code): withdrawn connector marks the
+/// request invalid without a protocol error (C logs).
+pub fn request_connector(mut mgr: LeaseManager, req_idx: u64, conn_idx: u64) -> (bool, i64) {
+    if mgr.requests[req_idx].done {
+        return (false, -1)
+    }
+    let conn = mgr.connectors[conn_idx]
+    if conn.withdrawn {
+        mgr.requests[req_idx].invalid = true
+        return (false, -1)
+    }
+    if conn.device_id != mgr.requests[req_idx].device_id {
+        return (false, ERR_WRONG_DEVICE)
+    }
+    for c in mgr.requests[req_idx].connectors.view_of() {
+        if c == conn_idx {
+            return (false, ERR_DUPLICATE_CONNECTOR)
+        }
+    }
+    mgr.requests[req_idx].connectors.push(conn_idx)
+    (true, -1)
+}
+
+/// wlr_drm_lease_request_v1_grant: create the DRM lease via
+/// the shim and emit lease_fd (kind 1). On failure the
+/// finished event is emitted instead (kind 2).
+pub fn grant_request(mut mgr: LeaseManager, req_idx: u64, drm_fd: i32) -> (bool, i64) needs { wlood.util.drm.DrmShim } {
+    let req = mgr.requests[req_idx]
+    let objects: Vec<u32> = std.Vec.new()
+    for ci in req.connectors.view_of() {
+        objects.push(mgr.connectors[ci].drm_connector_id)
+    }
+    let lessee_out: Vec<u32> = std.Vec.new()
+    lessee_out.push(0)
+    let count = objects.len().to_i64()
+    let lease_fd_out: Vec<i32> = std.Vec.new()
+    lease_fd_out.push(-1)
+    let rc = wlood.util.drm.DrmShim.drm_create_lease(drm_fd, mut objects.view_of_mut(), count.to_i32(), 0, mut lessee_out.view_of_mut())
+    if rc != 0 {
+        mgr.events.push(LeaseEvent { kind: 2, lease_idx: -1, fd: -1 })
+        mgr.requests[req_idx].done = true
+        return (false, -1)
+    }
+    // drmModeCreateLease returns the lease fd directly in C
+    // (fd out-param via lessee id path): our shim returns the
+    // lease fd as the return value convention of libdrm's
+    // drmModeCreateLease wrapper used by wlroots'
+    // wlr_drm_create_lease, which takes the fd out-param.
+    let lease_fd = rc
+    let at = mgr.leases.len()
+    mgr.leases.push(Lease { lessee_id: lessee_out[0], fd: lease_fd, connectors: req.connectors.clone(), revoked: false })
+    for ci in req.connectors.view_of() {
+        mgr.connectors[ci].leased_by = at.to_i64()
+    }
+    mgr.requests[req_idx].lease_idx = at.to_i64()
+    mgr.requests[req_idx].done = true
+    mgr.events.push(LeaseEvent { kind: 1, lease_idx: at.to_i64(), fd: lease_fd })
+    (true, at.to_i64())
+}
+
+/// wlr_drm_lease_request_v1_reject.
+pub fn reject_request(mut mgr: LeaseManager, req_idx: u64) {
+    mgr.requests[req_idx].invalid = true
+    mgr.requests[req_idx].done = true
+    mgr.events.push(LeaseEvent { kind: 2, lease_idx: -1, fd: -1 })
+}
+
+/// drm_lease_request_v1_handle_submit (compositor decision via
+/// grant flag; ungranted requests are rejected after the
+/// request signal, exactly like C).
+pub fn submit(mut mgr: LeaseManager, req_idx: u64, drm_fd: i32, grant: bool) -> (bool, i64) needs { wlood.util.drm.DrmShim } {
+    if mgr.requests[req_idx].done {
+        return (false, -1)
+    }
+    if mgr.requests[req_idx].invalid {
+        mgr.events.push(LeaseEvent { kind: 2, lease_idx: -1, fd: -1 })
+        mgr.requests[req_idx].done = true
+        return (false, -1)
+    }
+    if mgr.requests[req_idx].connectors.len() == 0 {
+        mgr.requests[req_idx].done = true
+        return (false, ERR_EMPTY_LEASE)
+    }
+    if !grant {
+        reject_request(mut mgr, req_idx)
+        return (false, -1)
+    }
+    grant_request(mut mgr, req_idx, drm_fd)
+}
+
+/// wlr_drm_lease_v1_revoke / terminate.
+pub fn revoke_lease(mut mgr: LeaseManager, lease_idx: u64, drm_fd: i32) needs { wlood.util.drm.DrmShim } {
+    if mgr.leases[lease_idx].revoked {
+        return
+    }
+    let _rc = wlood.util.drm.DrmShim.drm_revoke_lease(drm_fd, mgr.leases[lease_idx].lessee_id)
+    mgr.leases[lease_idx].revoked = true
+    for ci in mgr.leases[lease_idx].connectors.view_of() {
+        if mgr.connectors[ci].leased_by == lease_idx.to_i64() {
+            mgr.connectors[ci].leased_by = -1
+        }
+    }
+}
+
+/// handle_output_destroy: revoke leases containing the connector.
+pub fn on_output_destroyed(mut mgr: LeaseManager, output_name: str, drm_fd: i32) needs { wlood.util.drm.DrmShim } {
+    let i = 0u64
+    while i < mgr.connectors.len() {
+        if mgr.connectors[i].output_name == output_name {
+            mgr.connectors[i].withdrawn = true
+            let lease_idx = mgr.connectors[i].leased_by
+            if lease_idx >= 0 {
+                revoke_lease(mut mgr, lease_idx.to_u64(), drm_fd)
+            }
+        }
+        i = i + 1
+    }
+}
+
+test "drm lease: request validation, empty lease, grant failure path" {
+    provide { wlood.util.drm.DrmShim } {
+        let mgr = new_manager()
+        let c1 = add_connector(mut mgr, "HDMI-A-1", 100, 7)
+        let c2 = add_connector(mut mgr, "DP-1", 101, 8)
+        let req = create_request(mut mgr, 7)
+        assert request_connector(mut mgr, req, c1).0
+        assert request_connector(mut mgr, req, c1).1 == ERR_DUPLICATE_CONNECTOR
+        assert request_connector(mut mgr, req, c2).1 == ERR_WRONG_DEVICE
+        // empty submit rejected
+        let req2 = create_request(mut mgr, 7)
+        let (ok_empty, err_empty) = submit(mut mgr, req2, -1, true)
+        assert !ok_empty && err_empty == ERR_EMPTY_LEASE
+        // grant with invalid drm fd: shim fails -> finished event
+        let (ok3, _) = submit(mut mgr, req, -1, true)
+        assert !ok3
+        assert mgr.events.len() >= 1 && mgr.events[mgr.events.len() - 1].kind == 2
+        assert mgr.leases.len() == 0
+    }
+}
