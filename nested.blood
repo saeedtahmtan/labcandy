@@ -46,6 +46,10 @@ pub struct Nested {
     pub kb: u32
     pub ptr: u32
     pub events: Vec<InputEvent>
+    pub cursor_surface: u32
+    pub cursor_buffer: u32
+    pub cursor_map: std.SharedReadWriteMap
+    pub last_serial: u32
     pub keymap_format: u32
     pub keymap_data: Vec<u8>
     pub keymap_gen: u32
@@ -169,6 +173,8 @@ pub fn close(move n: Nested) needs { std.os.Libc } {
     std.os.close_quiet(move fd)
     let m = move n.map
     try { std.SharedReadWriteMap.close(move m)? } catch { std.os.Errno { .. } => {} }
+    let cm = move n.cursor_map
+    try { std.SharedReadWriteMap.close(move cm)? } catch { std.os.Errno { .. } => {} }
 }
 
 /// Connect to the host compositor at `socket_path` and create the
@@ -196,6 +202,10 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         kb: 0,
         ptr: 0,
         events: std.Vec.new(),
+        cursor_surface: 0,
+        cursor_buffer: 0,
+        cursor_map: std.SharedReadWriteMap.empty(),
+        last_serial: 0,
     }
     errdefer close(move n)
     let (compositor_name, shm_name, xdg_name, seat_name, comp_ver, shm_ver, xdg_ver, seat_ver) = handshake(mut n)?
@@ -303,8 +313,118 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
     n.seat = if seat_name != 0 { seat } else { 0 }
     n.ptr = if seat_name != 0 { ptr } else { 0 }
     n.kb = if seat_name != 0 { kb } else { 0 }
+    if seat_name != 0 && n.ptr != 0 {
+        // Dedicated cursor surface+buffer on the host (256x256),
+        // used to show the client's cursor (or a default arrow).
+        let csurf = alloc_id(mut n)
+        let act = begin_req(mut n, compositor, 0)
+        wlood.wire.put_u32(mut n.out, csurf)
+        finish_req(mut n, act, compositor, 0)
+        flush(mut n)
+        let cpath = "${runtime}/wlood-cursor"
+        let cfile = std.sys.Fs.open(cpath, std.sys.OpenHow.ReadWriteCreateTrunc)?
+        let csize = 256u64 * 256u64 * 4u64
+        try { std.sys.Fs.truncate(cfile, csize)? } catch { std.sys.IoError { .. } => {} }
+        let cmap = try { std.sys.mmap_shm_rw_fd(cfile)? } catch { std.sys.IoError { .. } => std.SharedReadWriteMap.empty() }
+        let cpool = alloc_id(mut n)
+        let atc = begin_req(mut n, shm, 0)
+        wlood.wire.put_u32(mut n.out, cpool)
+        wlood.wire.put_i32(mut n.out, csize.to_i64().to_i32())
+        finish_req(mut n, atc, shm, 0)
+        let craw = cfile.borrow().raw_fd()
+        std.Vec.push(mut n.out_fds, craw)
+        flush(mut n)
+        let cbuf = alloc_id(mut n)
+        let atc2 = begin_req(mut n, cpool, 0)
+        wlood.wire.put_u32(mut n.out, cbuf)
+        wlood.wire.put_i32(mut n.out, 0)
+        wlood.wire.put_i32(mut n.out, 256)
+        wlood.wire.put_i32(mut n.out, 256)
+        wlood.wire.put_i32(mut n.out, 1024)
+        wlood.wire.put_u32(mut n.out, 0) // ARGB8888
+        finish_req(mut n, atc2, cpool, 0)
+        flush(mut n)
+        std.os.close_quiet(move cfile)
+        let old_cmap = std.mem.replace(mut n.cursor_map, move cmap)
+        try { std.SharedReadWriteMap.close(move old_cmap)? } catch { std.os.Errno { .. } => {} }
+        n.cursor_surface = csurf
+        n.cursor_buffer = cbuf
+    }
     n.connected = true
     n
+}
+
+/// Show `pixels` (or the default arrow when `has` is false) as the
+/// host cursor: copies into our cursor buffer, commits it, and
+/// issues wl_pointer.set_cursor with the latest host serial.
+pub fn set_host_cursor(mut n: Nested, move pixels: Vec<u32>, w: u32, h: u32, hot_x: i32, hot_y: i32, has: bool) needs { wlood.fdpass.FdPass, std.os.Libc } {
+    if !n.connected || n.ptr == 0 || n.cursor_surface == 0 {
+        return
+    }
+    if has && (w == 0 || h == 0 || w > 256 || h > 256) {
+        return
+    }
+    let handle = n.cursor_map.handle()
+    let pin_opt = handle.try_pin()
+    match move pin_opt {
+        .Some(pin) => {
+            for i in 0..256u64 * 256u64 {
+                let _ok = pin.store_u32_le(i * 4, 0)
+            }
+            if has {
+                for row in 0..h.to_u64() {
+                    for col in 0..w.to_u64() {
+                        let px = pixels[row * w.to_u64() + col]
+                        let _ok = pin.store_u32_le(row * 1024 + col * 4, px)
+                    }
+                }
+            } else {
+                // Default arrow (16x16, white fill, black edge).
+                let rows = [0x8000u16, 0xc000, 0xa000, 0x9000, 0x8800, 0x8400, 0x8200, 0x8100, 0x8080, 0x8100, 0x8400, 0x8c00, 0x8000, 0x8800, 0x8000, 0x8000]
+                for rowi in 0..16i64 {
+                    for coli in 0..16i64 {
+                        let mask = rows[rowi.to_u64()].to_i32()
+                        let bit = (mask >> (15 - coli)) & 1
+                        if bit == 0 {
+                            continue
+                        }
+                        let mut edge = coli == 0 || rowi == 0 || coli == 15 || rowi == 15
+                        if coli > 0 && ((mask >> (15 - (coli - 1))) & 1) == 0 {
+                            edge = true
+                        }
+                        if coli < 15 && ((mask >> (15 - (coli + 1))) & 1) == 0 {
+                            edge = true
+                        }
+                        if rowi > 0 && ((rows[(rowi - 1).to_u64()].to_i32() >> (15 - coli)) & 1) == 0 {
+                            edge = true
+                        }
+                        if rowi < 15 && ((rows[(rowi + 1).to_u64()].to_i32() >> (15 - coli)) & 1) == 0 {
+                            edge = true
+                        }
+                        let px = if edge { 0xff000000u32 } else { 0xffffffffu32 }
+                        let _ok = pin.store_u32_le(rowi.to_u64() * 1024 + coli.to_u64() * 4, px)
+                    }
+                }
+            pin.fence_release()
+            std.SharedRwPin.release(move pin)
+        }
+        .None => {},
+    }
+    let at = begin_req(mut n, n.cursor_surface, 1) // attach(cursor_buffer, 0, 0)
+    wlood.wire.put_u32(mut n.out, n.cursor_buffer)
+    wlood.wire.put_i32(mut n.out, 0)
+    wlood.wire.put_i32(mut n.out, 0)
+    finish_req(mut n, at, n.cursor_surface, 1)
+    let at2 = begin_req(mut n, n.cursor_surface, 6) // commit
+    finish_req(mut n, at2, n.cursor_surface, 6)
+    flush(mut n)
+    let at3 = begin_req(mut n, n.ptr, 0) // wl_pointer.set_cursor
+    wlood.wire.put_u32(mut n.out, n.last_serial)
+    wlood.wire.put_u32(mut n.out, n.cursor_surface)
+    wlood.wire.put_i32(mut n.out, if has { hot_x } else { 0 })
+    wlood.wire.put_i32(mut n.out, if has { hot_y } else { 0 })
+    finish_req(mut n, at3, n.ptr, 0)
+    flush(mut n)
 }
 
 /// Attach the (still blank) buffer and commit, without copying pixels.
@@ -432,6 +552,7 @@ pub fn poll_events(mut n: Nested) needs { wlood.fdpass.FdPass, std.os.Libc, std.
                     if hh.opcode == 0 {
                         // enter(serial, surface, x, y)
                         let _serial = wlood.wire.read_u32(mut r) ?? 0
+                        n.last_serial = _serial
                         let surf = wlood.wire.read_u32(mut r) ?? 0
                         let x = wlood.wire.read_fixed(mut r) ?? 0
                         let y = wlood.wire.read_fixed(mut r) ?? 0
@@ -450,6 +571,7 @@ pub fn poll_events(mut n: Nested) needs { wlood.fdpass.FdPass, std.os.Libc, std.
                     } else if hh.opcode == 3 {
                         // button(serial, time, button, state)
                         let _serial = wlood.wire.read_u32(mut r) ?? 0
+                        n.last_serial = _serial
                         let time = wlood.wire.read_u32(mut r) ?? 0
                         let button = wlood.wire.read_u32(mut r) ?? 0
                         let state = wlood.wire.read_u32(mut r) ?? 0

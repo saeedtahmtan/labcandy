@@ -1866,6 +1866,58 @@ fn ptr_do_enter(mut c: Client, ev: wlood.nested.InputEvent, ptr_obj: u32, kb_obj
         }
 }
 
+/// Current client cursor: (has_cursor, buffer_id, pixels row-major,
+/// width, height, hotspot_x, hotspot_y). Pixels are copied out of
+/// the cursor buffer's pool (ARGB8888 assumed).
+pub fn client_cursor_state(mut c: Client) -> (bool, u32, Vec<u32>, u32, u32, i32, i32) needs { std.os.Libc } {
+    let empty: Vec<u32> = std.Vec.new()
+    if c.ptr_surface == 0 {
+        return (false, 0u32, empty, 0u32, 0u32, 0i32, 0i32)
+    }
+    let csurf = 0u32
+    let chx = 0i32
+    let chy = 0i32
+    for entry in c.entries {
+        if entry.obj is .Pointer { cursor_surface: cs, hot_x: hx, hot_y: hy, surface: _ } {
+            csurf = cs
+            chx = hx
+            chy = hy
+        }
+    }
+    if csurf == 0 {
+        return (false, 0u32, empty, 0u32, 0u32, 0i32, 0i32)
+    }
+    let buffer_id = surface_buffer_of(c, csurf)
+    if buffer_id == 0 {
+        return (false, 0u32, empty, 0u32, 0u32, 0i32, 0i32)
+    }
+    let b = match buffer_of(c, buffer_id) {
+        .Some(b) => b,
+        .None => return (false, 0u32, empty, 0u32, 0u32, 0i32, 0i32),
+    }
+    if b.width <= 0 || b.height <= 0 || b.width > 256 || b.height > 256 {
+        return (false, 0u32, empty, 0u32, 0u32, 0i32, 0i32)
+    }
+    let pixels = std.Vec.new()
+    let pool_obj = take_out(mut c, b.pool)
+    match move pool_obj {
+        .Pool(map) => {
+            for row in 0..b.height.to_u64() {
+                let base = b.offset + row * b.stride
+                for col in 0..b.width.to_u64() {
+                    pixels.push(map.load_u32_le(base + col * 4))
+                }
+            }
+            put_back(mut c, b.pool, Obj.Pool(map))
+        }
+        other => {
+            consume_old(move other)
+            return (false, 0u32, empty, 0u32, 0u32, 0i32, 0i32)
+        }
+    }
+    (true, buffer_id, pixels, b.width.to_u32(), b.height.to_u32(), chx, chy)
+}
+
 /// Forward one normalized nested-host input event (see
 /// wlood.nested.InputEvent kinds) to this client's seat objects.
 pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {

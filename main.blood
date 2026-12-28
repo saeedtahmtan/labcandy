@@ -165,6 +165,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
                 surface: 0, buffer: 0, xdg_surface: 0, toplevel: 0, comp_version: 0, connected: false, next_id: 10,
                 seat: 0, kb: 0, ptr: 0, events: std.Vec.new(),
                 keymap_format: 0, keymap_data: std.Vec.new(), keymap_gen: 0,
+                cursor_surface: 0, cursor_buffer: 0, cursor_map: std.SharedReadWriteMap.empty(), last_serial: 0,
             }
         }
         defer wlood.nested.close(move nested)
@@ -199,6 +200,10 @@ fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { s
     // chunks; partial bytes (and their descriptors) carry over.
     let pending = std.Vec.new()
     let pending_fds = std.Vec.new()
+    let last_cursor_has = false
+    let last_cursor_buf = 0u32
+    let last_cursor_hx = 0i32
+    let last_cursor_hy = 0i32
     loop {
         // Wait briefly for client input so host events stay serviced.
         let ready = std.os.term_poll(raw, 1, 32)
@@ -256,6 +261,16 @@ fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { s
         }
         for ev in move queued {
             wlood.server.dispatch_input(mut client, ev)
+        }
+        // Forward cursor changes to the host (it draws the pointer
+        // we see, since our own blitted cursor is inside the frame).
+        let (chashas, cbufid, cpix, cw, chh, chx, chy) = wlood.server.client_cursor_state(mut client)
+        if chashas != last_cursor_has || cbufid != last_cursor_buf || chx != last_cursor_hx || chy != last_cursor_hy {
+            wlood.nested.set_host_cursor(mut nested, move cpix, cw, chh, chx, chy, chashas)
+            last_cursor_has = chashas
+            last_cursor_buf = cbufid
+            last_cursor_hx = chx
+            last_cursor_hy = chy
         }
         if client.out.len() > 0 || client.out_fds.len() > 0 {
             let _sent = wlood.fdpass.FdPass.send_fds(raw, client.out.view_of(), client.out_fds.view_of())
