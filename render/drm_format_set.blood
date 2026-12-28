@@ -1,0 +1,183 @@
+/// Converted from wlroots `render/drm_format_set.c`:
+/// DrmFormat (format + modifiers) and DrmFormatSet with
+/// add/remove/copy/intersect/union. Allocation failure paths
+/// in C drop out in Blood (infallible Vec growth); semantics
+/// match otherwise, including intersect keeping only formats
+/// with common modifiers and returning false when empty.
+namespace wlood.render.drm_format_set
+
+pub struct DrmFormat {
+    pub format: u32,
+    pub modifiers: Vec<u64>,
+}
+
+pub struct DrmFormatSet {
+    pub formats: Vec<DrmFormat>,
+}
+
+pub fn new_set() -> DrmFormatSet {
+    DrmFormatSet { formats: std.Vec.new() }
+}
+
+pub fn format_init(format: u32) -> DrmFormat {
+    DrmFormat { format, modifiers: std.Vec.new() }
+}
+
+pub fn format_has(f: DrmFormat, modifier: u64) -> bool {
+    for m in f.modifiers.view_of() {
+        if m == modifier {
+            return true
+        }
+    }
+    false
+}
+
+pub fn format_add(mut f: DrmFormat, modifier: u64) -> bool {
+    if format_has(f, modifier) {
+        return true
+    }
+    f.modifiers.push(modifier)
+    true
+}
+
+pub fn format_copy(f: DrmFormat) -> DrmFormat {
+    DrmFormat { format: f.format, modifiers: f.modifiers.clone() }
+}
+
+fn find_index(s: DrmFormatSet, format: u32) -> i64 {
+    let i = 0u64
+    while i < s.formats.len() {
+        if s.formats[i].format == format {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// wlr_drm_format_set_get: (found, format).
+pub fn set_get(s: DrmFormatSet, format: u32) -> (bool, DrmFormat) {
+    let idx = find_index(s, format)
+    if idx < 0 {
+        return (false, format_init(0))
+    }
+    (true, format_copy(s.formats[idx.to_u64()]))
+}
+
+pub fn set_has(s: DrmFormatSet, format: u32, modifier: u64) -> bool {
+    let (found, f) = set_get(s, format)
+    found && format_has(f, modifier)
+}
+
+pub fn set_add(mut s: DrmFormatSet, format: u32, modifier: u64) -> bool {
+    let idx = find_index(s, format)
+    if idx >= 0 {
+        let nf = format_copy(s.formats[idx.to_u64()])
+        format_add(mut nf, modifier)
+        s.formats[idx.to_u64()] = nf
+        return true
+    }
+    let nf = format_init(format)
+    format_add(mut nf, modifier)
+    s.formats.push(nf)
+    true
+}
+
+pub fn set_remove(mut s: DrmFormatSet, format: u32, modifier: u64) -> bool {
+    let idx = find_index(s, format)
+    if idx < 0 {
+        return false
+    }
+    let f = set_get(s, format).1
+    let mods: Vec<u64> = std.Vec.new()
+    for m in f.modifiers.view_of() {
+        if m != modifier {
+            mods.push(m)
+        }
+    }
+    if mods.len() == f.modifiers.len() {
+        return false
+    }
+    s.formats[idx.to_u64()] = DrmFormat { format, modifiers: mods }
+    true
+}
+
+pub fn set_copy(s: DrmFormatSet) -> DrmFormatSet {
+    let out: Vec<DrmFormat> = std.Vec.new()
+    for f in s.formats.view_of() {
+        out.push(format_copy(f))
+    }
+    DrmFormatSet { formats: out }
+}
+
+/// wlr_drm_format_intersect (same format assumed).
+pub fn format_intersect(a: DrmFormat, b: DrmFormat) -> DrmFormat {
+    let mods: Vec<u64> = std.Vec.new()
+    for ma in a.modifiers.view_of() {
+        for mb in b.modifiers.view_of() {
+            if ma == mb {
+                mods.push(ma)
+            }
+        }
+    }
+    DrmFormat { format: a.format, modifiers: mods }
+}
+
+/// wlr_drm_format_set_intersect: (ok, set); false when empty.
+pub fn set_intersect(a: DrmFormatSet, b: DrmFormatSet) -> (bool, DrmFormatSet) {
+    let out: Vec<DrmFormat> = std.Vec.new()
+    for fa in a.formats.view_of() {
+        for fb in b.formats.view_of() {
+            if fa.format == fb.format {
+                let inter = format_intersect(fa, fb)
+                if inter.modifiers.len() > 0 {
+                    out.push(inter)
+                }
+                break
+            }
+        }
+    }
+    if out.len() == 0 {
+        return (false, new_set())
+    }
+    (true, DrmFormatSet { formats: out })
+}
+
+fn extend_set(mut dst: DrmFormatSet, src: DrmFormatSet) {
+    for f in src.formats.view_of() {
+        for m in f.modifiers.view_of() {
+            set_add(mut dst, f.format, m)
+        }
+    }
+}
+
+/// wlr_drm_format_set_union
+pub fn set_union(a: DrmFormatSet, b: DrmFormatSet) -> DrmFormatSet {
+    let out = new_set()
+    extend_set(mut out, a)
+    extend_set(mut out, b)
+    out
+}
+
+test "drm_format_set: add/has/remove/intersect/union" {
+    let st = new_set()
+    set_add(mut st, 100, 7)
+    set_add(mut st, 100, 7)
+    set_add(mut st, 100, 9)
+    set_add(mut st, 200, 7)
+    assert set_has(st, 100, 9)
+    assert !set_has(st, 100, 8)
+    assert set_remove(mut st, 100, 7)
+    assert !set_has(st, 100, 7)
+    assert !set_remove(mut st, 100, 7)
+    let (found, fmt) = set_get(st, 200)
+    assert found && fmt.format == 200
+    let other = new_set()
+    set_add(mut other, 100, 9)
+    set_add(mut other, 100, 12)
+    set_add(mut other, 300, 1)
+    let (ok, inter) = set_intersect(st, other)
+    assert ok && set_has(inter, 100, 9) && !set_has(inter, 200, 7)
+    let uni = set_union(st, other)
+    assert set_has(uni, 300, 1) && set_has(uni, 100, 12)
+}

@@ -55,13 +55,13 @@ glue modules are marked `extra`.
 | `render/allocator/gbm.c` | `render/allocator/gbm.blood` | pending |
 | `render/allocator/shm.c` | `render/allocator/shm.blood` | pending |
 | `render/allocator/udmabuf.c` | `render/allocator/udmabuf.blood` | pending |
-| `render/color.c` | `render/color.blood` | pending |
+| `render/color.c` | `render/color.blood` | converted: inverse EOTF evals, LUT/matrix/pipeline transforms + compose, primaries to XYZ |
 | `render/color_fallback.c` | `render/color_fallback.blood` | pending |
 | `render/color_lcms2.c` | `render/color_lcms2.blood` | pending |
 | `render/dmabuf.c` | `render/dmabuf.blood` | pending |
 | `render/dmabuf_fallback.c` | `render/dmabuf_fallback.blood` | pending |
 | `render/dmabuf_linux.c` | `render/dmabuf_linux.blood` | pending |
-| `render/drm_format_set.c` | `render/drm_format_set.blood` | pending |
+| `render/drm_format_set.c` | `render/drm_format_set.blood` | converted: format/set add/remove/copy/intersect/union |
 | `render/drm_syncobj.c` | `render/drm_syncobj.blood` | pending |
 | `render/drm_syncobj_merger.c` | `render/drm_syncobj_merger.blood` | pending |
 | `render/egl.c` | `render/egl.blood` | pending |
@@ -70,11 +70,11 @@ glue modules are marked `extra`.
 | `render/gles2/renderer.c` | `render/gles2/renderer.blood` | pending |
 | `render/gles2/texture.c` | `render/gles2/texture.blood` | pending |
 | `render/pass.c` | `render/pass.blood` | pending |
-| `render/pixel_format.c` | `render/pixel_format.blood` | pending |
-| `render/pixel_format_table.c` | `render/pixel_format_table.blood` | pending |
+| `render/pixel_format.c` | `render/pixel_format.blood` | converted: info lookup, wl_shm<->drm, min/check stride, has_alpha |
+| `render/pixel_format_table.c` | `render/pixel_format_table.blood` | converted: generated info table + is_opaque/opaque_substitute/is_ycbcr (script-generated from C table) |
 | `render/pixman/pass.c` | `render/pixman/pass.blood` | pending |
-| `render/pixman/pixel_format.c` | `render/pixman/pixel_format.blood` | pending |
-| `render/pixman/pixel_format_table.c` | `render/pixman/pixel_format_table.blood` | pending |
+| `render/pixman/pixel_format.c` | `render/pixman/pixel_format.blood` | converted: drm<->pixman lookup |
+| `render/pixman/pixel_format_table.c` | `render/pixman/pixel_format_table.blood` | converted: generated LE table (script from C table + drm_fourcc.h + pixman.h) |
 | `render/pixman/renderer.c` | `render/pixman/renderer.blood` | pending |
 | `render/swapchain.c` | `render/swapchain.blood` | pending |
 | `render/vulkan/pass.c` | `render/vulkan/pass.blood` | pending |
@@ -83,8 +83,8 @@ glue modules are marked `extra`.
 | `render/vulkan/texture.c` | `render/vulkan/texture.blood` | pending |
 | `render/vulkan/util.c` | `render/vulkan/util.blood` | pending |
 | `render/vulkan/vulkan.c` | `render/vulkan/vulkan.blood` | pending |
-| `render/wlr_renderer.c` | `render/wlr_renderer.blood` | pending |
-| `render/wlr_texture.c` | `render/wlr_texture.blood` | pending |
+| `render/wlr_renderer.c` | `render/wlr_renderer.blood` | converted: renderer dispatch + pixman create/formats (buffer-pass pending types/wlr_buffer) |
+| `render/wlr_texture.c` | `render/wlr_texture.blood` | converted: texture wrapper, src-box/data-offset helpers, pixman read_pixels/from_pixels (gles/vulkan impls pending their files) |
 | `test/bench_render_pass.c` | `test/bench_render_pass.blood` | pending |
 | `test/bench_scene.c` | `test/bench_scene.blood` | pending |
 | `test/test_box.c` | `test/test_box.blood` | pending |

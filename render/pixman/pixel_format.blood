@@ -1,0 +1,31 @@
+/// Converted from wlroots `render/pixman/pixel_format.c`:
+/// DRM <-> pixman format code lookup over the generated table.
+namespace wlood.render.pixman.pixel_format
+
+/// get_pixman_format_from_drm (0 when none).
+pub fn from_drm(fmt: u32) -> u32 {
+    for e in wlood.render.pixman.pixel_format_table.pixman_pixel_formats().view_of() {
+        if e.pixman_format != 0 && e.drm_format == fmt {
+            return e.pixman_format
+        }
+    }
+    0
+}
+
+/// get_drm_format_from_pixman (DRM_FORMAT_INVALID=0 when none).
+pub fn to_drm(fmt: u32) -> u32 {
+    for e in wlood.render.pixman.pixel_format_table.pixman_pixel_formats().view_of() {
+        if e.pixman_format != 0 && e.pixman_format == fmt {
+            return e.drm_format
+        }
+    }
+    0
+}
+
+test "pixman pixel_format: XRGB8888 round-trips" {
+    let c = from_drm(wlood.render.drm_fourcc.XRGB8888)
+    assert c != 0
+    assert to_drm(c) == wlood.render.drm_fourcc.XRGB8888
+    assert from_drm(0xdeadbeef) == 0
+    assert to_drm(0xdeadbeef) == 0
+}

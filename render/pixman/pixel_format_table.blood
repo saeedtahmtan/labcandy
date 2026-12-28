@@ -1,0 +1,39 @@
+/// Generated like wlroots render/pixman/pixel_format_table.c
+/// (LE variants): DRM format -> pixman format code pairs.
+namespace wlood.render.pixman.pixel_format_table
+
+pub struct Entry {
+    pub drm_format: u32
+    pub pixman_format: u32
+}
+
+pub fn pixman_pixel_formats() -> Vec<Entry> {
+    let t: Vec<Entry> = std.Vec.new()
+    t.push(Entry { drm_format: 892420673, pixman_format: 268637525 }) // DRM_FORMAT_ABGR1555 -> PIXMAN_a1b5g5r5
+    t.push(Entry { drm_format: 808665665, pixman_format: 537078442 }) // DRM_FORMAT_ABGR2101010 -> PIXMAN_a2b10g10r10
+    t.push(Entry { drm_format: 842089025, pixman_format: 268649540 }) // DRM_FORMAT_ABGR4444 -> PIXMAN_a4b4g4r4
+    t.push(Entry { drm_format: 875708993, pixman_format: 537102472 }) // DRM_FORMAT_ABGR8888 -> PIXMAN_a8b8g8r8
+    t.push(Entry { drm_format: 892424769, pixman_format: 268571989 }) // DRM_FORMAT_ARGB1555 -> PIXMAN_a1r5g5b5
+    t.push(Entry { drm_format: 808669761, pixman_format: 537012906 }) // DRM_FORMAT_ARGB2101010 -> PIXMAN_a2r10g10b10
+    t.push(Entry { drm_format: 842093121, pixman_format: 268584004 }) // DRM_FORMAT_ARGB4444 -> PIXMAN_a4r4g4b4
+    t.push(Entry { drm_format: 875713089, pixman_format: 537036936 }) // DRM_FORMAT_ARGB8888 -> PIXMAN_a8r8g8b8
+    t.push(Entry { drm_format: 944916290, pixman_format: 134415154 }) // DRM_FORMAT_BGR233 -> PIXMAN_b2g3r3
+    t.push(Entry { drm_format: 909199170, pixman_format: 268633445 }) // DRM_FORMAT_BGR565 -> PIXMAN_b5g6r5
+    t.push(Entry { drm_format: 875710274, pixman_format: 402851976 }) // DRM_FORMAT_BGR888 -> PIXMAN_b8g8r8
+    t.push(Entry { drm_format: 875708738, pixman_format: 537430152 }) // DRM_FORMAT_BGRA8888 -> PIXMAN_b8g8r8a8
+    t.push(Entry { drm_format: 875714626, pixman_format: 537397384 }) // DRM_FORMAT_BGRX8888 -> PIXMAN_b8g8r8x8
+    t.push(Entry { drm_format: 943867730, pixman_format: 134349618 }) // DRM_FORMAT_RGB332 -> PIXMAN_r3g3b2
+    t.push(Entry { drm_format: 909199186, pixman_format: 268567909 }) // DRM_FORMAT_RGB565 -> PIXMAN_r5g6b5
+    t.push(Entry { drm_format: 875710290, pixman_format: 402786440 }) // DRM_FORMAT_RGB888 -> PIXMAN_r8g8b8
+    t.push(Entry { drm_format: 875708754, pixman_format: 537495688 }) // DRM_FORMAT_RGBA8888 -> PIXMAN_r8g8b8a8
+    t.push(Entry { drm_format: 875714642, pixman_format: 537462920 }) // DRM_FORMAT_RGBX8888 -> PIXMAN_r8g8b8x8
+    t.push(Entry { drm_format: 892420696, pixman_format: 268633429 }) // DRM_FORMAT_XBGR1555 -> PIXMAN_x1b5g5r5
+    t.push(Entry { drm_format: 808665688, pixman_format: 537070250 }) // DRM_FORMAT_XBGR2101010 -> PIXMAN_x2b10g10r10
+    t.push(Entry { drm_format: 842089048, pixman_format: 268633156 }) // DRM_FORMAT_XBGR4444 -> PIXMAN_x4b4g4r4
+    t.push(Entry { drm_format: 875709016, pixman_format: 537069704 }) // DRM_FORMAT_XBGR8888 -> PIXMAN_x8b8g8r8
+    t.push(Entry { drm_format: 892424792, pixman_format: 268567893 }) // DRM_FORMAT_XRGB1555 -> PIXMAN_x1r5g5b5
+    t.push(Entry { drm_format: 808669784, pixman_format: 537004714 }) // DRM_FORMAT_XRGB2101010 -> PIXMAN_x2r10g10b10
+    t.push(Entry { drm_format: 842093144, pixman_format: 268567620 }) // DRM_FORMAT_XRGB4444 -> PIXMAN_x4r4g4b4
+    t.push(Entry { drm_format: 875713112, pixman_format: 537004168 }) // DRM_FORMAT_XRGB8888 -> PIXMAN_x8r8g8b8
+    t
+}

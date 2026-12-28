@@ -1,0 +1,240 @@
+/// Generated like wlroots render/pixel_format_table.c:
+/// per-format block info + opaque-format list.
+namespace wlood.render.pixel_format_table
+
+pub fn pixel_format_info() -> Vec<wlood.render.pixel_format.PixelFormatInfo> {
+    let t: Vec<wlood.render.pixel_format.PixelFormatInfo> = std.Vec.new()
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 892420673, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_ABGR1555
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 942948929, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_ABGR16161616
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1211384385, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_ABGR16161616F
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 808665665, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_ABGR2101010
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1178092097, bytes_per_block: 16, block_width: 1, block_height: 1 }) // DRM_FORMAT_ABGR32323232F
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 842089025, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_ABGR4444
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 875708993, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_ABGR8888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 892424769, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_ARGB1555
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 942953025, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_ARGB16161616
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1211388481, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_ARGB16161616F
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 808669761, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_ARGB2101010
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 842093121, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_ARGB4444
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 875713089, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_ARGB8888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1498764865, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_AVUY8888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 808534593, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_AXBXGXRX106106106106
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1448433985, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_AYUV
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 942950210, bytes_per_block: 6, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGR161616
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1213351746, bytes_per_block: 6, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGR161616F
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 944916290, bytes_per_block: 1, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGR233
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1179797314, bytes_per_block: 12, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGR323232F
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 909199170, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGR565
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 875710274, bytes_per_block: 3, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGR888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 808665410, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGRA1010102
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 842088770, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGRA4444
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 892420418, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGRA5551
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 875708738, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGRA8888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 808671298, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGRX1010102
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 842094658, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGRX4444
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 892426306, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGRX5551
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 875714626, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_BGRX8888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 842224199, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_GR1616
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1210077767, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_GR1616F
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1176523335, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_GR3232F
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 943215175, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_GR88
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 540029266, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_R10
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 540160338, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_R12
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 540422482, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_R16
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1210064978, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_R16F
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1176510546, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_R32F
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 538982482, bytes_per_block: 1, block_width: 1, block_height: 1 }) // DRM_FORMAT_R8
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 842221394, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_RG1616
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 943212370, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_RG88
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 942950226, bytes_per_block: 6, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGB161616
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 943867730, bytes_per_block: 1, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGB332
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 909199186, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGB565
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 875710290, bytes_per_block: 3, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGB888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 808665426, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGBA1010102
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 842088786, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGBA4444
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 892420434, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGBA5551
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 875708754, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGBA8888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 808671314, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGBX1010102
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 842094674, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGBX4444
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 892426322, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGBX5551
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 875714642, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_RGBX8888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1498831189, bytes_per_block: 4, block_width: 2, block_height: 1 }) // DRM_FORMAT_UYVY
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 875713878, bytes_per_block: 3, block_width: 1, block_height: 1 }) // DRM_FORMAT_VUY888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1498765654, bytes_per_block: 4, block_width: 2, block_height: 1 }) // DRM_FORMAT_VYUY
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 843853912, bytes_per_block: 8, block_width: 2, block_height: 2 }) // DRM_FORMAT_X0L2
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 892420696, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_XBGR1555
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 942948952, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_XBGR16161616
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1211384408, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_XBGR16161616F
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 808665688, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_XBGR2101010
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 842089048, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_XBGR4444
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 875709016, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_XBGR8888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 892424792, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_XRGB1555
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 942953048, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_XRGB16161616
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1211388504, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_XRGB16161616F
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 808669784, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_XRGB2101010
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 842093144, bytes_per_block: 2, block_width: 1, block_height: 1 }) // DRM_FORMAT_XRGB4444
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 875713112, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_XRGB8888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1498764888, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_XVUY8888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 942954072, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_XVYU16161616
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 808670808, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_XVYU2101010
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1448434008, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_XYUV8888
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 843853913, bytes_per_block: 8, block_width: 2, block_height: 2 }) // DRM_FORMAT_Y0L2
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 909193817, bytes_per_block: 8, block_width: 2, block_height: 1 }) // DRM_FORMAT_Y216
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 808531033, bytes_per_block: 4, block_width: 1, block_height: 1 }) // DRM_FORMAT_Y410
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 909194329, bytes_per_block: 8, block_width: 1, block_height: 1 }) // DRM_FORMAT_Y416
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1497715271, bytes_per_block: 1, block_width: 1, block_height: 1 }) // DRM_FORMAT_Y8
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1448695129, bytes_per_block: 4, block_width: 2, block_height: 1 }) // DRM_FORMAT_YUYV
+    t.push(wlood.render.pixel_format.PixelFormatInfo { drm_format: 1431918169, bytes_per_block: 4, block_width: 2, block_height: 1 }) // DRM_FORMAT_YVYU
+    t
+}
+
+/// pixel_format_is_opaque (generated switch in C).
+pub fn is_opaque(format: u32) -> bool {
+    if format == 942950210 { return true } // DRM_FORMAT_BGR161616
+    if format == 1213351746 { return true } // DRM_FORMAT_BGR161616F
+    if format == 944916290 { return true } // DRM_FORMAT_BGR233
+    if format == 1179797314 { return true } // DRM_FORMAT_BGR323232F
+    if format == 909199170 { return true } // DRM_FORMAT_BGR565
+    if format == 875710274 { return true } // DRM_FORMAT_BGR888
+    if format == 808671298 { return true } // DRM_FORMAT_BGRX1010102
+    if format == 842094658 { return true } // DRM_FORMAT_BGRX4444
+    if format == 892426306 { return true } // DRM_FORMAT_BGRX5551
+    if format == 875714626 { return true } // DRM_FORMAT_BGRX8888
+    if format == 842224199 { return true } // DRM_FORMAT_GR1616
+    if format == 1210077767 { return true } // DRM_FORMAT_GR1616F
+    if format == 1176523335 { return true } // DRM_FORMAT_GR3232F
+    if format == 943215175 { return true } // DRM_FORMAT_GR88
+    if format == 842094158 { return true } // DRM_FORMAT_NV12
+    if format == 909203022 { return true } // DRM_FORMAT_NV16
+    if format == 825382478 { return true } // DRM_FORMAT_NV21
+    if format == 875714126 { return true } // DRM_FORMAT_NV24
+    if format == 842290766 { return true } // DRM_FORMAT_NV42
+    if format == 825644622 { return true } // DRM_FORMAT_NV61
+    if format == 808530000 { return true } // DRM_FORMAT_P010
+    if format == 842084432 { return true } // DRM_FORMAT_P012
+    if format == 909193296 { return true } // DRM_FORMAT_P016
+    if format == 808530512 { return true } // DRM_FORMAT_P210
+    if format == 825242705 { return true } // DRM_FORMAT_Q401
+    if format == 808531025 { return true } // DRM_FORMAT_Q410
+    if format == 540029266 { return true } // DRM_FORMAT_R10
+    if format == 540160338 { return true } // DRM_FORMAT_R12
+    if format == 540422482 { return true } // DRM_FORMAT_R16
+    if format == 1210064978 { return true } // DRM_FORMAT_R16F
+    if format == 1176510546 { return true } // DRM_FORMAT_R32F
+    if format == 538982482 { return true } // DRM_FORMAT_R8
+    if format == 842221394 { return true } // DRM_FORMAT_RG1616
+    if format == 943212370 { return true } // DRM_FORMAT_RG88
+    if format == 942950226 { return true } // DRM_FORMAT_RGB161616
+    if format == 943867730 { return true } // DRM_FORMAT_RGB332
+    if format == 909199186 { return true } // DRM_FORMAT_RGB565
+    if format == 875710290 { return true } // DRM_FORMAT_RGB888
+    if format == 808671314 { return true } // DRM_FORMAT_RGBX1010102
+    if format == 842094674 { return true } // DRM_FORMAT_RGBX4444
+    if format == 892426322 { return true } // DRM_FORMAT_RGBX5551
+    if format == 875714642 { return true } // DRM_FORMAT_RGBX8888
+    if format == 909193299 { return true } // DRM_FORMAT_S016
+    if format == 909193811 { return true } // DRM_FORMAT_S216
+    if format == 909194323 { return true } // DRM_FORMAT_S416
+    if format == 1498831189 { return true } // DRM_FORMAT_UYVY
+    if format == 875713878 { return true } // DRM_FORMAT_VUY888
+    if format == 1498765654 { return true } // DRM_FORMAT_VYUY
+    if format == 843853912 { return true } // DRM_FORMAT_X0L2
+    if format == 892420696 { return true } // DRM_FORMAT_XBGR1555
+    if format == 942948952 { return true } // DRM_FORMAT_XBGR16161616
+    if format == 1211384408 { return true } // DRM_FORMAT_XBGR16161616F
+    if format == 808665688 { return true } // DRM_FORMAT_XBGR2101010
+    if format == 842089048 { return true } // DRM_FORMAT_XBGR4444
+    if format == 875709016 { return true } // DRM_FORMAT_XBGR8888
+    if format == 892424792 { return true } // DRM_FORMAT_XRGB1555
+    if format == 942953048 { return true } // DRM_FORMAT_XRGB16161616
+    if format == 1211388504 { return true } // DRM_FORMAT_XRGB16161616F
+    if format == 808669784 { return true } // DRM_FORMAT_XRGB2101010
+    if format == 842093144 { return true } // DRM_FORMAT_XRGB4444
+    if format == 875713112 { return true } // DRM_FORMAT_XRGB8888
+    if format == 1498764888 { return true } // DRM_FORMAT_XVUY8888
+    if format == 942954072 { return true } // DRM_FORMAT_XVYU16161616
+    if format == 808670808 { return true } // DRM_FORMAT_XVYU2101010
+    if format == 1448434008 { return true } // DRM_FORMAT_XYUV8888
+    if format == 909193817 { return true } // DRM_FORMAT_Y216
+    if format == 1497715271 { return true } // DRM_FORMAT_Y8
+    if format == 842093913 { return true } // DRM_FORMAT_YUV420
+    if format == 909202777 { return true } // DRM_FORMAT_YUV422
+    if format == 875713881 { return true } // DRM_FORMAT_YUV444
+    if format == 1448695129 { return true } // DRM_FORMAT_YUYV
+    if format == 842094169 { return true } // DRM_FORMAT_YVU420
+    if format == 909203033 { return true } // DRM_FORMAT_YVU422
+    if format == 875714137 { return true } // DRM_FORMAT_YVU444
+    if format == 1431918169 { return true } // DRM_FORMAT_YVYU
+    false
+}
+
+pub fn opaque_substitute(format: u32) -> u32 {
+    if format == 892420673 { return 892420696 } // DRM_FORMAT_ABGR1555 -> DRM_FORMAT_XBGR1555
+    if format == 942948929 { return 942948952 } // DRM_FORMAT_ABGR16161616 -> DRM_FORMAT_XBGR16161616
+    if format == 1211384385 { return 1211384408 } // DRM_FORMAT_ABGR16161616F -> DRM_FORMAT_XBGR16161616F
+    if format == 808665665 { return 808665688 } // DRM_FORMAT_ABGR2101010 -> DRM_FORMAT_XBGR2101010
+    if format == 842089025 { return 842089048 } // DRM_FORMAT_ABGR4444 -> DRM_FORMAT_XBGR4444
+    if format == 875708993 { return 875709016 } // DRM_FORMAT_ABGR8888 -> DRM_FORMAT_XBGR8888
+    if format == 892424769 { return 892424792 } // DRM_FORMAT_ARGB1555 -> DRM_FORMAT_XRGB1555
+    if format == 942953025 { return 942953048 } // DRM_FORMAT_ARGB16161616 -> DRM_FORMAT_XRGB16161616
+    if format == 1211388481 { return 1211388504 } // DRM_FORMAT_ARGB16161616F -> DRM_FORMAT_XRGB16161616F
+    if format == 808669761 { return 808669784 } // DRM_FORMAT_ARGB2101010 -> DRM_FORMAT_XRGB2101010
+    if format == 842093121 { return 842093144 } // DRM_FORMAT_ARGB4444 -> DRM_FORMAT_XRGB4444
+    if format == 875713089 { return 875713112 } // DRM_FORMAT_ARGB8888 -> DRM_FORMAT_XRGB8888
+    if format == 1498764865 { return 1498764888 } // DRM_FORMAT_AVUY8888 -> DRM_FORMAT_XVUY8888
+    if format == 1448433985 { return 1448434008 } // DRM_FORMAT_AYUV -> DRM_FORMAT_XYUV8888
+    if format == 808665410 { return 808671298 } // DRM_FORMAT_BGRA1010102 -> DRM_FORMAT_BGRX1010102
+    if format == 842088770 { return 842094658 } // DRM_FORMAT_BGRA4444 -> DRM_FORMAT_BGRX4444
+    if format == 892420418 { return 892426306 } // DRM_FORMAT_BGRA5551 -> DRM_FORMAT_BGRX5551
+    if format == 875708738 { return 875714626 } // DRM_FORMAT_BGRA8888 -> DRM_FORMAT_BGRX8888
+    if format == 808665426 { return 808671314 } // DRM_FORMAT_RGBA1010102 -> DRM_FORMAT_RGBX1010102
+    if format == 842088786 { return 842094674 } // DRM_FORMAT_RGBA4444 -> DRM_FORMAT_RGBX4444
+    if format == 892420434 { return 892426322 } // DRM_FORMAT_RGBA5551 -> DRM_FORMAT_RGBX5551
+    if format == 875708754 { return 875714642 } // DRM_FORMAT_RGBA8888 -> DRM_FORMAT_RGBX8888
+    if format == 843853913 { return 843853912 } // DRM_FORMAT_Y0L2 -> DRM_FORMAT_X0L2
+    if format == 808531033 { return 808670808 } // DRM_FORMAT_Y410 -> DRM_FORMAT_XVYU2101010
+    if format == 909194329 { return 942954072 } // DRM_FORMAT_Y416 -> DRM_FORMAT_XVYU16161616
+    0 // DRM_FORMAT_INVALID
+}
+
+pub fn is_ycbcr(format: u32) -> bool {
+    if format == 1498764865 { return true } // DRM_FORMAT_AVUY8888
+    if format == 1448433985 { return true } // DRM_FORMAT_AYUV
+    if format == 842094158 { return true } // DRM_FORMAT_NV12
+    if format == 909203022 { return true } // DRM_FORMAT_NV16
+    if format == 825382478 { return true } // DRM_FORMAT_NV21
+    if format == 875714126 { return true } // DRM_FORMAT_NV24
+    if format == 842290766 { return true } // DRM_FORMAT_NV42
+    if format == 825644622 { return true } // DRM_FORMAT_NV61
+    if format == 808530000 { return true } // DRM_FORMAT_P010
+    if format == 842084432 { return true } // DRM_FORMAT_P012
+    if format == 909193296 { return true } // DRM_FORMAT_P016
+    if format == 808530512 { return true } // DRM_FORMAT_P210
+    if format == 825242705 { return true } // DRM_FORMAT_Q401
+    if format == 808531025 { return true } // DRM_FORMAT_Q410
+    if format == 909193299 { return true } // DRM_FORMAT_S016
+    if format == 909193811 { return true } // DRM_FORMAT_S216
+    if format == 909194323 { return true } // DRM_FORMAT_S416
+    if format == 1498831189 { return true } // DRM_FORMAT_UYVY
+    if format == 875713878 { return true } // DRM_FORMAT_VUY888
+    if format == 1498765654 { return true } // DRM_FORMAT_VYUY
+    if format == 843853912 { return true } // DRM_FORMAT_X0L2
+    if format == 1498764888 { return true } // DRM_FORMAT_XVUY8888
+    if format == 942954072 { return true } // DRM_FORMAT_XVYU16161616
+    if format == 808670808 { return true } // DRM_FORMAT_XVYU2101010
+    if format == 1448434008 { return true } // DRM_FORMAT_XYUV8888
+    if format == 843853913 { return true } // DRM_FORMAT_Y0L2
+    if format == 909193817 { return true } // DRM_FORMAT_Y216
+    if format == 808531033 { return true } // DRM_FORMAT_Y410
+    if format == 909194329 { return true } // DRM_FORMAT_Y416
+    if format == 1497715271 { return true } // DRM_FORMAT_Y8
+    if format == 842093913 { return true } // DRM_FORMAT_YUV420
+    if format == 909202777 { return true } // DRM_FORMAT_YUV422
+    if format == 875713881 { return true } // DRM_FORMAT_YUV444
+    if format == 1448695129 { return true } // DRM_FORMAT_YUYV
+    if format == 842094169 { return true } // DRM_FORMAT_YVU420
+    if format == 909203033 { return true } // DRM_FORMAT_YVU422
+    if format == 875714137 { return true } // DRM_FORMAT_YVU444
+    if format == 1431918169 { return true } // DRM_FORMAT_YVYU
+    false
+}

@@ -1,0 +1,135 @@
+/// Converted from wlroots `render/wlr_texture.c`: texture
+/// wrapper (impl dispatch), src-box/data-offset helpers, and
+/// read_pixels. Pixman impl is fully ported (texels held as
+/// ARGB u32s, OP_SRC copy); GLES2/Vulkan impls arrive with
+/// their renderer files.
+namespace wlood.render.wlr_texture
+
+@derive(Copy)
+pub enum ImplKind {
+    Pixman,
+    Gles2,
+    Vulkan,
+}
+
+pub struct Texture {
+    pub kind: ImplKind,
+    pub width: i64,
+    pub height: i64,
+    pub drm_format: u32,
+    /// Pixman texels (ARGB8888 order in memory as u32 values).
+    pub pixels: Vec<u32>,
+    pub stride_bytes: i64,
+}
+
+/// wlr_texture_read_pixels_options_get_src_box: empty src_box
+/// (None) means the full texture.
+pub fn get_src_box(tex: Texture, src: wlood.util.box.Box) -> wlood.util.box.Box {
+    if wlood.util.box.is_empty(src) {
+        return wlood.util.box.Box { x: 0, y: 0, width: tex.width, height: tex.height }
+    }
+    src
+}
+
+/// wlr_texture_read_pixel_options_get_data offset:
+/// min_stride(fmt, dst_x) + dst_y * stride.
+pub fn data_offset(fmt: u32, stride: i64, dst_x: i64, dst_y: i64) -> i64 {
+    let (found, info) = wlood.render.pixel_format.get_info(fmt)
+    if !found {
+        return 0
+    }
+    wlood.render.pixel_format.min_stride(info, dst_x) + dst_y * stride
+}
+
+/// wlr_texture_from_pixels (pixman path via readonly data buffer):
+/// validates format support for the pixman renderer.
+pub fn from_pixels(kind: ImplKind, fmt: u32, stride: i64, width: i64, height: i64, move pixels: Vec<u32>) -> (bool, Texture) {
+    let empty = Texture { kind, width: 0, height: 0, drm_format: 0, pixels: std.Vec.new(), stride_bytes: 0 }
+    if width <= 0 || height <= 0 || stride <= 0 {
+        return (false, empty)
+    }
+    let (found, _) = wlood.render.pixel_format.get_info(fmt)
+    if !found {
+        return (false, empty)
+    }
+    if kind is .Pixman {
+        if wlood.render.pixman.pixel_format.from_drm(fmt) == 0 {
+            return (false, empty)
+        }
+    }
+    (true, Texture { kind, width, height, drm_format: fmt, pixels, stride_bytes: stride })
+}
+
+/// Pixman texture_read_pixels (OP_SRC): copies the src box into
+/// dst at (dst_x, dst_y) with dst_stride. Only same-layout
+/// ARGB8888/XRGB8888 destinations are supported by this port's
+/// texel representation; other formats fail like C with no
+/// pixman equivalent.
+pub fn read_pixels(tex: Texture, src: wlood.util.box.Box, dst_fmt: u32, dst_stride: i64, mut dst: Vec<u8>, dst_x: i64, dst_y: i64) -> bool {
+    let box = get_src_box(tex, src)
+    if wlood.render.pixman.pixel_format.from_drm(dst_fmt) == 0 {
+        return false
+    }
+    let is_argb = dst_fmt == wlood.render.drm_fourcc.ARGB8888 || dst_fmt == wlood.render.drm_fourcc.XRGB8888
+    let src_argb = tex.drm_format == wlood.render.drm_fourcc.ARGB8888 || tex.drm_format == wlood.render.drm_fourcc.XRGB8888
+    if !is_argb || !src_argb {
+        return false
+    }
+    let off = data_offset(dst_fmt, dst_stride, dst_x, dst_y)
+    let y = 0i64
+    while y < box.height {
+        let row_off = off + y * dst_stride
+        let x = 0i64
+        while x < box.width {
+            let sx = box.x + x
+            let sy = box.y + y
+            if sx < 0 || sy < 0 || sx >= tex.width || sy >= tex.height {
+                x = x + 1
+                continue
+            }
+            let at = (sy * tex.width + sx).to_u64()
+            if at >= tex.pixels.len() {
+                return false
+            }
+            let px = tex.pixels[at]
+            let doff = (row_off + x * 4).to_u64()
+            if doff + 4 > dst.len() {
+                return false
+            }
+            dst[doff] = px.to_u8()
+            dst[doff + 1] = (px >> 8).to_u8()
+            dst[doff + 2] = (px >> 16).to_u8()
+            dst[doff + 3] = (px >> 24).to_u8()
+            x = x + 1
+        }
+        y = y + 1
+    }
+    true
+}
+
+/// pixman preferred_read_format: drm format of the texture.
+pub fn preferred_read_format(tex: Texture) -> u32 {
+    let code = wlood.render.pixman.pixel_format.from_drm(tex.drm_format)
+    if code == 0 {
+        return 0
+    }
+    wlood.render.pixman.pixel_format.to_drm(code)
+}
+
+test "texture: from_pixels validation and read_pixels copy" {
+    let texels: Vec<u32> = std.Vec.new()
+    for i in 0..16 {
+        texels.push(0xff000000u32 | i.to_u32())
+    }
+    let (ok, tex) = from_pixels(ImplKind.Pixman, wlood.render.drm_fourcc.ARGB8888, 16, 4, 4, move texels)
+    assert ok && tex.width == 4
+    let (bad, _) = from_pixels(ImplKind.Pixman, 0xdeadbeef, 16, 4, 4, std.Vec.new())
+    assert !bad
+    let dst: Vec<u8> = std.Vec.new()
+    for i in 0..64 {
+        std.Vec.push_byte(mut dst, 0)
+    }
+    assert read_pixels(tex, wlood.util.box.empty_box(), wlood.render.drm_fourcc.ARGB8888, 16, mut dst, 0, 0)
+    assert dst[0] == 1
+    assert preferred_read_format(tex) == wlood.render.drm_fourcc.ARGB8888
+}

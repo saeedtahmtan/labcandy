@@ -1,0 +1,295 @@
+/// Converted from wlroots `render/color.c`: color transforms
+/// (inverse EOTF srgb/PQ/BT.1886/gamma, 1D LUTs, matrices,
+/// pipelines with compose normalization) and CIE primaries
+/// to-XYZ conversion. LCMS2 transforms cannot exist without
+/// lcms2; that variant is represented but evaluates as identity
+/// fallback is NOT done - it is absent (see color_lcms2.c port).
+namespace wlood.render.color
+
+/// wlr_color_transfer_function values.
+pub const TF_SRGB: i64 = 0
+pub const TF_ST2084_PQ: i64 = 1
+pub const TF_EXT_LINEAR: i64 = 2
+pub const TF_GAMMA22: i64 = 3
+pub const TF_BT1886: i64 = 4
+
+pub struct CieXy {
+    pub x: f64
+    pub y: f64
+}
+
+pub struct Primaries {
+    pub red: CieXy
+    pub green: CieXy
+    pub blue: CieXy
+    pub white: CieXy
+}
+
+/// COLOR_PRIMARIES_SRGB / BT2020 (wlr/util/color.h constants).
+pub fn primaries_srgb() -> Primaries {
+    Primaries {
+        red: CieXy { x: 0.64, y: 0.33 },
+        green: CieXy { x: 0.30, y: 0.60 },
+        blue: CieXy { x: 0.15, y: 0.06 },
+        white: CieXy { x: 0.3127, y: 0.3290 },
+    }
+}
+
+pub fn primaries_bt2020() -> Primaries {
+    Primaries {
+        red: CieXy { x: 0.708, y: 0.292 },
+        green: CieXy { x: 0.170, y: 0.797 },
+        blue: CieXy { x: 0.131, y: 0.046 },
+        white: CieXy { x: 0.3127, y: 0.3290 },
+    }
+}
+
+/// wlr_color_primaries_from_named (0=srgb, 1=bt2020).
+pub fn primaries_from_named(named: i64) -> Primaries {
+    if named == 1 {
+        return primaries_bt2020()
+    }
+    primaries_srgb()
+}
+
+pub struct Luminances {
+    pub min: f64,
+    pub max: f64,
+    pub reference: f64,
+}
+
+/// wlr_color_transfer_function_get_default_luminance
+pub fn default_luminance(tf: i64) -> Luminances {
+    match tf {
+        1 => Luminances { min: 0.005, max: 10000.0, reference: 203.0 },
+        4 => Luminances { min: 0.01, max: 100.0, reference: 100.0 },
+        _ => Luminances { min: 0.2, max: 80.0, reference: 80.0 },
+    }
+}
+
+fn srgb_inv_eotf(x: f64) -> f64 {
+    if x <= 0.0031308 {
+        12.92 * x
+    } else {
+        1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055
+    }
+}
+
+fn pq_inv_eotf(x0: f64) -> f64 {
+    let c1 = 0.8359375
+    let c2 = 18.8515625
+    let c3 = 18.6875
+    let m = 78.84375
+    let n = 0.1593017578125
+    let x = if x0 < 0.0 { 0.0 } else if x0 > 1.0 { 1.0 } else { x0 }
+    let pow_n = std.f64.pow(x, n)
+    std.f64.pow((c1 + c2 * pow_n) / (1.0 + c3 * pow_n), m)
+}
+
+fn bt1886_inv_eotf(x: f64) -> f64 {
+    let lb = std.f64.pow(0.0001, 1.0 / 2.4)
+    let lw = std.f64.pow(1.0, 1.0 / 2.4)
+    let a = std.f64.pow(lw - lb, 2.4)
+    let b = lb / (lw - lb)
+    std.f64.pow(x / a, 1.0 / 2.4) - b
+}
+
+pub fn eval_inverse_eotf(tf: i64, x: f64) -> f64 {
+    match tf {
+        0 => srgb_inv_eotf(x),
+        1 => pq_inv_eotf(x),
+        2 => x,
+        3 => std.f64.pow(x, 1.0 / 2.2),
+        4 => bt1886_inv_eotf(x),
+        _ => x,
+    }
+}
+
+fn lut_get(lut: [u16], i: u64) -> f64 {
+    let idx = if i >= lut.len() { lut.len() - 1 } else { i }
+    lut[idx].to_f64() / 65535.0
+}
+
+pub fn lut_eval(lut: [u16], x: f64) -> f64 {
+    if lut.len() == 0 {
+        return x
+    }
+    let pos = x * (lut.len().to_f64() - 1.0)
+    let ipart = std.f64.floor(pos)
+    let frac = pos - ipart
+    let i = ipart.to_u64()
+    let a = lut_get(lut, i)
+    // C reads i+1 through lut_1d_get which clamps to len-1
+    let b = lut_get(lut, i + 1)
+    a * (1.0 - frac) + b * frac
+}
+
+fn lut_channel(lut: [u16], dim: u64, off: u64, v: f64) -> f64 {
+    if dim == 0 {
+        return v
+    }
+    let seg: Vec<u16> = std.Vec.new()
+    let i = 0u64
+    while i < dim {
+        seg.push(lut[off + i])
+        i = i + 1
+    }
+    lut_eval(seg.view_of(), v)
+}
+
+pub fn multiply_matrix_vector(m: [f64], v: [f64]) -> (f64, f64, f64) {
+    (
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    )
+}
+
+fn xy_to_xyz(src: CieXy) -> (f64, f64, f64) {
+    if src.y == 0.0 {
+        return (0.0, 0.0, 0.0)
+    }
+    (src.x / src.y, 1.0, (1.0 - src.x - src.y) / src.y)
+}
+
+/// wlr_color_primaries_to_xyz
+pub fn primaries_to_xyz(p: Primaries) -> Vec<f64> {
+    let r = xy_to_xyz(p.red)
+    let g = xy_to_xyz(p.green)
+    let b = xy_to_xyz(p.blue)
+    let w = xy_to_xyz(p.white)
+    let xyzm: Vec<f64> = std.Vec.new()
+    for v in [r.0, g.0, b.0, r.1, g.1, b.1, r.2, g.2, b.2] {
+        xyzm.push(v)
+    }
+    let inv = wlood.util.matrix.invert(xyzm.view_of())
+    let (s0, s1, s2) = multiply_matrix_vector(inv.view_of(), [w.0, w.1, w.2])
+    let out: Vec<f64> = std.Vec.new()
+    for v in [s0 * r.0, s1 * g.0, s2 * b.0, s0 * r.1, s1 * g.1, s2 * b.1, s0 * r.2, s1 * g.2, s2 * b.2] {
+        out.push(v)
+    }
+    out
+}
+
+/// wlr_color_primaries_transform_absolute_colorimetric
+pub fn primaries_transform(src: Primaries, dst: Primaries) -> Vec<f64> {
+    let s2x = primaries_to_xyz(src)
+    let d2x = primaries_to_xyz(dst)
+    let x2d = wlood.util.matrix.invert(d2x.view_of())
+    wlood.util.matrix.multiply(x2d.view_of(), s2x.view_of())
+}
+
+// -- Color transforms (subset with exact C eval semantics) --
+
+@derive(Copy)
+pub enum TransformKind {
+    InverseEotf,
+    Lut3x1d,
+    Matrix,
+    Pipeline,
+}
+
+pub struct Transform {
+    pub kind: TransformKind,
+    /// InverseEotf: TF_* value.
+    pub tf: i64,
+    /// Lut3x1d: per-channel LUTs concatenated (dim each).
+    pub lut: Vec<u16>,
+    pub dim: u64,
+    /// Matrix: 9 floats.
+    pub matrix: Vec<f64>,
+    /// Pipeline: stage transforms in order.
+    pub stages: Vec<Transform>,
+}
+
+pub fn tr_identity() -> Transform {
+    Transform { kind: TransformKind.InverseEotf, tf: TF_EXT_LINEAR, lut: std.Vec.new(), dim: 0, matrix: std.Vec.new(), stages: std.Vec.new() }
+}
+
+pub fn tr_inverse_eotf(tf: i64) -> Transform {
+    Transform { kind: TransformKind.InverseEotf, tf, lut: std.Vec.new(), dim: 0, matrix: std.Vec.new(), stages: std.Vec.new() }
+}
+
+pub fn tr_lut(dim: u64, move lut: Vec<u16>) -> Transform {
+    Transform { kind: TransformKind.Lut3x1d, tf: 0, lut, dim, matrix: std.Vec.new(), stages: std.Vec.new() }
+}
+
+pub fn tr_matrix(move matrix: Vec<f64>) -> Transform {
+    Transform { kind: TransformKind.Matrix, tf: 0, lut: std.Vec.new(), dim: 0, matrix, stages: std.Vec.new() }
+}
+
+/// wlr_color_transform_eval for one RGB triple.
+pub fn eval(tr: Transform, r_in: f64, g_in: f64, b_in: f64) -> (f64, f64, f64) {
+    match tr.kind {
+        TransformKind.InverseEotf => (
+            eval_inverse_eotf(tr.tf, r_in),
+            eval_inverse_eotf(tr.tf, g_in),
+            eval_inverse_eotf(tr.tf, b_in),
+        ),
+        TransformKind.Lut3x1d => {
+            (lut_channel(tr.lut.view_of(), tr.dim, 0, r_in), lut_channel(tr.lut.view_of(), tr.dim, tr.dim, g_in), lut_channel(tr.lut.view_of(), tr.dim, 2 * tr.dim, b_in))
+        }
+        TransformKind.Matrix => multiply_matrix_vector(tr.matrix.view_of(), [r_in, g_in, b_in]),
+        TransformKind.Pipeline => {
+            let (cr, cg, cb) = (r_in, g_in, b_in)
+            for st in tr.stages.view_of() {
+                let (nr, ng, nb) = eval(st, cr, cg, cb)
+                cr = nr
+                cg = ng
+                cb = nb
+            }
+            (cr, cg, cb)
+        }
+    }
+}
+
+pub fn clone_tr(t: Transform) -> Transform {
+    let stages: Vec<Transform> = std.Vec.new()
+    for st in t.stages.view_of() {
+        stages.push(clone_tr(st))
+    }
+    Transform { kind: t.kind, tf: t.tf, lut: t.lut.clone(), dim: t.dim, matrix: t.matrix.clone(), stages }
+}
+
+/// color_transform_compose normalization: flatten pipelines,
+/// drop nothing else (identity stages kept, like C refcounting
+/// only normalizes nesting/emptiness). Returns None-equivalent
+/// as empty Vec when no stages (C: *result = NULL, true).
+pub fn compose(transforms: [Transform]) -> Vec<Transform> {
+    let out: Vec<Transform> = std.Vec.new()
+    for t in transforms {
+        match t.kind {
+            TransformKind.Pipeline => {
+                for st in t.stages.view_of() {
+                    // stages are non-pipeline by construction in C
+                    // normalization; flatten one level here too via
+                    // recursion on compose of the single stage list.
+                    let flat = compose([clone_tr(st)])
+                    for f in flat.view_of() {
+                        out.push(clone_tr(f))
+                    }
+                }
+            }
+            _ => out.push(clone_tr(t)),
+        }
+    }
+    out
+}
+
+test "color: srgb inverse eotf endpoints and primaries matrix row sums" {
+    assert eval_inverse_eotf(TF_SRGB, 0.0) == 0.0
+    let hi = eval_inverse_eotf(TF_SRGB, 1.0)
+    assert hi > 0.999 && hi < 1.001
+    assert eval_inverse_eotf(TF_EXT_LINEAR, 0.37) == 0.37
+    let m = primaries_to_xyz(primaries_srgb())
+    // columns should sum with white scaling: row1 (Y) entries sum to 1
+    let ysum = m[3] + m[4] + m[5]
+    assert ysum > 0.999 && ysum < 1.001
+    let lum = default_luminance(TF_ST2084_PQ)
+    assert lum.max == 10000.0 && lum.reference == 203.0
+    // pipeline of two identity transforms is identity
+    let pipe = Transform { kind: TransformKind.Pipeline, tf: 0, lut: std.Vec.new(), dim: 0, matrix: std.Vec.new(), stages: std.Vec.new() }
+    pipe.stages.push(tr_identity())
+    let (r, g, b) = eval(pipe, 0.25, 0.5, 0.75)
+    assert r == 0.25 && g == 0.5 && b == 0.75
+}

@@ -1,0 +1,73 @@
+/// Converted from wlroots `render/wlr_renderer.c` +
+/// pixman renderer creation (`render/pixman/renderer.c`
+/// wlr_pixman_renderer_create): renderer kind dispatch,
+/// buffer caps, supported format sets. Buffer-pass submission
+/// lands with types/wlr_buffer + pixman/pass.
+namespace wlood.render.wlr_renderer
+
+pub const BUFFER_CAP_DATA_PTR: u64 = 1
+pub const BUFFER_CAP_DMABUF: u64 = 2
+pub const BUFFER_CAP_SHM: u64 = 4
+
+pub const FORMAT_MOD_LINEAR: u64 = 0
+pub const FORMAT_MOD_INVALID: u64 = 0x00ffffffffffffff
+
+pub enum RendererKind {
+    Pixman,
+    Gles2,
+    Vulkan,
+}
+
+pub struct Renderer {
+    pub kind: RendererKind,
+    pub buffer_caps: u64,
+    pub output_color_transform: bool,
+    pub drm_formats: wlood.render.drm_format_set.DrmFormatSet,
+}
+
+/// wlr_pixman_renderer_create.
+pub fn create_pixman() -> Renderer {
+    let set = wlood.render.drm_format_set.new_set()
+    for e in wlood.render.pixman.pixel_format_table.pixman_pixel_formats().view_of() {
+        if e.pixman_format != 0 {
+            wlood.render.drm_format_set.set_add(mut set, e.drm_format, FORMAT_MOD_INVALID)
+            wlood.render.drm_format_set.set_add(mut set, e.drm_format, FORMAT_MOD_LINEAR)
+        }
+    }
+    Renderer {
+        kind: RendererKind.Pixman,
+        buffer_caps: BUFFER_CAP_DATA_PTR,
+        output_color_transform: false,
+        drm_formats: set,
+    }
+}
+
+pub fn is_pixman(r: Renderer) -> bool {
+    r.kind is .Pixman
+}
+
+/// pixman_get_texture_formats: only with DATA_PTR cap requested.
+pub fn get_texture_formats(r: Renderer, buffer_caps: u64) -> (bool, wlood.render.drm_format_set.DrmFormatSet) {
+    if is_pixman(r) && (buffer_caps & BUFFER_CAP_DATA_PTR) != 0 {
+        return (true, wlood.render.drm_format_set.set_copy(r.drm_formats))
+    }
+    (false, wlood.render.drm_format_set.new_set())
+}
+
+/// pixman_get_render_formats.
+pub fn get_render_formats(r: Renderer) -> wlood.render.drm_format_set.DrmFormatSet {
+    wlood.render.drm_format_set.set_copy(r.drm_formats)
+}
+
+test "renderer: pixman create populates formats with modifiers" {
+    let r = create_pixman()
+    assert is_pixman(r)
+    assert r.buffer_caps == BUFFER_CAP_DATA_PTR
+    assert !r.output_color_transform
+    assert wlood.render.drm_format_set.set_has(r.drm_formats, wlood.render.drm_fourcc.XRGB8888, FORMAT_MOD_LINEAR)
+    assert wlood.render.drm_format_set.set_has(r.drm_formats, wlood.render.drm_fourcc.ARGB8888, FORMAT_MOD_INVALID)
+    let (ok, _) = get_texture_formats(r, BUFFER_CAP_DATA_PTR)
+    assert ok
+    let (ok2, _) = get_texture_formats(r, BUFFER_CAP_DMABUF)
+    assert !ok2
+}

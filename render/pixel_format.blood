@@ -1,0 +1,87 @@
+/// Converted from wlroots `render/pixel_format.c`: DRM pixel
+/// format info lookup, wl_shm<->DRM conversion, stride checks.
+namespace wlood.render.pixel_format
+
+pub struct PixelFormatInfo {
+    pub drm_format: u32,
+    pub bytes_per_block: u64,
+    pub block_width: u64,
+    pub block_height: u64,
+}
+
+/// drm_get_pixel_format_info: (found, info).
+pub fn get_info(fmt: u32) -> (bool, PixelFormatInfo) {
+    for info in wlood.render.pixel_format_table.pixel_format_info().view_of() {
+        if info.drm_format == fmt {
+            return (true, info)
+        }
+    }
+    (false, PixelFormatInfo { drm_format: 0, bytes_per_block: 0, block_width: 0, block_height: 0 })
+}
+
+/// wl_shm_format values (wayland.xml): ARGB8888=0, XRGB8888=1.
+pub fn wl_shm_to_drm(fmt: u32) -> u32 {
+    match fmt {
+        0 => wlood.render.drm_fourcc.ARGB8888,
+        1 => wlood.render.drm_fourcc.XRGB8888,
+        _ => fmt,
+    }
+}
+
+pub fn drm_to_wl_shm(fmt: u32) -> u32 {
+    match fmt {
+        wlood.render.drm_fourcc.ARGB8888 => 0,
+        wlood.render.drm_fourcc.XRGB8888 => 1,
+        _ => fmt,
+    }
+}
+
+pub fn pixels_per_block(info: PixelFormatInfo) -> u64 {
+    info.block_width * info.block_height
+}
+
+fn div_round_up(dividend: i64, divisor: i64) -> i64 {
+    let q = dividend / divisor
+    if dividend % divisor != 0 {
+        q = q + 1
+    }
+    q
+}
+
+/// pixel_format_info_min_stride (0 on overflow; C logs DEBUG,
+/// here the sentinel 0 is the signal, per check_stride usage).
+pub fn min_stride(info: PixelFormatInfo, width: i64) -> i64 {
+    let ppb = pixels_per_block(info).to_i64()
+    let bpb = info.bytes_per_block.to_i64()
+    if bpb > 0 && width > 2147483647 / bpb {
+        return 0
+    }
+    if ppb == 0 {
+        return 0
+    }
+    div_round_up(width * bpb, ppb)
+}
+
+pub fn check_stride(info: PixelFormatInfo, stride: i64, width: i64) -> bool {
+    let min_s = min_stride(info, width)
+    if min_s <= 0 {
+        return false
+    }
+    stride >= min_s
+}
+
+pub fn has_alpha(fmt: u32) -> bool {
+    !wlood.render.pixel_format_table.is_opaque(fmt)
+}
+
+test "pixel_format: lookup, shm conversion, stride math" {
+    let (found, info) = get_info(wlood.render.drm_fourcc.XRGB8888)
+    assert found && info.bytes_per_block == 4 && info.block_width == 1
+    assert wl_shm_to_drm(1) == wlood.render.drm_fourcc.XRGB8888
+    assert drm_to_wl_shm(wlood.render.drm_fourcc.ARGB8888) == 0
+    assert has_alpha(wlood.render.drm_fourcc.ARGB8888)
+    assert !has_alpha(wlood.render.drm_fourcc.XRGB8888)
+    assert min_stride(info, 100) == 400
+    assert check_stride(info, 400, 100)
+    assert !check_stride(info, 399, 100)
+}
