@@ -175,7 +175,7 @@ glue modules are marked `extra`.
 | `types/wlr_session_lock_v1.c` | `types/wlr_session_lock_v1.blood` | pending |
 | `types/wlr_shm.c` | `types/wlr_shm.blood` | pending |
 | `types/wlr_single_pixel_buffer_v1.c` | `types/wlr_single_pixel_buffer_v1.blood` | pending |
-| `types/wlr_subcompositor.c` | `types/wlr_subcompositor.blood` | pending |
+| `types/wlr_subcompositor.c` | `types/wlr_subcompositor.blood` | converted: subsurface placement ordering, sync/desync cache locking, parent-commit unlock/add/map gating, inert destroy |
 | `types/wlr_switch.c` | `types/wlr_switch.blood` | pending |
 | `types/wlr_tablet_pad.c` | `types/wlr_tablet_pad.blood` | pending |
 | `types/wlr_tablet_tool.c` | `types/wlr_tablet_tool.blood` | pending |

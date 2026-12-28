@@ -1,0 +1,372 @@
+/// Converted from wlroots `types/wlr_subcompositor.c`:
+/// wl_subsurface objects: position, place_above/below
+/// ordering in the parent's pending lists, sync/desync with
+/// cached-state locking, parent-commit unlock + first-add
+/// mapping. Wire request dispatch lands with the protocol
+/// layer; these are the handler bodies it calls.
+namespace wlood.types.wlr_subcompositor
+
+pub struct ParentState {
+    pub x: i64,
+    pub y: i64,
+}
+
+pub struct Subsurface {
+    pub child_id: u64,
+    pub parent_id: u64,
+    pub pending: ParentState,
+    pub current: ParentState,
+    pub synchronized: bool,
+    pub added: bool,
+    pub has_cache: bool,
+    pub cached_seq: u32,
+    pub inert: bool,
+}
+
+pub struct Subcompositor {
+    pub subs: Vec<Subsurface>,
+    pub next_seq: u32,
+}
+
+pub fn new_subcompositor() -> Subcompositor {
+    Subcompositor { subs: std.Vec.new(), next_seq: 1 }
+}
+
+fn surf_idx(surfaces: [wlood.types.wlr_compositor.Surface], id: u64) -> i64 {
+    let i = 0u64
+    while i < surfaces.len() {
+        if surfaces[i].id == id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn find_sub(sc: Subcompositor, child_id: u64, parent_id: u64) -> i64 {
+    let i = 0u64
+    while i < sc.subs.len() {
+        if sc.subs[i].child_id == child_id && sc.subs[i].parent_id == parent_id && !sc.subs[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn find_by_child(sc: Subcompositor, child_id: u64) -> i64 {
+    let i = 0u64
+    while i < sc.subs.len() {
+        if sc.subs[i].child_id == child_id && !sc.subs[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// Root surface of `id` following subsurface parent links.
+pub fn root_surface_id(sc: Subcompositor, id: u64) -> u64 {
+    let cur = id
+    let depth = 0u64
+    loop {
+        let idx = find_by_child(sc, cur)
+        if idx < 0 || depth >= 64 {
+            return cur
+        }
+        cur = sc.subs[idx.to_u64()].parent_id
+        depth = depth + 1
+    }
+}
+
+/// subcompositor_handle_get_subsurface validation + creation.
+/// Returns (ok, index). Fails when the child already has a
+/// role or would parent itself/its ancestor (BAD_SURFACE /
+/// BAD_PARENT in C, surfaced as false here for the wire layer).
+pub fn get_subsurface(mut sc: Subcompositor, surfaces: [wlood.types.wlr_compositor.Surface], child_id: u64, parent_id: u64) -> (bool, u64) {
+    let ci = surf_idx(surfaces, child_id)
+    let pi = surf_idx(surfaces, parent_id)
+    if ci < 0 || pi < 0 {
+        return (false, 0)
+    }
+    if surfaces[ci.to_u64()].role_name.len() > 0 {
+        return (false, 0)
+    }
+    if root_surface_id(sc, parent_id) == child_id {
+        return (false, 0)
+    }
+    let idx = sc.subs.len()
+    sc.subs.push(Subsurface {
+        child_id, parent_id,
+        pending: ParentState { x: 0, y: 0 },
+        current: ParentState { x: 0, y: 0 },
+        synchronized: true, added: false, has_cache: false, cached_seq: 0, inert: false,
+    })
+    // C appends to parent pending above list tail
+    (true, idx)
+}
+
+/// Append child to a parent pending list (get_subsurface tail).
+fn pending_insert_tail(list: Vec<u64>, child_id: u64) -> Vec<u64> {
+    let out = list.clone()
+    out.push(child_id)
+    out
+}
+
+fn list_remove(list: Vec<u64>, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = std.Vec.new()
+    for v in list.view_of() {
+        if v != id {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// subsurface_is_synchronized: walk up the parent chain.
+pub fn is_synchronized(sc: Subcompositor, idx: u64) -> bool {
+    let cur = idx
+    let depth = 0u64
+    loop {
+        let sub = sc.subs[cur]
+        if sub.synchronized {
+            return true
+        }
+        let parent_sub = find_by_child(sc, sub.parent_id)
+        if parent_sub < 0 || depth >= 64 {
+            return false
+        }
+        cur = parent_sub.to_u64()
+        depth = depth + 1
+    }
+}
+
+pub fn set_position(mut sc: Subcompositor, idx: u64, x: i64, y: i64) {
+    if sc.subs[idx].inert {
+        return
+    }
+    sc.subs[idx].pending.x = x
+    sc.subs[idx].pending.y = y
+}
+
+pub fn set_sync(mut sc: Subcompositor, idx: u64) {
+    if !sc.subs[idx].inert {
+        sc.subs[idx].synchronized = true
+    }
+}
+
+pub fn set_desync(mut sc: Subcompositor, idx: u64) {
+    if sc.subs[idx].inert {
+        return
+    }
+    if sc.subs[idx].synchronized {
+        sc.subs[idx].synchronized = false
+        if !is_synchronized(sc, idx) && sc.subs[idx].has_cache {
+            sc.subs[idx].has_cache = false
+        }
+    }
+}
+
+/// Insert child_id into list per place_above/below semantics:
+/// above parent -> front of above list; below parent -> end
+/// of below list; sibling -> after (above) / before (below).
+fn place_in_list(list: Vec<u64>, child_id: u64, sibling_id: u64, sibling_is_parent: bool, above: bool) -> Vec<u64> {
+    let base = list_remove(list.clone(), child_id)
+    let out: Vec<u64> = std.Vec.new()
+    if sibling_is_parent {
+        if above {
+            out.push(child_id)
+            for v in base.view_of() {
+                out.push(v)
+            }
+        } else {
+            for v in base.view_of() {
+                out.push(v)
+            }
+            out.push(child_id)
+        }
+        return out
+    }
+    let inserted = false
+    for v in base.view_of() {
+        if v == sibling_id && above && !inserted {
+            out.push(child_id)
+            inserted = true
+        }
+        if v == sibling_id && !above && !inserted {
+            out.push(child_id)
+            inserted = true
+        }
+        out.push(v)
+    }
+    if !inserted {
+        out.push(child_id)
+    }
+    out
+}
+
+/// place_above: sibling_id == parent_id means just above parent.
+pub fn place_above(mut sc: Subcompositor, mut surfaces: Vec<wlood.types.wlr_compositor.Surface>, idx: u64, sibling_id: u64) -> bool {
+    if sc.subs[idx].inert {
+        return false
+    }
+    let sub = sc.subs[idx]
+    let pi = surf_idx(surfaces.view_of(), sub.parent_id)
+    if pi < 0 {
+        return false
+    }
+    let p = pi.to_u64()
+    let parent_surf = wlood.types.wlr_compositor.clone_surface(surfaces[p])
+    let is_parent = sibling_id == sub.parent_id
+    if !is_parent {
+        let sib = find_sub(sc, sibling_id, sub.parent_id)
+        if sib < 0 {
+            return false
+        }
+    }
+    parent_surf.pending.subsurfaces_below = list_remove(parent_surf.pending.subsurfaces_below.clone(), sub.child_id)
+    parent_surf.pending.subsurfaces_above = place_in_list(parent_surf.pending.subsurfaces_above.clone(), sub.child_id, sibling_id, is_parent, true)
+    surfaces[p] = parent_surf
+    true
+}
+
+pub fn place_below(mut sc: Subcompositor, mut surfaces: Vec<wlood.types.wlr_compositor.Surface>, idx: u64, sibling_id: u64) -> bool {
+    if sc.subs[idx].inert {
+        return false
+    }
+    let sub = sc.subs[idx]
+    let pi = surf_idx(surfaces.view_of(), sub.parent_id)
+    if pi < 0 {
+        return false
+    }
+    let p = pi.to_u64()
+    let parent_surf = wlood.types.wlr_compositor.clone_surface(surfaces[p])
+    let is_parent = sibling_id == sub.parent_id
+    if !is_parent {
+        let sib = find_sub(sc, sibling_id, sub.parent_id)
+        if sib < 0 {
+            return false
+        }
+    }
+    parent_surf.pending.subsurfaces_above = list_remove(parent_surf.pending.subsurfaces_above.clone(), sub.child_id)
+    parent_surf.pending.subsurfaces_below = place_in_list(parent_surf.pending.subsurfaces_below.clone(), sub.child_id, sibling_id, is_parent, false)
+    surfaces[p] = parent_surf
+    true
+}
+
+/// subsurface_handle_surface_client_commit: lock cache when
+/// synchronized (once), unlock when desynced with cache held.
+pub fn on_child_commit(mut sc: Subcompositor, idx: u64) {
+    if sc.subs[idx].inert {
+        return
+    }
+    if is_synchronized(sc, idx) {
+        if sc.subs[idx].has_cache {
+            return
+        }
+        sc.subs[idx].has_cache = true
+        sc.subs[idx].cached_seq = sc.next_seq
+        sc.next_seq = sc.next_seq + 1
+    } else if sc.subs[idx].has_cache {
+        sc.subs[idx].has_cache = false
+    }
+}
+
+pub fn consider_map(mut sc: Subcompositor, mut surfaces: Vec<wlood.types.wlr_compositor.Surface>, idx: u64) {
+    let sub = sc.subs[idx]
+    if !sub.added {
+        return
+    }
+    let pi = surf_idx(surfaces.view_of(), sub.parent_id)
+    let ci = surf_idx(surfaces.view_of(), sub.child_id)
+    if pi < 0 || ci < 0 {
+        return
+    }
+    if surfaces[pi.to_u64()].mapped && surfaces[ci.to_u64()].current.has_buffer {
+        surfaces[ci.to_u64()].mapped = true
+    }
+}
+
+/// subsurface_handle_parent_commit for all subs of a parent:
+/// unlock caches, mark added, consider map. Returns newly
+/// added sub indices (new_subsurface signal, C emits per sub).
+pub fn on_parent_commit(mut sc: Subcompositor, mut surfaces: Vec<wlood.types.wlr_compositor.Surface>, parent_id: u64) -> Vec<u64> {
+    let added: Vec<u64> = std.Vec.new()
+    let i = 0u64
+    while i < sc.subs.len() {
+        if sc.subs[i].parent_id == parent_id && !sc.subs[i].inert {
+            if sc.subs[i].synchronized && sc.subs[i].has_cache {
+                sc.subs[i].has_cache = false
+            }
+            // pending position becomes current on parent commit
+            sc.subs[i].current = sc.subs[i].pending
+            if !sc.subs[i].added {
+                sc.subs[i].added = true
+                added.push(i)
+            }
+            consider_map(mut sc, mut surfaces, i)
+        }
+        i = i + 1
+    }
+    added
+}
+
+/// subsurface_destroy: inert + unlink from parent pending lists.
+pub fn destroy_subsurface(mut sc: Subcompositor, mut surfaces: Vec<wlood.types.wlr_compositor.Surface>, idx: u64) {
+    let sub = sc.subs[idx]
+    sc.subs[idx].has_cache = false
+    sc.subs[idx].inert = true
+    let pi = surf_idx(surfaces.view_of(), sub.parent_id)
+    if pi >= 0 {
+        let p = pi.to_u64()
+        let parent_surf = wlood.types.wlr_compositor.clone_surface(surfaces[p])
+        parent_surf.pending.subsurfaces_above = list_remove(parent_surf.pending.subsurfaces_above.clone(), sub.child_id)
+        parent_surf.pending.subsurfaces_below = list_remove(parent_surf.pending.subsurfaces_below.clone(), sub.child_id)
+        parent_surf.current.subsurfaces_above = list_remove(parent_surf.current.subsurfaces_above.clone(), sub.child_id)
+        parent_surf.current.subsurfaces_below = list_remove(parent_surf.current.subsurfaces_below.clone(), sub.child_id)
+        surfaces[p] = parent_surf
+    }
+}
+
+test "subcompositor: place ordering, sync cache, map gating" {
+    provide { std.os.Libc } {
+        let sc = new_subcompositor()
+        let surfaces: Vec<wlood.types.wlr_compositor.Surface> = std.Vec.new()
+        for id in [1u64, 2, 3] {
+            let s = wlood.types.wlr_compositor.new_surface(id)
+            s.role_name = "".clone()
+            surfaces.push(s)
+        }
+        let (ok1, a) = get_subsurface(mut sc, surfaces.view_of(), 2, 1)
+        assert ok1
+        let (ok2, b) = get_subsurface(mut sc, surfaces.view_of(), 3, 1)
+        assert ok2
+        // self-parent rejected
+        let (ok3, _) = get_subsurface(mut sc, surfaces.view_of(), 1, 2)
+        assert !ok3
+        set_position(mut sc, a, 5, 6)
+        assert sc.subs[a].pending.x == 5
+        // place b below a (sibling), a above parent
+        assert place_below(mut sc, mut surfaces, b, 2)
+        assert place_above(mut sc, mut surfaces, a, 1)
+        let parent = surfaces[0]
+        assert parent.pending.subsurfaces_below[0] == 3
+        assert parent.pending.subsurfaces_above[0] == 2
+        // sync cache locks once
+        on_child_commit(mut sc, a)
+        let seq = sc.subs[a].cached_seq
+        assert sc.subs[a].has_cache && seq >= 1
+        on_child_commit(mut sc, a)
+        assert sc.subs[a].cached_seq == seq
+        // desync releases cache
+        set_desync(mut sc, a)
+        assert !sc.subs[a].has_cache
+        // parent commit: added + position current applied
+        let added = on_parent_commit(mut sc, mut surfaces, 1)
+        assert added.len() == 2
+        assert sc.subs[a].current.x == 5
+        destroy_subsurface(mut sc, mut surfaces, b)
+        assert sc.subs[b].inert
+        assert surfaces[0].pending.subsurfaces_below.len() == 0
+    }
+}
