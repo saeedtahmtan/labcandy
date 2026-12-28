@@ -1,0 +1,498 @@
+/// Converted from wlroots `types/scene/wlr_scene.c` (core
+/// semantics): scene node tree, damage propagation on mutation
+/// (old+new rects into the output damage ring), painter-order
+/// traversal rendering scissored to accumulated damage.
+/// Buffer nodes carry a plain corner radius: texels outside
+/// the corner circles are discarded (no SDF), so square client
+/// corners never poke past a rounded frame.
+///
+/// Node kinds: Tree (layout only), Buffer (texture + dest
+/// size + clip), Rect (solid fill). Text/shadow/custom nodes
+/// land with their wlroots files (text needs the font stack).
+/// Multi-output damage (scene outputs, output layout) is
+/// modeled by the single root ring here and split per-output
+/// when output_layout is ported.
+namespace wlood.types.scene.wlr_scene
+
+pub const FILTER_NEAREST: i64 = 0
+pub const FILTER_BILINEAR: i64 = 1
+
+@derive(Copy)
+pub enum NodeKind {
+    Tree,
+    Buffer,
+    Rect,
+}
+
+pub struct Node {
+    pub parent: i64,
+    pub children: Vec<u64>,
+    pub kind: NodeKind,
+    pub x: i64,
+    pub y: i64,
+    pub enabled: bool,
+    pub destroyed: bool,
+    // Rect nodes
+    pub color: u32,
+    pub w: i64,
+    pub h: i64,
+    // Buffer nodes
+    pub pixels: Vec<u32>,
+    pub tex_w: i64,
+    pub tex_h: i64,
+    pub dest_w: i64,
+    pub dest_h: i64,
+    pub src_x: f64,
+    pub src_y: f64,
+    pub src_w: f64,
+    pub src_h: f64,
+    pub transform: i64,
+    pub filter: i64,
+    pub opacity: f64,
+    pub radius: f64,
+}
+
+pub struct Scene {
+    pub nodes: Vec<Node>,
+    pub root: u64,
+    pub ring: wlood.util.damage.DamageRing,
+    pub next_buffer: u64,
+    pub bg: u32,
+}
+
+fn base_node(parent: i64, kind: NodeKind, x: i64, y: i64) -> Node {
+    Node {
+        parent, children: std.Vec.new(), kind, x, y,
+        enabled: true, destroyed: false,
+        color: 0, w: 0, h: 0,
+        pixels: std.Vec.new(), tex_w: 0, tex_h: 0, dest_w: 0, dest_h: 0,
+        src_x: 0.0, src_y: 0.0, src_w: 0.0, src_h: 0.0,
+        transform: 0, filter: FILTER_NEAREST, opacity: 1.0, radius: 0.0,
+    }
+}
+
+/// wlr_scene_create: root tree at (0,0).
+pub fn create_scene(bg: u32) -> Scene {
+    let s = Scene {
+        nodes: std.Vec.new(), root: 0,
+        ring: wlood.util.damage.new_ring(2), next_buffer: 0, bg,
+    }
+    s.nodes.push(base_node(-1, NodeKind.Tree, 0, 0))
+    s
+}
+
+pub fn abs_pos(s: Scene, idx: u64) -> (i64, i64) {
+    let x = s.nodes[idx].x
+    let y = s.nodes[idx].y
+    let parent = s.nodes[idx].parent
+    let depth = 0u64
+    while parent >= 0 && depth < 64 {
+        let p = parent.to_u64()
+        x = x + s.nodes[p].x
+        y = y + s.nodes[p].y
+        parent = s.nodes[p].parent
+        depth = depth + 1
+    }
+    (x, y)
+}
+
+pub fn is_visible_chain(s: Scene, idx: u64) -> bool {
+    let cur = idx
+    let depth = 0u64
+    loop {
+        let n = s.nodes[cur]
+        if !n.enabled || n.destroyed {
+            return false
+        }
+        if n.parent < 0 {
+            return true
+        }
+        cur = n.parent.to_u64()
+        depth = depth + 1
+        if depth >= 64 {
+            return true
+        }
+    }
+}
+
+/// Absolute rect a node paints (buffer = dest rect).
+pub fn node_rect(s: Scene, idx: u64) -> wlood.util.region.Rect {
+    let (ax, ay) = abs_pos(s, idx)
+    let n = s.nodes[idx]
+    let (w, h) = match n.kind {
+        NodeKind.Buffer => (if n.dest_w > 0 { n.dest_w } else { n.tex_w }, if n.dest_h > 0 { n.dest_h } else { n.tex_h }),
+        NodeKind.Rect => (n.w, n.h),
+        NodeKind.Tree => (0i64, 0i64),
+    }
+    wlood.util.region.Rect { x0: ax, y0: ay, x1: ax + w, y1: ay + h }
+}
+
+fn damage_node(mut s: Scene, idx: u64) {
+    if is_visible_chain(s, idx) {
+        let r = node_rect(s, idx)
+        if r.x1 > r.x0 && r.y1 > r.y0 {
+            s.ring = wlood.util.damage.ring_add_rect(move s.ring, r)
+        }
+    }
+}
+
+fn attach(mut s: Scene, parent: u64, move node: Node) -> u64 {
+    let idx = s.nodes.len()
+    s.nodes.push(node)
+    s.nodes[parent].children.push(idx)
+    idx
+}
+
+pub fn add_tree(mut s: Scene, parent: u64, x: i64, y: i64) -> u64 {
+    attach(mut s, parent, base_node(parent.to_i64(), NodeKind.Tree, x, y))
+}
+
+pub fn add_rect(mut s: Scene, parent: u64, x: i64, y: i64, w: i64, h: i64, color: u32) -> u64 {
+    let n = base_node(parent.to_i64(), NodeKind.Rect, x, y)
+    n.w = w
+    n.h = h
+    n.color = color
+    let idx = attach(mut s, parent, move n)
+    damage_node(mut s, idx)
+    idx
+}
+
+pub fn add_buffer(mut s: Scene, parent: u64, x: i64, y: i64, move pixels: Vec<u32>, tex_w: i64, tex_h: i64, radius: f64) -> u64 {
+    let n = base_node(parent.to_i64(), NodeKind.Buffer, x, y)
+    n.pixels = pixels
+    n.tex_w = tex_w
+    n.tex_h = tex_h
+    n.src_w = tex_w.to_f64()
+    n.src_h = tex_h.to_f64()
+    n.radius = radius
+    let idx = attach(mut s, parent, move n)
+    damage_node(mut s, idx)
+    idx
+}
+
+/// wlr_scene_node_set_position: damage old + new.
+pub fn set_position(mut s: Scene, idx: u64, nx: i64, ny: i64) {
+    damage_node(mut s, idx)
+    s.nodes[idx].x = nx
+    s.nodes[idx].y = ny
+    damage_node(mut s, idx)
+}
+
+pub fn set_enabled(mut s: Scene, idx: u64, enabled: bool) {
+    damage_node(mut s, idx)
+    s.nodes[idx].enabled = enabled
+    damage_node(mut s, idx)
+}
+
+/// wlr_scene_buffer_set_dest_size (0,0 = natural texture size).
+pub fn set_dest_size(mut s: Scene, idx: u64, dw: i64, dh: i64) {
+    damage_node(mut s, idx)
+    s.nodes[idx].dest_w = dw
+    s.nodes[idx].dest_h = dh
+    damage_node(mut s, idx)
+}
+
+/// wlr_scene_buffer_set_source_box.
+pub fn set_source_box(mut s: Scene, idx: u64, x: f64, y: f64, w: f64, h: f64) {
+    damage_node(mut s, idx)
+    s.nodes[idx].src_x = x
+    s.nodes[idx].src_y = y
+    s.nodes[idx].src_w = w
+    s.nodes[idx].src_h = h
+    damage_node(mut s, idx)
+}
+
+pub fn set_opacity(mut s: Scene, idx: u64, opacity: f64) {
+    damage_node(mut s, idx)
+    s.nodes[idx].opacity = opacity
+    damage_node(mut s, idx)
+}
+
+/// wlr_scene_node_raise_to_top: move to end of parent's children.
+pub fn raise_to_top(mut s: Scene, idx: u64) {
+    damage_node(mut s, idx)
+    let parent = s.nodes[idx].parent
+    if parent >= 0 {
+        let p = parent.to_u64()
+        let kids: Vec<u64> = std.Vec.new()
+        for c in s.nodes[p].children.view_of() {
+            if c != idx {
+                kids.push(c)
+            }
+        }
+        kids.push(idx)
+        s.nodes[p].children = kids
+    }
+    damage_node(mut s, idx)
+}
+
+/// wlr_scene_node_destroy: destroy subtree, detach from parent.
+pub fn destroy_node(mut s: Scene, idx: u64) {
+    damage_node(mut s, idx)
+    // mark subtree destroyed (children first via stack walk)
+    let stack: Vec<u64> = std.Vec.new()
+    stack.push(idx)
+    while stack.len() > 0 {
+        let cur = stack[stack.len() - 1]
+        stack = stack.slice(0, stack.len() - 1)
+        for c in s.nodes[cur].children.view_of() {
+            stack.push(c)
+        }
+        s.nodes[cur].destroyed = true
+        s.nodes[cur].enabled = false
+    }
+    let parent = s.nodes[idx].parent
+    if parent >= 0 {
+        let p = parent.to_u64()
+        let kids: Vec<u64> = std.Vec.new()
+        for c in s.nodes[p].children.view_of() {
+            if c != idx {
+                kids.push(c)
+            }
+        }
+        s.nodes[p].children = kids
+    }
+    s.nodes[idx].parent = -1
+}
+
+// -- Software framebuffer target (wlr_buffer data-ptr image) --
+
+pub struct Frame {
+    pub w: i64,
+    pub h: i64,
+    pub pixels: Vec<u32>,
+    pub clip_x0: i64,
+    pub clip_y0: i64,
+    pub clip_x1: i64,
+    pub clip_y1: i64,
+}
+
+pub fn new_frame(w: i64, h: i64, bg: u32) -> Frame {
+    let pixels: Vec<u32> = std.Vec.new()
+    let i = 0i64
+    while i < w * h {
+        pixels.push(bg)
+        i = i + 1
+    }
+    Frame { w, h, pixels, clip_x0: 0, clip_y0: 0, clip_x1: w, clip_y1: h }
+}
+
+fn put_px(mut f: Frame, x: i64, y: i64, color: u32) {
+    if x < f.clip_x0 || y < f.clip_y0 || x >= f.clip_x1 || y >= f.clip_y1 {
+        return
+    }
+    if x < 0 || y < 0 || x >= f.w || y >= f.h {
+        return
+    }
+    f.pixels[(y * f.w + x).to_u64()] = color
+}
+
+fn chan(px: u32, shift: u32) -> f64 {
+    ((px >> shift) & 0xff).to_f64() / 255.0
+}
+
+fn to_byte(v: f64) -> u32 {
+    let c = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    (c * 255.0 + 0.5).to_u32()
+}
+
+/// Blend premultiplied texel (with node opacity) over dst.
+fn blend_over(mut f: Frame, x: i64, y: i64, sr: f64, sg: f64, sb: f64, sa: f64) {
+    if x < f.clip_x0 || y < f.clip_y0 || x >= f.clip_x1 || y >= f.clip_y1 || x < 0 || y < 0 || x >= f.w || y >= f.h {
+        return
+    }
+    let at = (y * f.w + x).to_u64()
+    let dst = f.pixels[at]
+    let ia = 1.0 - sa
+    let r = to_byte(sr + chan(dst, 16) * ia)
+    let g = to_byte(sg + chan(dst, 8) * ia)
+    let b = to_byte(sb + chan(dst, 0) * ia)
+    let a = to_byte(sa + chan(dst, 24) * ia)
+    f.pixels[at] = a << 24 | r << 16 | g << 8 | b
+}
+
+/// Plain border-radius test: inside corner circle keeps texel.
+fn inside_radius(px: f64, py: f64, w: f64, h: f64, r: f64) -> bool {
+    if r <= 0.0 {
+        return true
+    }
+    let cx = if px < w / 2.0 { r } else { w - r }
+    let cy = if py < h / 2.0 { r } else { h - r }
+    let in_cx = px < r || px >= w - r
+    let in_cy = py < r || py >= h - r
+    if !in_cx || !in_cy {
+        return true
+    }
+    let dx = px - cx
+    let dy = py - cy
+    dx * dx + dy * dy <= r * r
+}
+
+fn invert_transform(t: i64, u: f64, v: f64) -> (f64, f64) {
+    match t {
+        1 => (v, 1.0 - u),
+        2 => (1.0 - u, 1.0 - v),
+        3 => (1.0 - v, u),
+        4 => (1.0 - u, v),
+        5 => (1.0 - v, 1.0 - u),
+        6 => (u, 1.0 - v),
+        7 => (v, u),
+        _ => (u, v),
+    }
+}
+
+fn texel_at(n: Node, x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= n.tex_w || y >= n.tex_h {
+        return 0
+    }
+    let at = (y * n.tex_w + x).to_u64()
+    if at >= n.pixels.len() {
+        return 0
+    }
+    n.pixels[at]
+}
+
+fn draw_buffer_node(s: Scene, mut f: Frame, idx: u64) {
+    let n = s.nodes[idx]
+    let (ax, ay) = abs_pos(s, idx)
+    let dw = if n.dest_w > 0 { n.dest_w } else { n.tex_w }
+    let dh = if n.dest_h > 0 { n.dest_h } else { n.tex_h }
+    if dw <= 0 || dh <= 0 {
+        return
+    }
+    let r = if n.radius > dw.to_f64() / 2.0 {
+        dw.to_f64() / 2.0
+    } else if n.radius > dh.to_f64() / 2.0 {
+        dh.to_f64() / 2.0
+    } else {
+        n.radius
+    }
+    let dy = 0i64
+    while dy < dh {
+        let dx = 0i64
+        while dx < dw {
+            if inside_radius(dx.to_f64() + 0.5, dy.to_f64() + 0.5, dw.to_f64(), dh.to_f64(), r) {
+                let u = (dx.to_f64() + 0.5) / dw.to_f64()
+                let v = (dy.to_f64() + 0.5) / dh.to_f64()
+                let (su, sv) = invert_transform(n.transform, u, v)
+                let sx = n.src_x + su * n.src_w
+                let sy = n.src_y + sv * n.src_h
+                let tex = texel_at(n, std.f64.floor(sx).to_i64(), std.f64.floor(sy).to_i64())
+                let sa = chan(tex, 24) * n.opacity
+                if sa > 0.0 {
+                    blend_over(mut f, ax + dx, ay + dy, chan(tex, 16) * sa / chan(tex, 24).max(0.000001) * sa, chan(tex, 8) * sa / chan(tex, 24).max(0.000001) * sa, chan(tex, 0) * sa / chan(tex, 24).max(0.000001) * sa, sa)
+                }
+            }
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+}
+
+fn draw_rect_node(s: Scene, mut f: Frame, idx: u64) {
+    let n = s.nodes[idx]
+    let (ax, ay) = abs_pos(s, idx)
+    let y = 0i64
+    while y < n.h {
+        let x = 0i64
+        while x < n.w {
+            put_px(mut f, ax + x, ay + y, n.color)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+fn walk(s: Scene, mut f: Frame, idx: u64, ancestors_enabled: bool) {
+    let n = s.nodes[idx]
+    if n.destroyed {
+        return
+    }
+    let enabled = ancestors_enabled && n.enabled
+    if enabled {
+        match n.kind {
+            NodeKind.Rect => draw_rect_node(s, mut f, idx),
+            NodeKind.Buffer => draw_buffer_node(s, mut f, idx),
+            NodeKind.Tree => {}
+        }
+    }
+    for c in n.children.view_of() {
+        walk(s, mut f, c, enabled)
+    }
+}
+
+/// wlr_scene_output_commit equivalent: accumulate ring damage
+/// for the next buffer slot; empty damage = no render. Clears
+/// damaged rects to bg, walks the tree painter-order.
+pub fn render(mut s: Scene, mut f: Frame) -> wlood.util.region.Region {
+    let slot = s.next_buffer
+    let acc = wlood.util.damage.accumulate(s.ring, slot)
+    let clipped = wlood.util.damage.clip(acc, f.w, f.h)
+    if wlood.util.damage.is_empty(clipped) {
+        return clipped
+    }
+    for r in clipped.rects.view_of() {
+        f.clip_x0 = r.x0
+        f.clip_y0 = r.y0
+        f.clip_x1 = r.x1
+        f.clip_y1 = r.y1
+        let y = r.y0
+        while y < r.y1 {
+            let x = r.x0
+            while x < r.x1 {
+                put_px(mut f, x, y, s.bg)
+                x = x + 1
+            }
+            y = y + 1
+        }
+        walk(s, mut f, s.root, true)
+    }
+    f.clip_x0 = 0
+    f.clip_y0 = 0
+    f.clip_x1 = f.w
+    f.clip_y1 = f.h
+    s.ring = wlood.util.damage.commit_buffer(move s.ring, slot, move wlood.util.region.Region { rects: clipped.rects.clone() })
+    s.next_buffer = if slot == 0 { 1 } else { 0 }
+    clipped
+}
+
+test "scene tree: nested offsets, move damage, disable hides" {
+    let s = create_scene(0xff202020u32)
+    let child = add_tree(mut s, s.root, 10, 10)
+    let tex: Vec<u32> = std.Vec.new()
+    for i in 0..16 {
+        tex.push(0xff00ff00u32)
+    }
+    let buf = add_buffer(mut s, child, 5, 5, move tex, 4, 4, 0.0)
+    let f = new_frame(64, 64, 0xff202020u32)
+    let _ = render(mut s, mut f)
+    assert f.pixels[(17u64 * 64 + 17)] == 0xff00ff00u32
+    assert f.pixels[(14u64 * 64 + 14)] == 0xff202020u32
+    let p2 = render(mut s, mut f)
+    assert wlood.util.damage.is_empty(p2)
+    set_position(mut s, buf, 20, 20)
+    let _ = render(mut s, mut f)
+    assert f.pixels[(17u64 * 64 + 17)] == 0xff202020u32
+    assert f.pixels[(32u64 * 64 + 32)] == 0xff00ff00u32
+    set_enabled(mut s, buf, false)
+    let _ = render(mut s, mut f)
+    assert f.pixels[(32u64 * 64 + 32)] == 0xff202020u32
+}
+
+test "scene tree: rounded corners plain clip + raise order" {
+    let s = create_scene(0xff000000u32)
+    let tex: Vec<u32> = std.Vec.new()
+    for i in 0..24 * 24 {
+        tex.push(0xffff0000u32)
+    }
+    let buf = add_buffer(mut s, s.root, 0, 0, move tex, 24, 24, 6.0)
+    let under = add_rect(mut s, s.root, 0, 0, 24, 24, 0xff0000ffu32)
+    raise_to_top(mut s, buf)
+    let f = new_frame(24, 24, 0xff000000u32)
+    let _ = render(mut s, mut f)
+    // corner outside circle: underlay blue shows (buffer discarded)
+    assert f.pixels[0] == 0xff0000ffu32
+    // center: buffer red on top after raise
+    assert f.pixels[(12u64 * 24 + 12)] == 0xffff0000u32
+    let _ = under
+}
