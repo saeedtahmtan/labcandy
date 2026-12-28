@@ -1,0 +1,127 @@
+/// Converted from wlroots `types/wlr_server_decoration.c`
+/// (org_kde_kwin_server_decoration, obsolete KDE protocol):
+/// per-surface decoration; mode starts at the manager
+/// default and is sent to the client on create; request_mode
+/// with a changed mode updates it, emits the mode signal and
+/// sends the new mode; same-mode requests are no-ops.
+/// set_default_mode only broadcasts the new default to bound
+/// manager resources (existing decorations keep their mode).
+/// Adaptations: surface pointer -> u64 id; mode/new_decoration
+/// signals and send_mode/send_default_mode -> appended event
+/// records on the manager; surface destroy makes the record
+/// inert (C destroys the decoration object).
+namespace wlood.types.wlr_server_decoration
+
+pub const VERSION: u32 = 1
+
+pub const MODE_NONE: u32 = 0
+pub const MODE_CLIENT: u32 = 1
+pub const MODE_SERVER: u32 = 2
+
+/// send_mode (creation + accepted request_mode changes).
+@derive(Copy)
+pub struct ModeEvent {
+    pub surface_id: u64,
+    pub mode: u32,
+}
+
+@derive(Copy)
+pub struct Decoration {
+    pub surface_id: u64,
+    pub mode: u32,
+    pub inert: bool,
+}
+
+pub struct ServerDecorationManager {
+    pub default_mode: u32,
+    pub decorations: Vec<Decoration>,
+    pub mode_events: Vec<ModeEvent>,
+    pub new_decorations: Vec<u64>,
+    pub default_mode_events: Vec<u32>,
+}
+
+pub fn new_manager() -> ServerDecorationManager {
+    ServerDecorationManager {
+        default_mode: MODE_NONE, decorations: std.Vec.new(),
+        mode_events: std.Vec.new(), new_decorations: std.Vec.new(), default_mode_events: std.Vec.new(),
+    }
+}
+
+pub fn find(mgr: ServerDecorationManager, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.decorations.len() {
+        if mgr.decorations[i].surface_id == surface_id && !mgr.decorations[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// server_decoration_manager_handle_create: mode initialized
+/// to default_mode and immediately sent; new_decoration emitted.
+pub fn create_decoration(mut mgr: ServerDecorationManager, surface_id: u64) -> u64 {
+    let at = mgr.decorations.len()
+    mgr.decorations.push(Decoration { surface_id, mode: mgr.default_mode, inert: false })
+    mgr.mode_events.push(ModeEvent { surface_id, mode: mgr.default_mode })
+    mgr.new_decorations.push(surface_id)
+    at
+}
+
+/// server_decoration_handle_request_mode. Returns true when
+/// the mode changed (event + send_mode emitted).
+pub fn request_mode(mut mgr: ServerDecorationManager, idx: u64, mode: u32) -> bool {
+    if mgr.decorations[idx].inert || mgr.decorations[idx].mode == mode {
+        return false
+    }
+    mgr.decorations[idx].mode = mode
+    mgr.mode_events.push(ModeEvent { surface_id: mgr.decorations[idx].surface_id, mode })
+    true
+}
+
+/// wlr_server_decoration_manager_set_default_mode.
+pub fn set_default_mode(mut mgr: ServerDecorationManager, mode: u32) {
+    mgr.default_mode = mode
+    mgr.default_mode_events.push(mode)
+}
+
+pub fn mode_of(mgr: ServerDecorationManager, surface_id: u64) -> u32 {
+    let idx = find(mgr, surface_id)
+    if idx < 0 {
+        return MODE_NONE
+    }
+    mgr.decorations[idx.to_u64()].mode
+}
+
+pub fn destroy_decoration(mut mgr: ServerDecorationManager, idx: u64) {
+    mgr.decorations[idx].inert = true
+}
+
+/// surface_destroy_listener.
+pub fn surface_destroyed(mut mgr: ServerDecorationManager, surface_id: u64) {
+    let idx = find(mgr, surface_id)
+    if idx >= 0 {
+        mgr.decorations[idx.to_u64()].inert = true
+    }
+}
+
+test "server decoration: default on create, request_mode change-only" {
+    let mgr = new_manager()
+    assert mgr.default_mode == MODE_NONE
+    let a = create_decoration(mut mgr, 7)
+    assert mgr.decorations[a].mode == MODE_NONE
+    assert mgr.mode_events.len() == 1 && mgr.mode_events[0].mode == MODE_NONE
+    assert mgr.new_decorations.len() == 1 && mgr.new_decorations[0] == 7
+    set_default_mode(mut mgr, MODE_SERVER)
+    assert mgr.default_mode_events.len() == 1 && mgr.default_mode_events[0] == MODE_SERVER
+    // existing decorations are not retroactively changed
+    assert mode_of(mgr, 7) == MODE_NONE
+    let b = create_decoration(mut mgr, 8)
+    assert mgr.decorations[b].mode == MODE_SERVER
+    assert request_mode(mut mgr, a, MODE_CLIENT)
+    assert mode_of(mgr, 7) == MODE_CLIENT
+    assert !request_mode(mut mgr, a, MODE_CLIENT)
+    assert mgr.mode_events.len() == 3
+    surface_destroyed(mut mgr, 7)
+    assert find(mgr, 7) == -1 && !request_mode(mut mgr, a, MODE_SERVER)
+}

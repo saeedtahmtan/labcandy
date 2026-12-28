@@ -1,0 +1,233 @@
+/// Converted from wlroots `types/wlr_xdg_toplevel_icon_v1.c`:
+/// icon objects with a name and shm buffers. set_name /
+/// add_buffer fail with IMMUTABLE once the icon was assigned
+/// to a toplevel. add_buffer requires a wl_shm-backed square
+/// buffer (else INVALID_BUFFER); a buffer with the same
+/// width+scale replaces the existing one. set_icon marks the
+/// icon immutable and emits set_icon; an icon with neither
+/// name nor buffers is treated like a NULL icon. Icons are
+/// refcounted (create=1; unref to 0 destroys, unlocking
+/// buffers). Manager sizes are broadcast on bind/set_sizes.
+/// Adaptations: wl_buffer -> buffer record (id, w/h, shm flag)
+/// supplied by caller; toplevel/surface -> u64 id; resource
+/// errors -> returned codes (ERR_INVALID_BUFFER /
+/// ERR_IMMUTABLE); set_icon signal -> SetIconEvent records;
+/// per-toplevel attachment kept as records so toplevel
+/// destroy clears the attached icon.
+namespace wlood.types.wlr_xdg_toplevel_icon_v1
+
+pub const VERSION: u32 = 1
+/// xdg_toplevel_icon_v1.error.invalid_buffer
+pub const ERR_INVALID_BUFFER: i64 = 0
+/// xdg_toplevel_icon_v1.error.immutable
+pub const ERR_IMMUTABLE: i64 = 1
+/// handler result codes
+pub const OK: i64 = 0
+
+@derive(Copy)
+pub struct IconBuffer {
+    pub buffer_id: u64,
+    pub width: i64,
+    pub height: i64,
+    pub scale: i64,
+    pub shm: bool,
+}
+
+pub struct Icon {
+    pub name: str,
+    pub has_name: bool,
+    pub buffers: Vec<IconBuffer>,
+    pub immutable: bool,
+    pub n_refs: i64,
+    pub destroyed: bool,
+}
+
+/// events.set_icon payload; icon_idx=-1 is the NULL icon
+/// (explicit, or an empty icon collapsed to NULL as in C).
+@derive(Copy)
+pub struct SetIconEvent {
+    pub toplevel_id: u64,
+    pub icon_idx: i64,
+}
+
+@derive(Copy)
+pub struct Attachment {
+    pub toplevel_id: u64,
+    pub icon_idx: i64,
+    pub inert: bool,
+}
+
+pub struct IconManager {
+    pub icons: Vec<Icon>,
+    pub sizes: Vec<i64>,
+    pub attachments: Vec<Attachment>,
+    pub set_icon_events: Vec<SetIconEvent>,
+}
+
+pub fn new_manager() -> IconManager {
+    IconManager { icons: std.Vec.new(), sizes: std.Vec.new(), attachments: std.Vec.new(), set_icon_events: std.Vec.new() }
+}
+
+/// manager_handle_create_icon (n_refs=1).
+pub fn create_icon(mut mgr: IconManager) -> u64 {
+    let at = mgr.icons.len()
+    mgr.icons.push(Icon {
+        name: "", has_name: false, buffers: std.Vec.new(),
+        immutable: false, n_refs: 1, destroyed: false,
+    })
+    at
+}
+
+/// wlr_xdg_toplevel_icon_v1_ref.
+pub fn ref_icon(mut mgr: IconManager, idx: u64) {
+    mgr.icons[idx].n_refs = mgr.icons[idx].n_refs + 1
+}
+
+/// wlr_xdg_toplevel_icon_v1_unref: at 0 the icon (and its
+/// buffer locks) is destroyed.
+pub fn unref_icon(mut mgr: IconManager, idx: u64) {
+    if mgr.icons[idx].destroyed {
+        return
+    }
+    mgr.icons[idx].n_refs = mgr.icons[idx].n_refs - 1
+    if mgr.icons[idx].n_refs <= 0 {
+        mgr.icons[idx].destroyed = true
+        mgr.icons[idx].buffers = std.Vec.new()
+        mgr.icons[idx].name = ""
+        mgr.icons[idx].has_name = false
+    }
+}
+
+/// icon_handle_set_name.
+pub fn set_name(mut mgr: IconManager, idx: u64, name: str) -> i64 {
+    if mgr.icons[idx].immutable {
+        return ERR_IMMUTABLE
+    }
+    mgr.icons[idx].name = name.clone()
+    mgr.icons[idx].has_name = true
+    OK
+}
+
+/// icon_handle_add_buffer.
+pub fn add_buffer(mut mgr: IconManager, idx: u64, buffer_id: u64, width: i64, height: i64, scale: i64, shm: bool) -> i64 {
+    if mgr.icons[idx].immutable {
+        return ERR_IMMUTABLE
+    }
+    if !shm || width != height {
+        return ERR_INVALID_BUFFER
+    }
+    let nb = IconBuffer { buffer_id, width, height, scale, shm }
+    let i = 0u64
+    while i < mgr.icons[idx].buffers.len() {
+        if mgr.icons[idx].buffers[i].width == width && mgr.icons[idx].buffers[i].scale == scale {
+            mgr.icons[idx].buffers[i] = nb
+            return OK
+        }
+        i = i + 1
+    }
+    mgr.icons[idx].buffers.push(nb)
+    OK
+}
+
+fn attachment_idx(mgr: IconManager, toplevel_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.attachments.len() {
+        if mgr.attachments[i].toplevel_id == toplevel_id && !mgr.attachments[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// manager_handle_set_icon: icon_idx=-1 passes a NULL icon.
+/// Marks immutable; empty icon collapses to NULL. Returns
+/// the effective icon index sent in the event (-1 = NULL).
+pub fn set_icon(mut mgr: IconManager, toplevel_id: u64, icon_idx: i64) -> i64 {
+    let mut_eff = icon_idx
+    if icon_idx >= 0 {
+        let u = icon_idx.to_u64()
+        mgr.icons[u].immutable = true
+        if !mgr.icons[u].has_name && mgr.icons[u].buffers.len() == 0 {
+            mut_eff = -1
+        }
+    }
+    let at = attachment_idx(mgr, toplevel_id)
+    if at >= 0 {
+        mgr.attachments[at.to_u64()].icon_idx = mut_eff
+    } else {
+        mgr.attachments.push(Attachment { toplevel_id, icon_idx: mut_eff, inert: false })
+    }
+    mgr.set_icon_events.push(SetIconEvent { toplevel_id, icon_idx: mut_eff })
+    mut_eff
+}
+
+/// Attached icon for a toplevel (-1 = none/NULL).
+pub fn attached_icon(mgr: IconManager, toplevel_id: u64) -> i64 {
+    let at = attachment_idx(mgr, toplevel_id)
+    if at < 0 {
+        return -1
+    }
+    mgr.attachments[at.to_u64()].icon_idx
+}
+
+/// Toplevel/surface destroyed: attached icon cleared.
+pub fn toplevel_destroyed(mut mgr: IconManager, toplevel_id: u64) {
+    let at = attachment_idx(mgr, toplevel_id)
+    if at >= 0 {
+        mgr.attachments[at.to_u64()].inert = true
+        mgr.attachments[at.to_u64()].icon_idx = -1
+    }
+}
+
+/// wlr_xdg_toplevel_icon_manager_v1_set_sizes (replaces list;
+/// broadcast to bound clients is a compositor seam).
+pub fn set_sizes(mut mgr: IconManager, sizes: Vec<i64>) {
+    let copy: Vec<i64> = std.Vec.new()
+    for s in sizes.view_of() {
+        copy.push(s)
+    }
+    mgr.sizes = copy
+}
+
+test "toplevel icon: buffer validation/replace, immutable, attach/clear, refcount" {
+    let mgr = new_manager()
+    let icon = create_icon(mut mgr)
+    assert set_name(mut mgr, icon, "org.example.App") == OK
+    // non-shm and non-square buffers rejected
+    assert add_buffer(mut mgr, icon, 1, 64, 64, 1, false) == ERR_INVALID_BUFFER
+    assert add_buffer(mut mgr, icon, 2, 64, 32, 1, true) == ERR_INVALID_BUFFER
+    assert add_buffer(mut mgr, icon, 3, 64, 64, 1, true) == OK
+    assert add_buffer(mut mgr, icon, 4, 128, 128, 2, true) == OK
+    assert mgr.icons[icon].buffers.len() == 2
+    // same width+scale replaces the buffer
+    assert add_buffer(mut mgr, icon, 5, 64, 64, 1, true) == OK
+    assert mgr.icons[icon].buffers.len() == 2 && mgr.icons[icon].buffers[0].buffer_id == 5
+    // assigning makes it immutable
+    assert set_icon(mut mgr, 7, icon.to_i64()) == icon.to_i64()
+    assert mgr.icons[icon].immutable
+    assert attached_icon(mgr, 7) == icon.to_i64()
+    assert set_name(mut mgr, icon, "new") == ERR_IMMUTABLE
+    assert add_buffer(mut mgr, icon, 6, 32, 32, 1, true) == ERR_IMMUTABLE
+    // empty icon collapses to NULL icon
+    let empty = create_icon(mut mgr)
+    assert set_icon(mut mgr, 8, empty.to_i64()) == -1
+    assert attached_icon(mgr, 8) == -1
+    assert set_icon(mut mgr, 8, -1) == -1
+    // toplevel destroy clears attachment
+    toplevel_destroyed(mut mgr, 7)
+    assert attached_icon(mgr, 7) == -1
+    assert mgr.set_icon_events.len() == 3
+    // refcount: extra ref survives one unref, destroyed at 0
+    ref_icon(mut mgr, icon)
+    unref_icon(mut mgr, icon)
+    assert !mgr.icons[icon].destroyed
+    unref_icon(mut mgr, icon)
+    assert mgr.icons[icon].destroyed && mgr.icons[icon].buffers.len() == 0
+    // sizes preference list
+    let sizes: Vec<i64> = std.Vec.new()
+    sizes.push(64)
+    sizes.push(128)
+    set_sizes(mut mgr, sizes)
+    assert mgr.sizes.len() == 2 && mgr.sizes[1] == 128
+}

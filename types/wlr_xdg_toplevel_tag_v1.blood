@@ -1,0 +1,115 @@
+/// Converted from wlroots `types/wlr_xdg_toplevel_tag_v1.c`:
+/// stateless-in-C manager; set_toplevel_tag /
+/// set_toplevel_description resolve the xdg toplevel and
+/// emit set_tag / set_description events (toplevel + string).
+/// Adaptations: toplevel pointer -> u64 id; signals -> event
+/// records; the strings are also kept as per-toplevel state
+/// records on the manager (the seam a compositor would
+/// otherwise maintain itself) so lookups survive the event.
+/// Toplevel destroy clears the record to inert.
+namespace wlood.types.wlr_xdg_toplevel_tag_v1
+
+pub const VERSION: u32 = 1
+
+pub struct TagEvent {
+    pub toplevel_id: u64,
+    pub tag: str,
+}
+
+pub struct DescriptionEvent {
+    pub toplevel_id: u64,
+    pub description: str,
+}
+
+pub struct ToplevelTag {
+    pub toplevel_id: u64,
+    pub tag: str,
+    pub description: str,
+    pub inert: bool,
+}
+
+pub struct ToplevelTagManager {
+    pub items: Vec<ToplevelTag>,
+    pub set_tag_events: Vec<TagEvent>,
+    pub set_description_events: Vec<DescriptionEvent>,
+}
+
+pub fn new_manager() -> ToplevelTagManager {
+    ToplevelTagManager { items: std.Vec.new(), set_tag_events: std.Vec.new(), set_description_events: std.Vec.new() }
+}
+
+pub fn find(mgr: ToplevelTagManager, toplevel_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].toplevel_id == toplevel_id && !mgr.items[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn ensure(mut mgr: ToplevelTagManager, toplevel_id: u64) -> u64 {
+    let idx = find(mgr, toplevel_id)
+    if idx >= 0 {
+        return idx.to_u64()
+    }
+    let at = mgr.items.len()
+    mgr.items.push(ToplevelTag { toplevel_id, tag: "", description: "", inert: false })
+    at
+}
+
+/// manager_handle_set_tag.
+pub fn set_tag(mut mgr: ToplevelTagManager, toplevel_id: u64, tag: str) {
+    let idx = ensure(mut mgr, toplevel_id)
+    mgr.items[idx].tag = tag.clone()
+    mgr.set_tag_events.push(TagEvent { toplevel_id, tag: tag.clone() })
+}
+
+/// manager_handle_set_description.
+pub fn set_description(mut mgr: ToplevelTagManager, toplevel_id: u64, description: str) {
+    let idx = ensure(mut mgr, toplevel_id)
+    mgr.items[idx].description = description.clone()
+    mgr.set_description_events.push(DescriptionEvent { toplevel_id, description: description.clone() })
+}
+
+pub fn tag_of(mgr: ToplevelTagManager, toplevel_id: u64) -> str {
+    let idx = find(mgr, toplevel_id)
+    if idx < 0 {
+        return ""
+    }
+    mgr.items[idx.to_u64()].tag.clone()
+}
+
+pub fn description_of(mgr: ToplevelTagManager, toplevel_id: u64) -> str {
+    let idx = find(mgr, toplevel_id)
+    if idx < 0 {
+        return ""
+    }
+    mgr.items[idx.to_u64()].description.clone()
+}
+
+/// Toplevel destroyed: drop tag/description state.
+pub fn toplevel_destroyed(mut mgr: ToplevelTagManager, toplevel_id: u64) {
+    let idx = find(mgr, toplevel_id)
+    if idx >= 0 {
+        mgr.items[idx.to_u64()].inert = true
+    }
+}
+
+test "toplevel tag: set_tag/set_description records and state, destroy cleanup" {
+    let mgr = new_manager()
+    assert tag_of(mgr, 7) == ""
+    set_tag(mut mgr, 7, "browser")
+    set_description(mut mgr, 7, "Web Browser")
+    assert tag_of(mgr, 7) == "browser"
+    assert description_of(mgr, 7) == "Web Browser"
+    assert mgr.set_tag_events.len() == 1 && mgr.set_tag_events[0].tag == "browser"
+    assert mgr.set_description_events.len() == 1
+    set_tag(mut mgr, 7, "editor")
+    assert tag_of(mgr, 7) == "editor" && mgr.items.len() == 1
+    set_tag(mut mgr, 8, "term")
+    toplevel_destroyed(mut mgr, 7)
+    assert find(mgr, 7) == -1 && tag_of(mgr, 7) == ""
+    assert tag_of(mgr, 8) == "term"
+}

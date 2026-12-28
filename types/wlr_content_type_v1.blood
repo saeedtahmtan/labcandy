@@ -1,0 +1,148 @@
+/// Converted from wlroots `types/wlr_content_type_v1.c`:
+/// per-surface content type as synced state (pending ->
+/// current on surface commit, enum-sized like the C
+/// wlr_surface_synced_impl). Unmanaged surfaces read as none.
+/// Adaptations: surface addon -> explicit record per surface
+/// (u64 id) in the manager; duplicate
+/// get_surface_content_type returns ERR_ALREADY_CONSTRUCTED
+/// instead of wl_resource_post_error; surface destroy makes
+/// the record inert (addon destroy). No signal exists in C
+/// for changes, so none is modelled beyond current/pending.
+namespace wlood.types.wlr_content_type_v1
+
+pub const VERSION: u32 = 1
+/// wp_content_type_manager_v1.error.already_constructed
+pub const ERR_ALREADY_CONSTRUCTED: i64 = 0
+
+@derive(Copy, std.Eq)
+pub enum ContentType {
+    None,
+    Photo,
+    Video,
+    Game,
+}
+
+pub fn content_type_from_u32(v: u32) -> ContentType {
+    match v {
+        1 => ContentType.Photo,
+        2 => ContentType.Video,
+        3 => ContentType.Game,
+        _ => ContentType.None,
+    }
+}
+
+pub fn content_type_to_u32(t: ContentType) -> u32 {
+    match t {
+        ContentType.Photo => 1,
+        ContentType.Video => 2,
+        ContentType.Game => 3,
+        _ => 0,
+    }
+}
+
+@derive(Copy)
+pub struct ContentTypeSurface {
+    pub surface_id: u64,
+    pub pending: ContentType,
+    pub current: ContentType,
+    pub inert: bool,
+}
+
+pub struct ContentTypeManager {
+    pub items: Vec<ContentTypeSurface>,
+}
+
+pub fn new_manager() -> ContentTypeManager {
+    ContentTypeManager { items: std.Vec.new() }
+}
+
+pub fn find(mgr: ContentTypeManager, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].surface_id == surface_id && !mgr.items[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// manager_handle_get_surface_content_type.
+/// Returns (index, err); err = ERR_ALREADY_CONSTRUCTED on a
+/// live duplicate (index = -1).
+pub fn get_surface_content_type(mut mgr: ContentTypeManager, surface_id: u64) -> (i64, i64) {
+    if find(mgr, surface_id) >= 0 {
+        return (-1, ERR_ALREADY_CONSTRUCTED)
+    }
+    let at = mgr.items.len()
+    mgr.items.push(ContentTypeSurface {
+        surface_id, pending: ContentType.None, current: ContentType.None, inert: false,
+    })
+    (at.to_i64(), -1)
+}
+
+/// content_type_surface_handle_set_content_type: pending only.
+pub fn set_content_type(mut mgr: ContentTypeManager, idx: u64, ty: ContentType) {
+    if mgr.items[idx].inert {
+        return
+    }
+    mgr.items[idx].pending = ty
+}
+
+pub fn set_content_type_u32(mut mgr: ContentTypeManager, idx: u64, ty: u32) {
+    set_content_type(mut mgr, idx, content_type_from_u32(ty))
+}
+
+/// Synced commit: pending becomes current.
+pub fn on_commit(mut mgr: ContentTypeManager, idx: u64) {
+    if mgr.items[idx].inert {
+        return
+    }
+    mgr.items[idx].current = mgr.items[idx].pending
+}
+
+/// wlr_surface_get_content_type_v1.
+pub fn surface_content_type(mgr: ContentTypeManager, surface_id: u64) -> ContentType {
+    let idx = find(mgr, surface_id)
+    if idx < 0 {
+        return ContentType.None
+    }
+    mgr.items[idx.to_u64()].current
+}
+
+pub fn destroy_surface(mut mgr: ContentTypeManager, idx: u64) {
+    mgr.items[idx].inert = true
+}
+
+/// surface addon destroy.
+pub fn surface_destroyed(mut mgr: ContentTypeManager, surface_id: u64) {
+    let idx = find(mgr, surface_id)
+    if idx >= 0 {
+        mgr.items[idx.to_u64()].inert = true
+    }
+}
+
+test "content type: set synced on commit, unmanaged reads none" {
+    let mgr = new_manager()
+    assert surface_content_type(mgr, 7) == ContentType.None
+    let (idx, err) = get_surface_content_type(mut mgr, 7)
+    assert err == -1 && idx == 0
+    let (dup, derr) = get_surface_content_type(mut mgr, 7)
+    assert dup == -1 && derr == ERR_ALREADY_CONSTRUCTED
+    set_content_type(mut mgr, 0, ContentType.Game)
+    assert surface_content_type(mgr, 7) == ContentType.None
+    on_commit(mut mgr, 0)
+    assert surface_content_type(mgr, 7) == ContentType.Game
+    set_content_type_u32(mut mgr, 0, 2)
+    on_commit(mut mgr, 0)
+    assert content_type_to_u32(surface_content_type(mgr, 7)) == 2
+    set_content_type_u32(mut mgr, 0, 99)
+    on_commit(mut mgr, 0)
+    assert surface_content_type(mgr, 7) == ContentType.None
+    surface_destroyed(mut mgr, 7)
+    assert find(mgr, 7) == -1
+    // inert record ignores further sets/commits
+    set_content_type(mut mgr, 0, ContentType.Photo)
+    on_commit(mut mgr, 0)
+    assert mgr.items[0].current == ContentType.None
+}

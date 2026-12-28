@@ -1,0 +1,119 @@
+/// Converted from wlroots `types/wlr_pointer_warp_v1.c`:
+/// stateless manager; warp_pointer resolves the surface and
+/// the seat_client from the pointer resource (no seat_client
+/// -> request dropped silently) and emits a warp event with
+/// wl_fixed coordinates converted to double plus the serial.
+/// Adaptations: surface/seat_client pointers -> u64 ids
+/// (has_seat_client=false models a NULL/inert pointer
+/// resource; surface_id 0 models a NULL surface, which C
+/// still emits); warp signal -> appended WarpEvent records.
+/// C keeps no per-seat state and has no seat-destroy cleanup;
+/// last_warps is kept only as a validation/inspection record
+/// and seat_destroyed clears that record (no protocol effect).
+namespace wlood.types.wlr_pointer_warp_v1
+
+pub const VERSION: u32 = 1
+
+/// events.warp payload.
+/// wl_fixed is 24.8 fixed point, so double = fixed / 256.
+@derive(Copy)
+pub struct WarpEvent {
+    pub surface_id: u64,
+    pub seat_id: u64,
+    pub x: f64,
+    pub y: f64,
+    pub serial: u64,
+}
+
+pub struct PointerWarp {
+    pub warp_events: Vec<WarpEvent>,
+    pub last_warps: Vec<WarpEvent>,
+    pub destroyed: bool,
+}
+
+pub fn new_pointer_warp() -> PointerWarp {
+    PointerWarp { warp_events: std.Vec.new(), last_warps: std.Vec.new(), destroyed: false }
+}
+
+pub fn fixed_to_double(v: i64) -> f64 {
+    v.to_f64() / 256.0
+}
+
+fn clone_event(e: WarpEvent) -> WarpEvent {
+    WarpEvent { surface_id: e.surface_id, seat_id: e.seat_id, x: e.x, y: e.y, serial: e.serial }
+}
+
+/// pointer_warp_handle_warp_pointer (sx/sy are wl_fixed).
+/// Returns (emitted, event); emitted=false when the pointer
+/// resource has no seat_client (or manager destroyed).
+pub fn warp_pointer(mut pw: PointerWarp, surface_id: u64, seat_id: u64, has_seat_client: bool, sx: i64, sy: i64, serial: u64) -> (bool, WarpEvent) {
+    let ev = WarpEvent { surface_id, seat_id, x: fixed_to_double(sx), y: fixed_to_double(sy), serial }
+    if pw.destroyed || !has_seat_client {
+        return (false, ev)
+    }
+    pw.warp_events.push(clone_event(ev))
+    // record last warp per seat (replace existing entry)
+    let i = 0u64
+    let replaced = false
+    while i < pw.last_warps.len() {
+        if pw.last_warps[i].seat_id == seat_id {
+            pw.last_warps[i] = clone_event(ev)
+            replaced = true
+            break
+        }
+        i = i + 1
+    }
+    if !replaced {
+        pw.last_warps.push(clone_event(ev))
+    }
+    (true, ev)
+}
+
+/// Last validated warp for a seat (x, y); (false, 0, 0) if none.
+pub fn last_warp(pw: PointerWarp, seat_id: u64) -> (bool, f64, f64) {
+    for ev in pw.last_warps.view_of() {
+        if ev.seat_id == seat_id {
+            return (true, ev.x, ev.y)
+        }
+    }
+    (false, 0.0, 0.0)
+}
+
+/// Cleanup hook for seat destroy: drops the per-seat record.
+/// (C has no seat listener; warp history stays untouched.)
+pub fn seat_destroyed(mut pw: PointerWarp, seat_id: u64) {
+    let keep: Vec<WarpEvent> = std.Vec.new()
+    for ev in pw.last_warps.view_of() {
+        if ev.seat_id != seat_id {
+            keep.push(clone_event(ev))
+        }
+    }
+    pw.last_warps = keep
+}
+
+/// handle_display_destroy.
+pub fn destroy(mut pw: PointerWarp) {
+    pw.destroyed = true
+}
+
+test "pointer warp: fixed conversion, inert pointer dropped, seat cleanup" {
+    let pw = new_pointer_warp()
+    // 1.5, -2.25 in wl_fixed
+    let (ok, ev) = warp_pointer(mut pw, 7, 3, true, 384, -576, 42)
+    assert ok && ev.x == 1.5 && ev.y == -2.25 && ev.serial == 42
+    assert pw.warp_events.len() == 1 && pw.warp_events[0].surface_id == 7
+    let (ok2, _) = warp_pointer(mut pw, 7, 3, false, 0, 0, 43)
+    assert !ok2 && pw.warp_events.len() == 1
+    let (has, x, y) = last_warp(pw, 3)
+    assert has && x == 1.5 && y == -2.25
+    let (ok3, _) = warp_pointer(mut pw, 0, 3, true, 256, 512, 44)
+    assert ok3
+    let (_, x2, y2) = last_warp(pw, 3)
+    assert x2 == 1.0 && y2 == 2.0
+    seat_destroyed(mut pw, 3)
+    let (has2, _, _) = last_warp(pw, 3)
+    assert !has2 && pw.warp_events.len() == 2
+    destroy(mut pw)
+    let (ok4, _) = warp_pointer(mut pw, 7, 3, true, 0, 0, 45)
+    assert !ok4
+}

@@ -1,0 +1,63 @@
+/// Converted from wlroots `types/wlr_xdg_system_bell_v1.c`:
+/// stateless manager; the ring request resolves the optional
+/// surface resource (NULL allowed) and emits a ring event
+/// carrying client + surface. There is no commit/activation
+/// gating in C: every ring request emits, surface or not.
+/// Adaptations: wl_client/wlr_surface pointers -> u64 ids
+/// (has_surface=false for a NULL surface resource); the ring
+/// signal -> appended RingEvent records on the manager.
+namespace wlood.types.wlr_xdg_system_bell_v1
+
+pub const VERSION: u32 = 1
+
+/// events.ring payload (wlr_xdg_system_bell_v1_ring_event).
+@derive(Copy)
+pub struct RingEvent {
+    pub client_id: u64,
+    pub surface_id: u64,
+    pub has_surface: bool,
+}
+
+pub struct SystemBell {
+    pub ring_events: Vec<RingEvent>,
+    pub destroyed: bool,
+}
+
+pub fn new_bell() -> SystemBell {
+    SystemBell { ring_events: std.Vec.new(), destroyed: false }
+}
+
+/// bell_handle_ring. Returns false (no event) after destroy;
+/// in C the resource is gone then, so no ring can arrive.
+pub fn ring(mut bell: SystemBell, client_id: u64, surface_id: u64, has_surface: bool) -> bool {
+    if bell.destroyed {
+        return false
+    }
+    bell.ring_events.push(RingEvent { client_id, surface_id, has_surface })
+    true
+}
+
+/// Convenience for the NULL-surface ring.
+pub fn ring_without_surface(mut bell: SystemBell, client_id: u64) -> bool {
+    ring(mut bell, client_id, 0, false)
+}
+
+/// handle_display_destroy: events only; pending rings stay
+/// readable by the compositor until it drops the manager.
+pub fn destroy(mut bell: SystemBell) {
+    bell.destroyed = true
+}
+
+test "system bell: ring with and without surface" {
+    let bell = new_bell()
+    assert ring(mut bell, 11, 0, false)
+    assert ring(mut bell, 11, 7, true)
+    assert bell.ring_events.len() == 2
+    assert !bell.ring_events[0].has_surface && bell.ring_events[0].client_id == 11
+    assert bell.ring_events[1].has_surface && bell.ring_events[1].surface_id == 7
+    assert ring_without_surface(mut bell, 12)
+    assert bell.ring_events.len() == 3 && bell.ring_events[2].client_id == 12
+    destroy(mut bell)
+    assert !ring(mut bell, 11, 7, true)
+    assert bell.ring_events.len() == 3
+}

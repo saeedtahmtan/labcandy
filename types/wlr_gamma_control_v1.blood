@@ -1,0 +1,234 @@
+/// Converted from wlroots `types/wlr_gamma_control_v1.c`:
+/// one gamma control per output. get_gamma_control takes the
+/// output's gamma size (0 -> manager fallback_gamma_size;
+/// still 0 -> failed event, no control), fails when a live
+/// control already exists for the output, else creates the
+/// control and sends gamma_size to the client. set_gamma
+/// reads ramp_size*3 u16s from the client fd (nonblocking;
+/// read failure -> failed+destroy, short read ->
+/// INVALID_GAMMA error, control kept) and emits set_gamma.
+/// Destroying a control (or output destroy) emits set_gamma
+/// with control=NULL, i.e. gamma is restored.
+/// Adaptations: wl_buffer/fd reads -> caller-supplied table
+/// values (read_ok stands for the fcntl/pread outcome; the
+/// table is validated against ramp_size*3 here); output ->
+/// u64 id with its gamma size passed in (output caps record);
+/// signals and protocol sends -> event records / returned
+/// codes: ERR_INVALID_GAMMA, failed flags on creation.
+namespace wlood.types.wlr_gamma_control_v1
+
+pub const VERSION: u32 = 1
+/// zwlr_gamma_control_v1.error.invalid_gamma
+pub const ERR_INVALID_GAMMA: i64 = 0
+/// set_gamma outcomes
+pub const SET_OK: i64 = 0
+pub const SET_FAILED_DESTROYED: i64 = 1
+pub const SET_INVALID_SIZE: i64 = 2
+pub const SET_INERT: i64 = 3
+
+/// manager.events.set_gamma payload; has_control=false is the
+/// NULL control (gamma restored) from destroy/output-destroy.
+@derive(Copy)
+pub struct SetGammaEvent {
+    pub output_id: u64,
+    pub control_idx: i64,
+    pub has_control: bool,
+}
+
+pub struct GammaControl {
+    pub output_id: u64,
+    pub ramp_size: u64,
+    pub table: Vec<u16>,
+    pub has_table: bool,
+    pub inert: bool,
+}
+
+pub struct GammaControlManager {
+    pub fallback_gamma_size: u64,
+    pub controls: Vec<GammaControl>,
+    pub set_gamma_events: Vec<SetGammaEvent>,
+}
+
+pub fn new_manager() -> GammaControlManager {
+    new_manager_with_fallback(0)
+}
+
+pub fn new_manager_with_fallback(fallback_gamma_size: u64) -> GammaControlManager {
+    GammaControlManager { fallback_gamma_size, controls: std.Vec.new(), set_gamma_events: std.Vec.new() }
+}
+
+pub fn find(mgr: GammaControlManager, output_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.controls.len() {
+        if mgr.controls[i].output_id == output_id && !mgr.controls[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// wlr_gamma_control_manager_v1_get_control.
+pub fn get_control(mgr: GammaControlManager, output_id: u64) -> i64 {
+    find(mgr, output_id)
+}
+
+/// gamma_control_manager_get_gamma_control.
+/// output_valid=false models output==NULL (inert/failed
+/// resource, no control created). Returns (index, failed,
+/// gamma_size_sent): failed=true when C sends `failed`.
+pub fn get_gamma_control(mut mgr: GammaControlManager, output_id: u64, output_gamma_size: u64, output_valid: bool) -> (i64, bool, u64) {
+    if !output_valid {
+        return (-1, true, 0)
+    }
+    let gamma_size = resolved_size(mgr, output_gamma_size)
+    if gamma_size == 0 {
+        return (-1, true, 0)
+    }
+    if find(mgr, output_id) >= 0 {
+        return (-1, true, 0)
+    }
+    let at = mgr.controls.len()
+    mgr.controls.push(GammaControl {
+        output_id, ramp_size: gamma_size, table: std.Vec.new(), has_table: false, inert: false,
+    })
+    (at.to_i64(), false, gamma_size)
+}
+
+fn resolved_size(mgr: GammaControlManager, output_gamma_size: u64) -> u64 {
+    if output_gamma_size != 0 {
+        return output_gamma_size
+    }
+    mgr.fallback_gamma_size
+}
+
+/// gamma_control_handle_set_gamma. `table` is the fd contents
+/// the caller read (ramp_size*3 u16s expected); read_ok=false
+/// models the fcntl/pread failure path (failed+destroy).
+pub fn set_gamma(mut mgr: GammaControlManager, idx: u64, move table: Vec<u16>, read_ok: bool) -> i64 {
+    if mgr.controls[idx].inert {
+        return SET_INERT
+    }
+    if !read_ok {
+        let out = mgr.controls[idx].output_id
+        destroy_control(mut mgr, idx)
+        let _ = out
+        return SET_FAILED_DESTROYED
+    }
+    if table.len() != mgr.controls[idx].ramp_size * 3 {
+        return SET_INVALID_SIZE
+    }
+    mgr.controls[idx].table = table
+    mgr.controls[idx].has_table = true
+    let ev = SetGammaEvent { output_id: mgr.controls[idx].output_id, control_idx: idx.to_i64(), has_control: true }
+    mgr.set_gamma_events.push(ev)
+    SET_OK
+}
+
+fn clone_table(t: Vec<u16>) -> Vec<u16> {
+    let out: Vec<u16> = std.Vec.new()
+    for v in t.view_of() {
+        out.push(v)
+    }
+    out
+}
+
+fn channel(t: Vec<u16>, start: u64, n: u64) -> Vec<u16> {
+    let out: Vec<u16> = std.Vec.new()
+    let i = 0u64
+    while i < n {
+        out.push(t[start + i])
+        i = i + 1
+    }
+    out
+}
+
+/// wlr_gamma_control_v1_get_color_transform inputs: the three
+/// 1D LUTs (R/G/B thirds of the table), each empty unless a
+/// table was set. Returns (has_transform, r, g, b).
+pub fn lut_channels(mgr: GammaControlManager, idx: u64) -> (bool, Vec<u16>, Vec<u16>, Vec<u16>) {
+    if mgr.controls[idx].inert || !mgr.controls[idx].has_table {
+        let e1: Vec<u16> = std.Vec.new()
+        let e2: Vec<u16> = std.Vec.new()
+        let e3: Vec<u16> = std.Vec.new()
+        return (false, e1, e2, e3)
+    }
+    let n = mgr.controls[idx].ramp_size
+    let t = clone_table(mgr.controls[idx].table)
+    (true, channel(t, 0, n), channel(t, n, n), channel(t, 2 * n, n))
+}
+
+/// wlr_gamma_control_v1_apply: true when a color transform is
+/// present (false models color-transform creation failing or
+/// no table); the caller sets it on the output state.
+pub fn apply(mgr: GammaControlManager, idx: u64) -> bool {
+    let (has, _, _, _) = lut_channels(mgr, idx)
+    has
+}
+
+/// gamma_control_destroy: frees the table and emits set_gamma
+/// with a NULL control (gamma restored). Also the body of
+/// wlr_gamma_control_v1_send_failed_and_destroy minus the send.
+pub fn destroy_control(mut mgr: GammaControlManager, idx: u64) {
+    if mgr.controls[idx].inert {
+        return
+    }
+    mgr.controls[idx].inert = true
+    mgr.controls[idx].has_table = false
+    mgr.controls[idx].table = std.Vec.new()
+    let ev = SetGammaEvent { output_id: mgr.controls[idx].output_id, control_idx: -1, has_control: false }
+    mgr.set_gamma_events.push(ev)
+}
+
+/// output_destroy_listener.
+pub fn output_destroyed(mut mgr: GammaControlManager, output_id: u64) {
+    let idx = find(mgr, output_id)
+    if idx >= 0 {
+        destroy_control(mut mgr, idx.to_u64())
+    }
+}
+
+test "gamma control: size fallback, set_gamma validation, destroy restores" {
+    let mgr = new_manager_with_fallback(256)
+    // output caps size wins over fallback
+    let (a, fa, sa) = get_gamma_control(mut mgr, 1, 1024, true)
+    assert !fa && sa == 1024 && a == 0
+    // duplicate control for same output -> failed
+    let (dup, fdup, _) = get_gamma_control(mut mgr, 1, 1024, true)
+    assert dup == -1 && fdup
+    // caps size 0 -> fallback size
+    let (b, fb, sb) = get_gamma_control(mut mgr, 2, 0, true)
+    assert !fb && sb == 256 && b == 1
+    // inert output -> failed, no control
+    let (c, fc, _) = get_gamma_control(mut mgr, 3, 1024, false)
+    assert c == -1 && fc && mgr.controls.len() == 2
+    // short table -> INVALID_GAMMA, control/table untouched
+    let short: Vec<u16> = std.Vec.new()
+    short.push(1)
+    assert set_gamma(mut mgr, 0, move short, true) == SET_INVALID_SIZE
+    assert !mgr.controls[0].has_table && !mgr.controls[0].inert
+    // correct-size table (fallback ramp 256*3 not needed here: use b)
+    let t: Vec<u16> = std.Vec.new()
+    let i = 0u64
+    while i < 768 {
+        t.push(i.to_u16())
+        i = i + 1
+    }
+    assert set_gamma(mut mgr, 1, move t, true) == SET_OK
+    let (has, r, g, bl) = lut_channels(mgr, 1)
+    assert has && r.len() == 256 && g[0] == 256 && bl[255] == 767
+    assert mgr.set_gamma_events.len() == 1 && mgr.set_gamma_events[0].has_control
+    // read failure -> failed + destroy, restore event emitted
+    let t2: Vec<u16> = std.Vec.new()
+    assert set_gamma(mut mgr, 1, move t2, false) == SET_FAILED_DESTROYED
+    assert mgr.controls[1].inert
+    let last = mgr.set_gamma_events[mgr.set_gamma_events.len() - 1]
+    assert !last.has_control && last.output_id == 2
+    // output destroy destroys its control (restore event)
+    output_destroyed(mut mgr, 1)
+    assert mgr.controls[0].inert && get_control(mgr, 1) == -1
+    // zero caps + zero fallback -> failed
+    let mgr2 = new_manager()
+    let (z, fz, _) = get_gamma_control(mut mgr2, 9, 0, true)
+    assert z == -1 && fz
+}

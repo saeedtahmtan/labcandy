@@ -1,0 +1,169 @@
+/// Converted from wlroots `types/wlr_tearing_control_v1.c`:
+/// per-surface tearing presentation hint. Synced state:
+/// set_presentation_hint writes `pending`; surface commit
+/// applies pending -> current (wlr_surface_synced), then the
+/// commit listener emits set_hint iff current != previous
+/// (cached tear mode from the last commit) and updates
+/// previous. Unmanaged surfaces report vsync.
+/// Adaptations: surface addon -> explicit record per surface
+/// (u64 id) in the manager; duplicate get_tearing_control is
+/// the returned error code ERR_ALREADY_EXISTS instead of a
+/// wl_resource_post_error; set_hint signal -> appended
+/// SetHintEvent records for the compositor to consume;
+/// new_object signal -> new_object_surfaces list. Surface
+/// destroy makes the record inert (addon destroy).
+namespace wlood.types.wlr_tearing_control_v1
+
+pub const VERSION: u32 = 1
+/// wp_tearing_control_manager_v1.error.tearing_control_exists
+pub const ERR_ALREADY_EXISTS: i64 = 0
+
+@derive(Copy, std.Eq)
+pub enum PresentationHint {
+    Vsync,
+    AsyncPageFlip,
+}
+
+pub fn hint_from_u32(v: u32) -> PresentationHint {
+    if v == 1 {
+        PresentationHint.AsyncPageFlip
+    } else {
+        PresentationHint.Vsync
+    }
+}
+
+pub fn hint_to_u32(h: PresentationHint) -> u32 {
+    match h {
+        PresentationHint.AsyncPageFlip => 1,
+        _ => 0,
+    }
+}
+
+/// events.set_hint emission (hint_handle_surface_commit).
+@derive(Copy)
+pub struct SetHintEvent {
+    pub surface_id: u64,
+    pub hint: PresentationHint,
+}
+
+@derive(Copy)
+pub struct TearingControl {
+    pub surface_id: u64,
+    pub current: PresentationHint,
+    pub pending: PresentationHint,
+    pub previous: PresentationHint,
+    pub inert: bool,
+}
+
+pub struct TearingControlManager {
+    pub items: Vec<TearingControl>,
+    pub set_hint_events: Vec<SetHintEvent>,
+    pub new_object_surfaces: Vec<u64>,
+}
+
+pub fn new_manager() -> TearingControlManager {
+    TearingControlManager { items: std.Vec.new(), set_hint_events: std.Vec.new(), new_object_surfaces: std.Vec.new() }
+}
+
+pub fn find(mgr: TearingControlManager, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].surface_id == surface_id && !mgr.items[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// tearing_control_manager_handle_get_tearing_control.
+/// Returns (index, err): err = ERR_ALREADY_EXISTS when a live
+/// control already exists for the surface (index unused, -1).
+pub fn get_tearing_control(mut mgr: TearingControlManager, surface_id: u64) -> (i64, i64) {
+    if find(mgr, surface_id) >= 0 {
+        return (-1, ERR_ALREADY_EXISTS)
+    }
+    let at = mgr.items.len()
+    mgr.items.push(TearingControl {
+        surface_id, current: PresentationHint.Vsync,
+        pending: PresentationHint.Vsync, previous: PresentationHint.Vsync, inert: false,
+    })
+    mgr.new_object_surfaces.push(surface_id)
+    (at.to_i64(), -1)
+}
+
+/// tearing_control_handle_set_presentation_hint: pending only
+/// (takes effect on commit via the synced state).
+pub fn set_presentation_hint(mut mgr: TearingControlManager, idx: u64, hint: PresentationHint) {
+    if mgr.items[idx].inert {
+        return
+    }
+    mgr.items[idx].pending = hint
+}
+
+pub fn set_presentation_hint_u32(mut mgr: TearingControlManager, idx: u64, hint: u32) {
+    set_presentation_hint(mut mgr, idx, hint_from_u32(hint))
+}
+
+/// Synced commit + hint_handle_surface_commit: pending becomes
+/// current; emit set_hint iff current changed since previous
+/// commit; previous = current either way. Returns true when a
+/// set_hint event was emitted.
+pub fn on_commit(mut mgr: TearingControlManager, idx: u64) -> bool {
+    if mgr.items[idx].inert {
+        return false
+    }
+    mgr.items[idx].current = mgr.items[idx].pending
+    let changed = mgr.items[idx].current != mgr.items[idx].previous
+    if changed {
+        let ev = SetHintEvent { surface_id: mgr.items[idx].surface_id, hint: mgr.items[idx].current }
+        mgr.set_hint_events.push(ev)
+    }
+    mgr.items[idx].previous = mgr.items[idx].current
+    changed
+}
+
+/// wlr_tearing_control_manager_v1_surface_hint_from_surface.
+pub fn surface_hint(mgr: TearingControlManager, surface_id: u64) -> PresentationHint {
+    let idx = find(mgr, surface_id)
+    if idx < 0 {
+        return PresentationHint.Vsync
+    }
+    mgr.items[idx.to_u64()].current
+}
+
+pub fn destroy_control(mut mgr: TearingControlManager, idx: u64) {
+    mgr.items[idx].inert = true
+}
+
+/// surface addon destroy.
+pub fn surface_destroyed(mut mgr: TearingControlManager, surface_id: u64) {
+    let idx = find(mgr, surface_id)
+    if idx >= 0 {
+        mgr.items[idx.to_u64()].inert = true
+    }
+}
+
+test "tearing control: hint synced on commit, set_hint only on change" {
+    let mgr = new_manager()
+    assert hint_to_u32(surface_hint(mgr, 7)) == 0
+    let (idx, err) = get_tearing_control(mut mgr, 7)
+    assert err == -1 && idx == 0
+    let (dup, derr) = get_tearing_control(mut mgr, 7)
+    assert dup == -1 && derr == ERR_ALREADY_EXISTS
+    set_presentation_hint(mut mgr, 0, PresentationHint.AsyncPageFlip)
+    // pending does not leak into current before commit
+    assert on_commit(mut mgr, 0)
+    assert surface_hint(mgr, 7) == PresentationHint.AsyncPageFlip
+    assert mgr.set_hint_events.len() == 1 && mgr.set_hint_events[0].surface_id == 7
+    // unchanged commit: no second event, previous already caught up
+    assert !on_commit(mut mgr, 0)
+    assert mgr.set_hint_events.len() == 1
+    set_presentation_hint_u32(mut mgr, 0, 0)
+    assert on_commit(mut mgr, 0)
+    assert surface_hint(mgr, 7) == PresentationHint.Vsync
+    assert mgr.set_hint_events.len() == 2
+    surface_destroyed(mut mgr, 7)
+    assert surface_hint(mgr, 7) == PresentationHint.Vsync
+    assert find(mgr, 7) == -1
+}

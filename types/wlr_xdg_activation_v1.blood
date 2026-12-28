@@ -1,0 +1,312 @@
+/// Converted from wlroots `types/wlr_xdg_activation_v1.c`:
+/// activation tokens. A protocol token starts unnamed;
+/// set_serial/set_surface/set_app_id record hints; commit
+/// validates (seat present: serial must have been given to
+/// the client, and a set surface must currently have focus)
+/// then token_init mints the pool name + timeout timer,
+/// emits new_token and sends done(name). Validation failure
+/// sends done with a freshly generated *invalid* token and
+/// destroys the token. activate(token, surface) looks the
+/// name up in the pool, emits request_activate and destroys
+/// the token; unknown names are logged and dropped.
+/// Errors on an already-used (inert) token resource:
+/// ALREADY_USED post_error from set_* / commit handlers.
+/// Adaptations: resources/pointers -> u64 ids (0 = none);
+/// seat serial validation and surface focus are caller
+/// booleans (serial_valid / surface_focused); token name
+/// generation (util/token.c) is caller-supplied strings
+/// (generated_name on the success path, invalid_name on the
+/// error path; wlood.util.token.generate_token in the real
+/// integration); wl_event_source timeout -> deadline_ms
+/// driven by tick(now_ms); signals -> event records.
+/// Seat/surface destroy clear the recorded hint (serial
+/// reset to 0, seat/surface -> none), as in C.
+namespace wlood.types.wlr_xdg_activation_v1
+
+pub const VERSION: u32 = 1
+pub const DEFAULT_TIMEOUT_MS: u64 = 30000
+/// xdg_activation_token_v1.error.already_used
+pub const ERR_ALREADY_USED: i64 = 0
+/// handler result codes
+pub const OK: i64 = 0
+pub const ERR_USED: i64 = 1
+pub const ERR_INERT_SEAT: i64 = 2
+
+/// events.request_activate payload.
+pub struct ActivateEvent {
+    pub token_idx: i64,
+    pub surface_id: u64,
+    pub token_surface_id: u64,
+    pub seat_id: u64,
+    pub serial: u64,
+    pub app_id: str,
+}
+
+pub struct Token {
+    pub name: str,
+    pub pooled: bool,
+    pub inert: bool,
+    pub used: bool,
+    pub surface_id: u64,
+    pub seat_id: u64,
+    pub serial: u64,
+    pub app_id: str,
+    pub deadline_ms: i64,
+}
+
+pub struct ActivationManager {
+    pub token_timeout_ms: u64,
+    pub tokens: Vec<Token>,
+    pub activate_events: Vec<ActivateEvent>,
+    pub new_token_events: Vec<i64>,
+}
+
+pub fn new_manager() -> ActivationManager {
+    new_manager_with_timeout(DEFAULT_TIMEOUT_MS)
+}
+
+pub fn new_manager_with_timeout(token_timeout_ms: u64) -> ActivationManager {
+    ActivationManager {
+        token_timeout_ms, tokens: std.Vec.new(),
+        activate_events: std.Vec.new(), new_token_events: std.Vec.new(),
+    }
+}
+
+fn blank_token() -> Token {
+    Token {
+        name: "", pooled: false, inert: false, used: false,
+        surface_id: 0, seat_id: 0, serial: 0, app_id: "", deadline_ms: -1,
+    }
+}
+
+/// token_init: pool the token under `name`, arm timeout.
+fn token_init(mut mgr: ActivationManager, idx: u64, name: str, now_ms: i64) {
+    mgr.tokens[idx].name = name.clone()
+    mgr.tokens[idx].pooled = true
+    if mgr.token_timeout_ms > 0 {
+        mgr.tokens[idx].deadline_ms = now_ms + mgr.token_timeout_ms.to_i64()
+    }
+}
+
+/// activation_token_create + get_activation_token: an
+/// unpooled, unnamed token bound to a client resource.
+pub fn get_activation_token(mut mgr: ActivationManager) -> u64 {
+    let at = mgr.tokens.len()
+    mgr.tokens.push(blank_token())
+    at
+}
+
+/// wlr_xdg_activation_token_v1_create: compositor-minted
+/// token, initialized (pooled) immediately with `name`.
+pub fn create_token(mut mgr: ActivationManager, name: str, now_ms: i64) -> u64 {
+    let at = get_activation_token(mut mgr)
+    token_init(mut mgr, at, name, now_ms)
+    at
+}
+
+/// wlr_xdg_activation_v1_add_token: pool under a
+/// compositor-supplied name, no timeout timer (as in C).
+pub fn add_token(mut mgr: ActivationManager, name: str) -> u64 {
+    let at = get_activation_token(mut mgr)
+    mgr.tokens[at].name = name.clone()
+    mgr.tokens[at].pooled = true
+    at
+}
+
+/// wlr_xdg_activation_v1_find_token (pooled tokens only).
+pub fn find_token(mgr: ActivationManager, name: str) -> i64 {
+    let i = 0u64
+    while i < mgr.tokens.len() {
+        if mgr.tokens[i].pooled && !mgr.tokens[i].inert && mgr.tokens[i].name == name {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn token_name(mgr: ActivationManager, idx: u64) -> str {
+    mgr.tokens[idx].name.clone()
+}
+
+pub fn destroy_token(mut mgr: ActivationManager, idx: u64) {
+    mgr.tokens[idx].inert = true
+    mgr.tokens[idx].pooled = false
+    mgr.tokens[idx].used = true
+    mgr.tokens[idx].deadline_ms = -1
+}
+
+/// token_handle_set_serial. seat_valid=false (inert seat
+/// client) is logged and ignored in C.
+pub fn set_serial(mut mgr: ActivationManager, idx: u64, serial: u64, seat_id: u64, seat_valid: bool) -> i64 {
+    if mgr.tokens[idx].inert || mgr.tokens[idx].used {
+        return ERR_USED
+    }
+    if !seat_valid {
+        return ERR_INERT_SEAT
+    }
+    mgr.tokens[idx].seat_id = seat_id
+    mgr.tokens[idx].serial = serial
+    OK
+}
+
+/// token_handle_set_app_id.
+pub fn set_app_id(mut mgr: ActivationManager, idx: u64, app_id: str) -> i64 {
+    if mgr.tokens[idx].inert || mgr.tokens[idx].used {
+        return ERR_USED
+    }
+    mgr.tokens[idx].app_id = app_id.clone()
+    OK
+}
+
+/// token_handle_set_surface.
+pub fn set_surface(mut mgr: ActivationManager, idx: u64, surface_id: u64) -> i64 {
+    if mgr.tokens[idx].inert || mgr.tokens[idx].used {
+        return ERR_USED
+    }
+    mgr.tokens[idx].surface_id = surface_id
+    OK
+}
+
+/// token_handle_seat_destroy: serial invalidated, seat dropped.
+pub fn seat_destroyed(mut mgr: ActivationManager, seat_id: u64) {
+    let i = 0u64
+    while i < mgr.tokens.len() {
+        if mgr.tokens[i].seat_id == seat_id {
+            mgr.tokens[i].seat_id = 0
+            mgr.tokens[i].serial = 0
+        }
+        i = i + 1
+    }
+}
+
+/// token_handle_surface_destroy.
+pub fn surface_destroyed(mut mgr: ActivationManager, surface_id: u64) {
+    let i = 0u64
+    while i < mgr.tokens.len() {
+        if mgr.tokens[i].surface_id == surface_id {
+            mgr.tokens[i].surface_id = 0
+        }
+        i = i + 1
+    }
+}
+
+/// token_handle_commit. Returns (code, done_name):
+/// OK + generated_name on success (token pooled, new_token
+/// emitted, resource made inert/used); ERR_USED when the
+/// token resource was already inert (done_name empty);
+/// validation failure destroys the token and returns
+/// (ERR_INERT_SEAT, invalid_name) carrying the unused
+/// generated name sent as done in C.
+pub fn commit_token(mut mgr: ActivationManager, idx: u64, serial_valid: bool, surface_focused: bool, generated_name: str, invalid_name: str, now_ms: i64) -> (i64, str) {
+    if mgr.tokens[idx].inert || mgr.tokens[idx].used {
+        return (ERR_USED, "")
+    }
+    // make the token resource inert before validating
+    mgr.tokens[idx].used = true
+    let has_seat = mgr.tokens[idx].seat_id != 0
+    let rejected = has_seat && (!serial_valid || (mgr.tokens[idx].surface_id != 0 && !surface_focused))
+    if rejected {
+        destroy_token(mut mgr, idx)
+        return (ERR_INERT_SEAT, invalid_name.clone())
+    }
+    token_init(mut mgr, idx, generated_name, now_ms)
+    // resource stays inert (used); the pooled token lives on in the manager
+    mgr.new_token_events.push(idx.to_i64())
+    (OK, generated_name.clone())
+}
+
+/// activation_handle_activate: unknown token is dropped
+/// (returns false); known token emits request_activate and
+/// is destroyed. Returns (found, event).
+pub fn activate(mut mgr: ActivationManager, name: str, surface_id: u64) -> (bool, ActivateEvent) {
+    let blank = ActivateEvent { token_idx: -1, surface_id, token_surface_id: 0, seat_id: 0, serial: 0, app_id: "" }
+    let idx = find_token(mgr, name)
+    if idx < 0 {
+        return (false, blank)
+    }
+    let u = idx.to_u64()
+    let ev = ActivateEvent {
+        token_idx: idx, surface_id,
+        token_surface_id: mgr.tokens[u].surface_id,
+        seat_id: mgr.tokens[u].seat_id,
+        serial: mgr.tokens[u].serial,
+        app_id: mgr.tokens[u].app_id.clone(),
+    }
+    mgr.activate_events.push(ActivateEvent {
+        token_idx: ev.token_idx, surface_id: ev.surface_id,
+        token_surface_id: ev.token_surface_id, seat_id: ev.seat_id,
+        serial: ev.serial, app_id: ev.app_id.clone(),
+    })
+    destroy_token(mut mgr, u)
+    (true, ev)
+}
+
+/// Timeout driver (wl_event_source timer): pooled tokens
+/// past their deadline expire (destroyed).
+pub fn tick(mut mgr: ActivationManager, now_ms: i64) {
+    let i = 0u64
+    while i < mgr.tokens.len() {
+        if mgr.tokens[i].pooled && !mgr.tokens[i].inert && mgr.tokens[i].deadline_ms >= 0 && now_ms >= mgr.tokens[i].deadline_ms {
+            destroy_token(mut mgr, i)
+        }
+        i = i + 1
+    }
+}
+
+test "xdg activation: commit validation, activate consumes token, expiry" {
+    let mgr = new_manager()
+    assert mgr.token_timeout_ms == 30000
+    // protocol token: hints recorded, then committed
+    let t = get_activation_token(mut mgr)
+    assert set_serial(mut mgr, t, 77, 5, true) == OK
+    assert set_surface(mut mgr, t, 9) == OK
+    assert set_app_id(mut mgr, t, "org.example.App") == OK
+    assert find_token(mgr, "tok-good") == -1
+    let (code, done) = commit_token(mut mgr, t, true, true, "tok-good", "tok-bogus", 1000)
+    assert code == OK && done == "tok-good"
+    assert token_name(mgr, t) == "tok-good"
+    assert mgr.tokens[t].deadline_ms == 31000
+    assert mgr.new_token_events.len() == 1
+    // committed resource is used/inert for further set_* calls
+    assert set_app_id(mut mgr, t, "other") == ERR_USED
+    // activate with unknown token dropped; known token consumed once
+    let (nof, _) = activate(mut mgr, "nope", 9)
+    assert !nof && mgr.activate_events.len() == 0
+    let (found, ev) = activate(mut mgr, "tok-good", 9)
+    assert found && ev.token_surface_id == 9 && ev.seat_id == 5 && ev.serial == 77
+    assert ev.app_id == "org.example.App"
+    let (again, _) = activate(mut mgr, "tok-good", 9)
+    assert !again
+    // bad serial: done carries invalid name, token destroyed
+    let t2 = get_activation_token(mut mgr)
+    assert set_serial(mut mgr, t2, 78, 5, true) == OK
+    let (code2, done2) = commit_token(mut mgr, t2, false, true, "tok-x", "tok-invalid", 2000)
+    assert code2 == ERR_INERT_SEAT && done2 == "tok-invalid"
+    assert mgr.tokens[t2].inert && find_token(mgr, "tok-x") == -1
+    // surface without focus also rejected
+    let t3 = get_activation_token(mut mgr)
+    assert set_serial(mut mgr, t3, 79, 5, true) == OK
+    assert set_surface(mut mgr, t3, 9) == OK
+    let (code3, _) = commit_token(mut mgr, t3, true, false, "tok-y", "tok-inv3", 2000)
+    assert code3 == ERR_INERT_SEAT && mgr.tokens[t3].inert
+    // no seat: commit always succeeds
+    let t4 = get_activation_token(mut mgr)
+    let (code4, done4) = commit_token(mut mgr, t4, false, false, "tok-free", "tok-inv4", 2000)
+    assert code4 == OK && done4 == "tok-free"
+    // seat destroy clears serial/seat on live hints
+    let t5 = get_activation_token(mut mgr)
+    assert set_serial(mut mgr, t5, 80, 6, true) == OK
+    seat_destroyed(mut mgr, 6)
+    assert mgr.tokens[t5].seat_id == 0 && mgr.tokens[t5].serial == 0
+    surface_destroyed(mut mgr, 9)
+    assert mgr.tokens[t].surface_id == 0
+    // timeout expiry + add_token (no timer)
+    let t6 = create_token(mut mgr, "tok-exp", 3000)
+    let t7 = add_token(mut mgr, "tok-persist")
+    tick(mut mgr, 32999)
+    assert find_token(mgr, "tok-exp") == t6.to_i64()
+    tick(mut mgr, 33000)
+    assert find_token(mgr, "tok-exp") == -1
+    assert find_token(mgr, "tok-persist") == t7.to_i64()
+}

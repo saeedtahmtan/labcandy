@@ -128,7 +128,7 @@ glue modules are marked `extra`.
 | `types/wlr_color_management_v1.c` | `types/wlr_color_management_v1.blood` | pending |
 | `types/wlr_color_representation_v1.c` | `types/wlr_color_representation_v1.blood` | pending |
 | `types/wlr_compositor.c` | `types/wlr_compositor.blood` | converted (core): surface state machine, finalize/damage-update/commit, opaque/input regions, frame callbacks (wire dispatch pending protocol layer) |
-| `types/wlr_content_type_v1.c` | `types/wlr_content_type_v1.blood` | pending |
+| `types/wlr_content_type_v1.c` | `types/wlr_content_type_v1.blood` | converted: synced content-type state, duplicate rejection |
 | `types/wlr_cursor.c` | `types/wlr_cursor.blood` | pending |
 | `types/wlr_cursor_shape_v1.c` | `types/wlr_cursor_shape_v1.blood` | pending |
 | `types/wlr_damage_ring.c` | `types/wlr_damage_ring.blood` | converted: DamageRing accumulate/commit on util/region algebra, tested |
@@ -144,9 +144,9 @@ glue modules are marked `extra`.
 | `types/wlr_fixes.c` | `types/wlr_fixes.blood` | pending |
 | `types/wlr_foreign_toplevel_management_v1.c` | `types/wlr_foreign_toplevel_management_v1.blood` | converted (sub-agent): toplevel handles/states/outputs, request records, parent/destroy rules |
 | `types/wlr_fractional_scale_v1.c` | `types/wlr_fractional_scale_v1.blood` | converted: per-surface preferred scale (v120), notify dedupe, destroy on surface loss |
-| `types/wlr_gamma_control_v1.c` | `types/wlr_gamma_control_v1.blood` | pending |
+| `types/wlr_gamma_control_v1.c` | `types/wlr_gamma_control_v1.blood` | converted: per-output gamma control, ramp validation, restore-on-destroy events |
 | `types/wlr_idle_inhibit_v1.c` | `types/wlr_idle_inhibit_v1.blood` | converted: inhibitor create/destroy/surface-destroy, global inhibited query |
-| `types/wlr_idle_notify_v1.c` | `types/wlr_idle_notify_v1.blood` | pending |
+| `types/wlr_idle_notify_v1.c` | `types/wlr_idle_notify_v1.blood` | converted: per-seat idle deadlines, inhibited/obeying semantics, tick-driven records |
 | `types/wlr_input_device.c` | `types/wlr_input_device.blood` | converted (sub-agent): canonical input device base (seat seam documented) |
 | `types/wlr_input_method_v2.c` | `types/wlr_input_method_v2.blood` | pending |
 | `types/wlr_keyboard.c` | `types/wlr_keyboard.blood` | converted: keyboard over libxkbcommon shim (keymap set/dump/shm fd, key/modifier/led updates, repeat info, keysym pointer helpers) |
@@ -159,11 +159,11 @@ glue modules are marked `extra`.
 | `types/wlr_output_layout.c` | `types/wlr_output_layout.blood` | converted: reconfigure auto-placement, contains/intersects/output_at/coords/closest_point/get_box/center/adjacent/farthest |
 | `types/wlr_output_management_v1.c` | `types/wlr_output_management_v1.blood` | pending |
 | `types/wlr_output_power_management_v1.c` | `types/wlr_output_power_management_v1.blood` | converted: per-output power objects, mode send on create/commit, set_mode validation + events, failed on destroy |
-| `types/wlr_output_swapchain_manager.c` | `types/wlr_output_swapchain_manager.blood` | pending |
+| `types/wlr_output_swapchain_manager.c` | `types/wlr_output_swapchain_manager.blood` | converted: prepare explicit-then-implicit retry, reuse decisions, apply/finish swapchain records |
 | `types/wlr_pointer.c` | `types/wlr_pointer.blood` | converted (sub-agent): pointer device records, button set dedupe (util/set), finish releases |
 | `types/wlr_pointer_constraints_v1.c` | `types/wlr_pointer_constraints_v1.blood` | converted: locked/confined constraints, synced region+cursor-hint state, effective-region intersect, already-constrained rejection |
 | `types/wlr_pointer_gestures_v1.c` | `types/wlr_pointer_gestures_v1.blood` | converted (sub-agent): swipe/pinch/hold gesture state machines with frame batching |
-| `types/wlr_pointer_warp_v1.c` | `types/wlr_pointer_warp_v1.blood` | pending |
+| `types/wlr_pointer_warp_v1.c` | `types/wlr_pointer_warp_v1.blood` | converted: warp request records with fixed-point conversion, inert-pointer drop |
 | `types/wlr_presentation_time.c` | `types/wlr_presentation_time.blood` | converted: feedback pending->current sync on commit, sampled/queued-on-output, presented matching by commit_seq, discarded paths |
 | `types/wlr_primary_selection.c` | `types/wlr_primary_selection.blood` | converted: primary source + per-seat primary selection with serial validation |
 | `types/wlr_primary_selection_v1.c` | `types/wlr_primary_selection_v1.blood` | converted (sub-agent): device-per-seat offers/selection on core primary selection |
@@ -171,7 +171,7 @@ glue modules are marked `extra`.
 | `types/wlr_relative_pointer_v1.c` | `types/wlr_relative_pointer_v1.blood` | converted: per-pointer relative objects, pointer destroy cleanup, wl_fixed motion forwarding |
 | `types/wlr_screencopy_v1.c` | `types/wlr_screencopy_v1.blood` | converted (sub-agent): capture frames, damage tracking, shm copy path, ready/failed flow |
 | `types/wlr_security_context_v1.c` | `types/wlr_security_context_v1.blood` | converted (sub-agent): listener fd validation records, set-once fields, commit/nested errors |
-| `types/wlr_server_decoration.c` | `types/wlr_server_decoration.blood` | pending |
+| `types/wlr_server_decoration.c` | `types/wlr_server_decoration.blood` | converted: default mode broadcast, per-surface mode request/change-only |
 | `types/wlr_session_lock_v1.c` | `types/wlr_session_lock_v1.blood` | converted (sub-agent): lock lifecycle and ordering errors, locked surfaces, ack serials |
 | `types/wlr_shm.c` | `types/wlr_shm.blood` | converted (sub-agent): shm pools/buffers with format/stride/fd validation, resize, release records |
 | `types/wlr_single_pixel_buffer_v1.c` | `types/wlr_single_pixel_buffer_v1.blood` | converted (core): 1x1 ARGB buffer create/try_from; manager global binding pending protocol layer |
@@ -179,7 +179,7 @@ glue modules are marked `extra`.
 | `types/wlr_switch.c` | `types/wlr_switch.blood` | converted (sub-agent): switch device toggle records |
 | `types/wlr_tablet_pad.c` | `types/wlr_tablet_pad.blood` | converted (sub-agent): pad/group device state |
 | `types/wlr_tablet_tool.c` | `types/wlr_tablet_tool.blood` | converted (sub-agent): tablet tool device state + axis/type records |
-| `types/wlr_tearing_control_v1.c` | `types/wlr_tearing_control_v1.blood` | pending |
+| `types/wlr_tearing_control_v1.c` | `types/wlr_tearing_control_v1.blood` | converted: synced hint state, duplicate rejection, commit change events |
 | `types/wlr_text_input_v3.c` | `types/wlr_text_input_v3.blood` | converted (sub-agent): pending/current text input state, event queues, feature bits |
 | `types/wlr_touch.c` | `types/wlr_touch.blood` | converted (sub-agent): touch device points, down/up/motion/cancel records |
 | `types/wlr_transient_seat_v1.c` | `types/wlr_transient_seat_v1.blood` | converted (sub-agent): transient seat create/ready/deny/destroy lifecycle |
@@ -187,16 +187,16 @@ glue modules are marked `extra`.
 | `types/wlr_virtual_keyboard_v1.c` | `types/wlr_virtual_keyboard_v1.blood` | converted (core): keymap gating/validation, key+modifier forwarding (keysym translation pending seat/xkbcommon layer) |
 | `types/wlr_virtual_pointer_v1.c` | `types/wlr_virtual_pointer_v1.blood` | converted (sub-agent): virtual pointer motion/button/axis records, frame flush, errors |
 | `types/wlr_xcursor_manager.c` | `types/wlr_xcursor_manager.blood` | pending |
-| `types/wlr_xdg_activation_v1.c` | `types/wlr_xdg_activation_v1.blood` | pending |
+| `types/wlr_xdg_activation_v1.c` | `types/wlr_xdg_activation_v1.blood` | converted: token pool with deadlines, serial/focus validation, activate consumption |
 | `types/wlr_xdg_decoration_v1.c` | `types/wlr_xdg_decoration_v1.blood` | converted: requested/scheduled/pending modes with configure-list ack pruning |
 | `types/wlr_xdg_dialog_v1.c` | `types/wlr_xdg_dialog_v1.blood` | pending |
 | `types/wlr_xdg_foreign_registry.c` | `types/wlr_xdg_foreign_registry.blood` | pending |
 | `types/wlr_xdg_foreign_v1.c` | `types/wlr_xdg_foreign_v1.blood` | pending |
 | `types/wlr_xdg_foreign_v2.c` | `types/wlr_xdg_foreign_v2.blood` | pending |
 | `types/wlr_xdg_output_v1.c` | `types/wlr_xdg_output_v1.blood` | pending |
-| `types/wlr_xdg_system_bell_v1.c` | `types/wlr_xdg_system_bell_v1.blood` | pending |
-| `types/wlr_xdg_toplevel_icon_v1.c` | `types/wlr_xdg_toplevel_icon_v1.blood` | pending |
-| `types/wlr_xdg_toplevel_tag_v1.c` | `types/wlr_xdg_toplevel_tag_v1.blood` | pending |
+| `types/wlr_xdg_system_bell_v1.c` | `types/wlr_xdg_system_bell_v1.blood` | converted: bell ring event records |
+| `types/wlr_xdg_toplevel_icon_v1.c` | `types/wlr_xdg_toplevel_icon_v1.blood` | converted: icon buffer validation (shm+square), immutability, refcounted destroy |
+| `types/wlr_xdg_toplevel_tag_v1.c` | `types/wlr_xdg_toplevel_tag_v1.blood` | converted: per-toplevel tag/description state |
 | `types/xdg_shell/wlr_xdg_popup.c` | `types/xdg_shell/wlr_xdg_popup.blood` | converted (sub-agent): popup state, positioner geometry, grab records, reposition |
 | `types/xdg_shell/wlr_xdg_positioner.c` | `types/xdg_shell/wlr_xdg_positioner.blood` | converted (sub-agent): validated setters, anchor/gravity geometry, flip/slide/resize unconstrain |
 | `types/xdg_shell/wlr_xdg_shell.c` | `types/xdg_shell/wlr_xdg_shell.blood` | pending |

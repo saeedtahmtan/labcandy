@@ -1,0 +1,202 @@
+/// Converted from wlroots `types/wlr_idle_notify_v1.c`
+/// (ext-idle-notify-v1 v2): per-seat idle notifications.
+/// Each notification has a timeout; when the timer expires
+/// it becomes idle (idled event), on activity it resumes.
+/// Zero timeout notifications have no timer and are idle
+/// immediately. Inhibited notifier: obeying notifications
+/// are forced resumed with their timer cleared; non-obeying
+/// ones are unaffected (and activity handling skips obeying
+/// notifications while inhibited).
+/// Adaptations: wl_event_source timers -> explicit deadline
+/// records (deadline_ms, -1 = no timer armed) driven by the
+/// caller-supplied clock `now_ms` (tick()); seat pointer ->
+/// u64 id; idled/resumed sends -> IdleEvent records appended
+/// to the notifier; seat destroy destroys its notifications.
+/// Inhibitor integration seam: the compositor calls
+/// set_inhibited (e.g. from
+/// wlood.types.wlr_idle_inhibit_v1.is_inhibited).
+namespace wlood.types.wlr_idle_notify_v1
+
+pub const VERSION: u32 = 2
+
+/// ext_idle_notification_v1 send (idled when idle=true).
+@derive(Copy)
+pub struct IdleEvent {
+    pub seat_id: u64,
+    pub idle: bool,
+}
+
+@derive(Copy)
+pub struct Notification {
+    pub seat_id: u64,
+    pub timeout_ms: u64,
+    pub obey_inhibitors: bool,
+    pub idle: bool,
+    pub has_timer: bool,
+    pub deadline_ms: i64,
+    pub inert: bool,
+}
+
+pub struct IdleNotifier {
+    pub inhibited: bool,
+    pub notifications: Vec<Notification>,
+    pub events: Vec<IdleEvent>,
+}
+
+pub fn new_notifier() -> IdleNotifier {
+    IdleNotifier { inhibited: false, notifications: std.Vec.new(), events: std.Vec.new() }
+}
+
+/// notification_set_idle: emits only on change.
+fn set_idle(mut n: IdleNotifier, idx: u64, idle: bool) {
+    if n.notifications[idx].idle == idle {
+        return
+    }
+    n.notifications[idx].idle = idle
+    n.events.push(IdleEvent { seat_id: n.notifications[idx].seat_id, idle })
+}
+
+/// notification_reset_timer at clock `now_ms`.
+fn reset_timer(mut n: IdleNotifier, idx: u64, now_ms: i64) {
+    if n.inhibited && n.notifications[idx].obey_inhibitors {
+        set_idle(mut n, idx, false)
+        n.notifications[idx].deadline_ms = -1
+        return
+    }
+    if n.notifications[idx].has_timer {
+        n.notifications[idx].deadline_ms = now_ms + n.notifications[idx].timeout_ms.to_i64()
+    } else {
+        set_idle(mut n, idx, true)
+    }
+}
+
+/// construct_idle_notification. seat_valid=false models an
+/// inert seat_client resource: nothing is created (C leaves
+/// the protocol resource inert), returns -1.
+pub fn create_notification(mut n: IdleNotifier, seat_id: u64, timeout_ms: u64, obey_inhibitors: bool, seat_valid: bool, now_ms: i64) -> i64 {
+    if !seat_valid {
+        return -1
+    }
+    let at = n.notifications.len()
+    n.notifications.push(Notification {
+        seat_id, timeout_ms, obey_inhibitors, idle: false,
+        has_timer: timeout_ms > 0, deadline_ms: -1, inert: false,
+    })
+    reset_timer(mut n, at, now_ms)
+    at.to_i64()
+}
+
+/// get_idle_notification (obey=true) /
+/// get_input_idle_notification (obey=false) in C.
+pub fn create_idle_notification(mut n: IdleNotifier, seat_id: u64, timeout_ms: u64, seat_valid: bool, now_ms: i64) -> i64 {
+    create_notification(mut n, seat_id, timeout_ms, true, seat_valid, now_ms)
+}
+
+pub fn create_input_idle_notification(mut n: IdleNotifier, seat_id: u64, timeout_ms: u64, seat_valid: bool, now_ms: i64) -> i64 {
+    create_notification(mut n, seat_id, timeout_ms, false, seat_valid, now_ms)
+}
+
+pub fn destroy_notification(mut n: IdleNotifier, idx: u64) {
+    n.notifications[idx].inert = true
+    n.notifications[idx].deadline_ms = -1
+}
+
+/// notification_handle_seat_destroy.
+pub fn seat_destroyed(mut n: IdleNotifier, seat_id: u64) {
+    let i = 0u64
+    while i < n.notifications.len() {
+        if n.notifications[i].seat_id == seat_id {
+            n.notifications[i].inert = true
+            n.notifications[i].deadline_ms = -1
+        }
+        i = i + 1
+    }
+}
+
+/// wlr_idle_notifier_v1_set_inhibited: no-op when unchanged;
+/// otherwise reset timers of obeying notifications.
+pub fn set_inhibited(mut n: IdleNotifier, inhibited: bool, now_ms: i64) {
+    if n.inhibited == inhibited {
+        return
+    }
+    n.inhibited = inhibited
+    let i = 0u64
+    while i < n.notifications.len() {
+        if !n.notifications[i].inert && n.notifications[i].obey_inhibitors {
+            reset_timer(mut n, i, now_ms)
+        }
+        i = i + 1
+    }
+}
+
+/// wlr_idle_notifier_v1_notify_activity: per matching-seat
+/// notification, unless inhibited+obeying: resumed, timer reset.
+pub fn notify_activity(mut n: IdleNotifier, seat_id: u64, now_ms: i64) {
+    let i = 0u64
+    while i < n.notifications.len() {
+        if !n.notifications[i].inert && n.notifications[i].seat_id == seat_id && !(n.inhibited && n.notifications[i].obey_inhibitors) {
+            set_idle(mut n, i, false)
+            reset_timer(mut n, i, now_ms)
+        }
+        i = i + 1
+    }
+}
+
+/// Timer expiry driver (stands in for wl_event_loop timers):
+/// notifications whose deadline has passed become idle.
+pub fn tick(mut n: IdleNotifier, now_ms: i64) {
+    let i = 0u64
+    while i < n.notifications.len() {
+        if !n.notifications[i].inert && n.notifications[i].deadline_ms >= 0 && now_ms >= n.notifications[i].deadline_ms {
+            n.notifications[i].deadline_ms = -1
+            set_idle(mut n, i, true)
+        }
+        i = i + 1
+    }
+}
+
+pub fn is_idle(n: IdleNotifier, idx: u64) -> bool {
+    n.notifications[idx].idle
+}
+
+test "idle notify: timeout expiry, activity resume, inhibitor gating" {
+    let n = new_notifier()
+    // inert seat creates nothing
+    assert create_idle_notification(mut n, 5, 1000, false, 0) == -1
+    let a = create_idle_notification(mut n, 5, 1000, true, 0).to_u64()
+    let b = create_input_idle_notification(mut n, 5, 500, true, 0).to_u64()
+    assert n.notifications[a].deadline_ms == 1000
+    assert n.notifications[b].deadline_ms == 500
+    tick(mut n, 499)
+    assert !is_idle(n, a) && !is_idle(n, b)
+    tick(mut n, 500)
+    assert is_idle(n, b) && !is_idle(n, a)
+    tick(mut n, 1000)
+    assert is_idle(n, a)
+    assert n.events.len() == 2
+    // activity on seat 5 resumes both and re-arms
+    notify_activity(mut n, 5, 2000)
+    assert !is_idle(n, a) && !is_idle(n, b)
+    assert n.notifications[a].deadline_ms == 3000 && n.notifications[b].deadline_ms == 2500
+    assert n.events.len() == 4
+    // inhibit: obeying (a) forced resumed + timer cleared;
+    // non-obeying (b) untouched by set_inhibited (C resets
+    // only obeying notifications), still idle from tick(3000)
+    tick(mut n, 3000)
+    assert is_idle(n, a)
+    set_inhibited(mut n, true, 4000)
+    assert !is_idle(n, a) && n.notifications[a].deadline_ms == -1
+    assert n.notifications[b].deadline_ms == -1 && is_idle(n, b)
+    // activity while inhibited: a skipped, b resumes/re-arms
+    notify_activity(mut n, 5, 5000)
+    assert n.notifications[a].deadline_ms == -1
+    assert n.notifications[b].deadline_ms == 5500
+    // uninhibit re-arms obeying timers from now
+    set_inhibited(mut n, false, 6000)
+    assert n.notifications[a].deadline_ms == 7000
+    // zero-timeout notification is idle immediately
+    let z = create_idle_notification(mut n, 9, 0, true, 6000).to_u64()
+    assert is_idle(n, z)
+    seat_destroyed(mut n, 5)
+    assert n.notifications[a].inert && n.notifications[b].inert
+}

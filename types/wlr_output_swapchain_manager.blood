@@ -1,0 +1,401 @@
+/// Converted from wlroots `types/wlr_output_swapchain_manager.c`:
+/// multi-output mode-setting helper. prepare() runs the test
+/// twice (explicit modifiers, then implicit): per output it
+/// reuses the output's current swapchain when compatible,
+/// else the manager's newly allocated one when compatible,
+/// else allocates a fresh swapchain (replacing/destroying
+/// the previous new one); zero resolution or a failed format
+/// pick fails the attempt; disabled outputs get no pending
+/// swapchain. Only after the backend test passes are the
+/// listed outputs marked test_success. get_swapchain is only
+/// valid after a successful prepare for included outputs.
+/// apply() (after a successful backend commit) swaps each
+/// tested output whose pending swapchain differs from its
+/// current one, destroying the old and clearing the new slot
+/// and test_success; reused pending swapchains are skipped
+/// (test_success left set, as in C). finish() destroys all
+/// pending new swapchains.
+/// Adaptations: backend/allocator/driver test -> caller
+/// booleans (test_with_modifiers / test_without_modifiers);
+/// output_pick_format -> caller-picked DrmFormat (pick_ok)
+/// per Desired record; wlr_swapchain acquire/set_buffer ->
+/// the preparation decision records only (actual buffers
+/// live in wlood.render.swapchain / output state); implicit
+/// modifier collapse reuses
+/// wlood.types.output.swapchain.modifier_less_format;
+/// outputs are u64 ids in Desired records, with old-swapchain
+/// compatibility facts carried on the record. apply takes
+/// the real Output structs by mut Vec to perform the swap.
+namespace wlood.types.wlr_output_swapchain_manager
+
+/// pending_swapchain kinds
+pub const PENDING_NONE: i64 = 0
+pub const PENDING_OLD: i64 = 1
+pub const PENDING_NEW: i64 = 2
+
+pub struct Desired {
+    pub output_id: u64,
+    pub enabled: bool,
+    pub width: i64,
+    pub height: i64,
+    pub pick_ok: bool,
+    pub format: wlood.render.drm_format_set.DrmFormat,
+    pub old_has: bool,
+    pub old_width: i64,
+    pub old_height: i64,
+    pub old_format: wlood.render.drm_format_set.DrmFormat,
+}
+
+pub struct ManagerOutput {
+    pub output_id: u64,
+    pub has_new: bool,
+    pub new_swapchain: wlood.render.swapchain.Swapchain,
+    pub test_success: bool,
+    pub pending_kind: i64,
+    pub pending_width: i64,
+    pub pending_height: i64,
+}
+
+pub struct SwapchainManager {
+    pub backend_id: u64,
+    pub outputs: Vec<ManagerOutput>,
+}
+
+/// get_swapchain result (NULL in C = has_pending=false, i.e.
+/// disabled output); for PENDING_NEW the swapchain itself is
+/// in outputs[idx].new_swapchain.
+@derive(Copy)
+pub struct PendingInfo {
+    pub ok: bool,
+    pub has_pending: bool,
+    pub is_new: bool,
+    pub width: i64,
+    pub height: i64,
+}
+
+@derive(Copy)
+pub struct ApplyRecord {
+    pub output_id: u64,
+    pub swapped: bool,
+}
+
+fn empty_swapchain() -> wlood.render.swapchain.Swapchain {
+    wlood.render.swapchain.create(0, 0, wlood.render.drm_format_set.format_init(0))
+}
+
+/// wlr_output_swapchain_manager_init.
+pub fn init_manager(backend_id: u64) -> SwapchainManager {
+    SwapchainManager { backend_id, outputs: std.Vec.new() }
+}
+
+fn find(mgr: SwapchainManager, output_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.outputs.len() {
+        if mgr.outputs[i].output_id == output_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn get_or_add(mut mgr: SwapchainManager, output_id: u64) -> u64 {
+    let idx = find(mgr, output_id)
+    if idx >= 0 {
+        return idx.to_u64()
+    }
+    let at = mgr.outputs.len()
+    mgr.outputs.push(ManagerOutput {
+        output_id, has_new: false, new_swapchain: empty_swapchain(),
+        test_success: false, pending_kind: PENDING_NONE, pending_width: 0, pending_height: 0,
+    })
+    at
+}
+
+/// swapchain_is_compatible.
+fn format_matches(w: i64, h: i64, f: wlood.render.drm_format_set.DrmFormat, sw: i64, sh: i64, sf: wlood.render.drm_format_set.DrmFormat) -> bool {
+    if w != sw || h != sh {
+        return false
+    }
+    if f.format != sf.format || f.modifiers.len() != sf.modifiers.len() {
+        return false
+    }
+    let i = 0u64
+    while i < f.modifiers.len() {
+        if f.modifiers[i] != sf.modifiers[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// manager_output_get_swapchain decision: reuse old, reuse
+/// new, or allocate fresh (destroying the previous new one).
+/// Returns pending kind, or -1 (allocation cannot fail here;
+/// kept for parity with the C NULL return).
+fn resolve_swapchain(mut mgr: SwapchainManager, midx: u64, d: Desired, fmt: wlood.render.drm_format_set.DrmFormat) -> i64 needs { std.os.Libc } {
+    if d.old_has && format_matches(d.width, d.height, fmt, d.old_width, d.old_height, d.old_format) {
+        return PENDING_OLD
+    }
+    if mgr.outputs[midx].has_new {
+        let ns = mgr.outputs[midx].new_swapchain
+        if format_matches(d.width, d.height, fmt, ns.width, ns.height, ns.format) {
+            return PENDING_NEW
+        }
+    }
+    if mgr.outputs[midx].has_new {
+        wlood.render.swapchain.destroy(mut mgr.outputs[midx].new_swapchain)
+    }
+    mgr.outputs[midx].new_swapchain = wlood.render.swapchain.create(d.width, d.height, fmt)
+    mgr.outputs[midx].has_new = true
+    PENDING_NEW
+}
+
+/// manager_output_prepare for one Desired. Acquire of a
+/// buffer from the swapchain is represented by success here
+/// (the backend test booleans model C's test commit).
+fn prepare_one(mut mgr: SwapchainManager, midx: u64, d: Desired, explicit_modifiers: bool) -> bool needs { std.os.Libc } {
+    if !d.enabled {
+        mgr.outputs[midx].pending_kind = PENDING_NONE
+        mgr.outputs[midx].pending_width = 0
+        mgr.outputs[midx].pending_height = 0
+        return true
+    }
+    if d.width == 0 || d.height == 0 {
+        return false
+    }
+    if !d.pick_ok {
+        return false
+    }
+    let fmt = d.format
+    if !explicit_modifiers {
+        let lin = fmt_is_only_linear(fmt)
+        if !lin {
+            // implicit collapse: INVALID-only, else fail
+            let (ok, collapsed) = wlood.types.output.swapchain.modifier_less_format(fmt)
+            if !ok {
+                return false
+            }
+            return finish_prepare(mut mgr, midx, d, collapsed)
+        }
+    }
+    finish_prepare(mut mgr, midx, d, fmt)
+}
+
+fn fmt_is_only_linear(f: wlood.render.drm_format_set.DrmFormat) -> bool {
+    f.modifiers.len() == 1 && f.modifiers[0] == wlood.render.wlr_renderer.FORMAT_MOD_LINEAR
+}
+
+fn finish_prepare(mut mgr: SwapchainManager, midx: u64, d: Desired, fmt: wlood.render.drm_format_set.DrmFormat) -> bool needs { std.os.Libc } {
+    let kind = resolve_swapchain(mut mgr, midx, d, fmt)
+    if kind < 0 {
+        return false
+    }
+    mgr.outputs[midx].pending_kind = kind
+    mgr.outputs[midx].pending_width = d.width
+    mgr.outputs[midx].pending_height = d.height
+    true
+}
+
+/// manager_test: resets test_success for all outputs, prepares
+/// each, then the backend test decides (test_ok stands in).
+priv fn manager_test(mut mgr: SwapchainManager, desired: Vec<Desired>, explicit_modifiers: bool, test_ok: bool) -> bool needs { std.os.Libc } {
+    let i = 0u64
+    while i < mgr.outputs.len() {
+        mgr.outputs[i].test_success = false
+        i = i + 1
+    }
+    let j = 0u64
+    while j < desired.len() {
+        let midx = get_or_add(mut mgr, desired[j].output_id)
+        if !prepare_one(mut mgr, midx, desired[j], explicit_modifiers) {
+            return false
+        }
+        j = j + 1
+    }
+    if !test_ok {
+        return false
+    }
+    let k = 0u64
+    while k < desired.len() {
+        let idx = find(mgr, desired[k].output_id)
+        if idx >= 0 {
+            mgr.outputs[idx.to_u64()].test_success = true
+        }
+        k = k + 1
+    }
+    true
+}
+
+/// wlr_output_swapchain_manager_prepare: explicit-modifier
+/// test, then implicit-modifier test on failure.
+pub fn prepare(mut mgr: SwapchainManager, desired: Vec<Desired>, test_with_modifiers: bool, test_without_modifiers: bool) -> bool needs { std.os.Libc } {
+    let copy: Vec<Desired> = std.Vec.new()
+    for d in desired.view_of() {
+        copy.push(desired_copy(d))
+    }
+    if manager_test(mut mgr, copy, true, test_with_modifiers) {
+        return true
+    }
+    manager_test(mut mgr, copy, false, test_without_modifiers)
+}
+
+fn desired_copy(d: Desired) -> Desired {
+    Desired {
+        output_id: d.output_id, enabled: d.enabled, width: d.width, height: d.height,
+        pick_ok: d.pick_ok,
+        format: wlood.render.drm_format_set.format_copy(d.format),
+        old_has: d.old_has, old_width: d.old_width, old_height: d.old_height,
+        old_format: wlood.render.drm_format_set.format_copy(d.old_format),
+    }
+}
+
+/// wlr_output_swapchain_manager_get_swapchain: only valid
+/// after successful prepare (ok=false otherwise, unlike the
+/// C assert). Disabled output -> ok with has_pending=false.
+pub fn get_swapchain(mgr: SwapchainManager, output_id: u64) -> PendingInfo {
+    let blank = PendingInfo { ok: false, has_pending: false, is_new: false, width: 0, height: 0 }
+    let idx = find(mgr, output_id)
+    if idx < 0 {
+        return blank
+    }
+    let mo = mgr.outputs[idx.to_u64()]
+    if !mo.test_success {
+        return blank
+    }
+    PendingInfo {
+        ok: true,
+        has_pending: mo.pending_kind != PENDING_NONE,
+        is_new: mo.pending_kind == PENDING_NEW,
+        width: mo.pending_width,
+        height: mo.pending_height,
+    }
+}
+
+/// wlr_output_swapchain_manager_apply for one output (the
+/// Output struct has no numeric id, so the caller joins
+/// manager entries to outputs by id). No-op (false) when the
+/// entry was not test_success or its pending swapchain is the
+/// output's current one (pending old / none) - test_success
+/// is then left set, as in C. On swap: old swapchain
+/// destroyed, new swapchain moved in, slot cleared.
+pub fn apply_one(mut mgr: SwapchainManager, output_id: u64, mut o: wlood.types.output.output.Output) -> bool needs { std.os.Libc } {
+    let idx = find(mgr, output_id)
+    if idx < 0 {
+        return false
+    }
+    let u = idx.to_u64()
+    if !mgr.outputs[u].test_success || mgr.outputs[u].pending_kind != PENDING_NEW || !mgr.outputs[u].has_new {
+        return false
+    }
+    if o.has_swapchain {
+        wlood.render.swapchain.destroy(mut o.swapchain)
+    }
+    o.swapchain = mgr.outputs[u].new_swapchain
+    o.has_swapchain = true
+    mgr.outputs[u].new_swapchain = empty_swapchain()
+    mgr.outputs[u].has_new = false
+    mgr.outputs[u].test_success = false
+    true
+}
+
+/// Apply over parallel (outputs, output_ids) lists; returns a
+/// per-output record of whether its swapchain was swapped.
+pub fn apply_all(mut mgr: SwapchainManager, mut outputs: Vec<wlood.types.output.output.Output>, output_ids: Vec<u64>) -> Vec<ApplyRecord> needs { std.os.Libc } {
+    let records: Vec<ApplyRecord> = std.Vec.new()
+    let i = 0u64
+    while i < outputs.len() {
+        let swapped = apply_one(mut mgr, output_ids[i], mut outputs[i])
+        records.push(ApplyRecord { output_id: output_ids[i], swapped })
+        i = i + 1
+    }
+    records
+}
+
+/// wlr_output_swapchain_manager_finish: destroy pending new
+/// swapchains and drop all manager outputs.
+pub fn finish(mut mgr: SwapchainManager) needs { std.os.Libc } {
+    let i = 0u64
+    while i < mgr.outputs.len() {
+        if mgr.outputs[i].has_new {
+            wlood.render.swapchain.destroy(mut mgr.outputs[i].new_swapchain)
+            mgr.outputs[i].has_new = false
+        }
+        i = i + 1
+    }
+    mgr.outputs = std.Vec.new()
+}
+
+fn fmt_with(f: u32, m1: u64, m2: u64, n: u64) -> wlood.render.drm_format_set.DrmFormat {
+    let out = wlood.render.drm_format_set.format_init(f)
+    if n >= 1 {
+        wlood.render.drm_format_set.format_add(mut out, m1)
+    }
+    if n >= 2 {
+        wlood.render.drm_format_set.format_add(mut out, m2)
+    }
+    out
+}
+
+priv fn desired(output_id: u64, enabled: bool, w: i64, h: i64, pick_ok: bool, fmt: wlood.render.drm_format_set.DrmFormat, old_has: bool, ow: i64, oh: i64, ofmt: wlood.render.drm_format_set.DrmFormat) -> Desired {
+    Desired {
+        output_id, enabled, width: w, height: h, pick_ok, format: wlood.render.drm_format_set.format_copy(fmt),
+        old_has, old_width: ow, old_height: oh, old_format: wlood.render.drm_format_set.format_copy(ofmt),
+    }
+}
+
+test "swapchain manager: reuse old, allocate new, implicit retry, apply/finish" {
+    provide { std.os.Libc } {
+        let mgr = init_manager(7)
+        let lin = wlood.render.wlr_renderer.FORMAT_MOD_LINEAR
+        let inv = wlood.render.wlr_renderer.FORMAT_MOD_INVALID
+        let xrgb = wlood.render.drm_fourcc.XRGB8888
+        let fmt_lin = fmt_with(xrgb, lin, inv, 1)
+        let fmt_both = fmt_with(xrgb, lin, inv, 2)
+        let fmt_none = fmt_with(xrgb, lin, inv, 0)
+        // zero resolution fails both attempts
+        let bad: Vec<Desired> = std.Vec.new()
+        bad.push(desired(1, true, 0, 600, true, fmt_both, false, 0, 0, fmt_none))
+        assert !prepare(mut mgr, bad, true, true)
+        // explicit test fails, implicit succeeds: format collapses to INVALID-only
+        let ds: Vec<Desired> = std.Vec.new()
+        ds.push(desired(2, true, 800, 600, true, fmt_both, false, 0, 0, fmt_none))
+        ds.push(desired(3, false, 800, 600, true, fmt_both, false, 0, 0, fmt_none))
+        assert prepare(mut mgr, ds, false, true)
+        let p2 = get_swapchain(mgr, 2)
+        assert p2.ok && p2.has_pending && p2.is_new && p2.width == 800
+        let p3 = get_swapchain(mgr, 3)
+        assert p3.ok && !p3.has_pending
+        let idx2 = find(mgr, 2).to_u64()
+        assert mgr.outputs[idx2].new_swapchain.format.modifiers.len() == 1
+        assert mgr.outputs[idx2].new_swapchain.format.modifiers[0] == inv
+        // apply moves the new swapchain into the output
+        let o = wlood.types.output.output.new_output("DP-1")
+        assert apply_one(mut mgr, 2, mut o)
+        assert o.has_swapchain && o.swapchain.width == 800 && o.swapchain.height == 600
+        assert !mgr.outputs[idx2].has_new && !mgr.outputs[idx2].test_success
+        // second prepare reuses the manager's still-compatible new swapchain
+        let ds2: Vec<Desired> = std.Vec.new()
+        ds2.push(desired(4, true, 640, 480, true, fmt_lin, false, 0, 0, fmt_none))
+        assert prepare(mut mgr, ds2, true, false)
+        let idx4 = find(mgr, 4).to_u64()
+        assert mgr.outputs[idx4].new_swapchain.width == 640
+        assert prepare(mut mgr, ds2, true, false)
+        // implicit attempt inside prepare overwrites same-size new when mods differ
+        assert mgr.outputs[idx4].new_swapchain.format.modifiers.len() == 1
+        // old-compatible reuse: pending is the old swapchain, apply is a no-op
+        let ds3: Vec<Desired> = std.Vec.new()
+        ds3.push(desired(5, true, 800, 600, true, fmt_both, true, 800, 600, fmt_both))
+        assert prepare(mut mgr, ds3, true, false)
+        let p5 = get_swapchain(mgr, 5)
+        assert p5.ok && p5.has_pending && !p5.is_new
+        assert !mgr.outputs[find(mgr, 5).to_u64()].has_new
+        // pick failure fails
+        let ds4: Vec<Desired> = std.Vec.new()
+        ds4.push(desired(6, true, 800, 600, false, fmt_both, false, 0, 0, fmt_none))
+        assert !prepare(mut mgr, ds4, true, true)
+        finish(mut mgr)
+        assert mgr.outputs.len() == 0
+    }
+}
