@@ -256,7 +256,7 @@ fn global_at(index: u64) -> (u32, [u8], u32) {
         7 => (7, b"wl_data_device_manager", 4),
         8 => (8, b"zwp_linux_dmabuf_v1", 6),
         9 => (9, b"wl_drm", 2),
-        _ => (10, b"zxdg_decoration_manager_v1", 1),
+        _ => (10, b"zxdg_decoration_manager_v1", 2),
     }
 }
 
@@ -952,14 +952,22 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             put_back(mut c, h.object, Obj.Drm { fd })
         }
         Obj.DecoManager => {
-            if h.opcode == 0 { // get_toplevel_decoration: new id, toplevel
-                let id = wlood.wire.read_u32(mut r)?
-                let toplevel = wlood.wire.read_u32(mut r)?
-                push_object(mut c, id, Obj.ToplevelDeco { toplevel, mode: 1 })
-                // Always answer server-side (1): we draw all decorations.
-                let at = emit_begin(mut c, id, 0) // configure(mode)
-                wlood.wire.put_u32(mut c.out, 1)
-                emit_end(mut c, at, id, 0)
+            match h.opcode {
+                0 => { // destroy
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                1 => { // get_toplevel_decoration: new id, toplevel
+                    let id = wlood.wire.read_u32(mut r)?
+                    let toplevel = wlood.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.ToplevelDeco { toplevel, mode: 2 })
+                    // Always answer server-side (2): we draw all decorations.
+                    let at = emit_begin(mut c, id, 0) // configure(mode)
+                    wlood.wire.put_u32(mut c.out, 2)
+                    emit_end(mut c, at, id, 0)
+                }
+                _ => {},
             }
             put_back(mut c, h.object, Obj.DecoManager)
         }
@@ -973,9 +981,19 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 1 => { // set_mode: reply server-side regardless of request
                     let _want = wlood.wire.read_u32(mut r) ?? 0
                     let at = emit_begin(mut c, h.object, 0) // configure(mode)
-                    wlood.wire.put_u32(mut c.out, 1)
+                    wlood.wire.put_u32(mut c.out, 2)
                     emit_end(mut c, at, h.object, 0)
-                    put_back(mut c, h.object, Obj.ToplevelDeco { toplevel, mode: 1 })
+                    // The protocol also expects a fresh xdg_surface
+                    // configure so the client redraws its content area.
+                    for entry in c.entries {
+                        if entry.obj is .XdgSurface { surface, toplevel: xt } {
+                            if xt == toplevel {
+                                let (w, h) = surface_size(c, surface)
+                                send_configure(mut c, toplevel, entry.id, w, h)
+                            }
+                        }
+                    }
+                    put_back(mut c, h.object, Obj.ToplevelDeco { toplevel, mode: 2 })
                 }
                 _ => {
                     put_back(mut c, h.object, Obj.ToplevelDeco { toplevel, mode })

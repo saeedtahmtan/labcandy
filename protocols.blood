@@ -45,7 +45,7 @@ pub fn all() -> Vec<Status> {
     list.push(Status { name: "xdg_output_v1", done: false, note: "per-output logical geometry not advertised; single virtual wl_output only" })
     list.push(Status { name: "zxdg_output_manager_v1", done: false, note: "xdg-output manager global not advertised; see xdg_output_v1" })
     list.push(Status { name: "zwlr_layer_shell_v1", done: false, note: "layer surfaces, anchors and exclusive zones not implemented; not advertised" })
-    list.push(Status { name: "xdg_decoration_v1", done: true, note: "v1: always server-side mode (our SSD); clients must not draw own frames" })
+    list.push(Status { name: "xdg_decoration_v1", done: true, note: "v2: always server-side mode (2) from our SSD; clients must not draw own frames" })
     list.push(Status { name: "wp_fractional_scale_v1", done: false, note: "fractional per-surface scale not implemented; not advertised" })
     list.push(Status { name: "wp_tearing_control_v1", done: false, note: "tearing hint negotiation not implemented; not advertised" })
     list.push(Status { name: "wl_fixes", done: false, note: "object-id fixup registry not implemented; not advertised" })
