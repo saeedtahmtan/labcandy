@@ -107,7 +107,7 @@ glue modules are marked `extra`.
 | `types/output/cursor.c` | `types/output/cursor.blood` | pending |
 | `types/output/output.c` | `types/output/output.blood` | converted (core): modes/custom mode, enabled/scale/transform, commit_seq, frame scheduling flags (protocol emission pending wire layer) |
 | `types/output/render.c` | `types/output/render.blood` | pending |
-| `types/output/state.c` | `types/output/state.blood` | pending |
+| `types/output/state.c` | `types/output/state.blood` | converted: OutputState fields/setters (committed bitflags), buffer lock lifecycle, pending resolution/enabled (syncobj/color-transform tracked as ids until their files) |
 | `types/output/swapchain.c` | `types/output/swapchain.blood` | pending |
 | `types/scene/drag_icon.c` | `types/scene/drag_icon.blood` | pending |
 | `types/scene/layer_shell_v1.c` | `types/scene/layer_shell_v1.blood` | pending |
@@ -164,7 +164,7 @@ glue modules are marked `extra`.
 | `types/wlr_pointer_constraints_v1.c` | `types/wlr_pointer_constraints_v1.blood` | pending |
 | `types/wlr_pointer_gestures_v1.c` | `types/wlr_pointer_gestures_v1.blood` | pending |
 | `types/wlr_pointer_warp_v1.c` | `types/wlr_pointer_warp_v1.blood` | pending |
-| `types/wlr_presentation_time.c` | `types/wlr_presentation_time.blood` | pending |
+| `types/wlr_presentation_time.c` | `types/wlr_presentation_time.blood` | converted: feedback pending->current sync on commit, sampled/queued-on-output, presented matching by commit_seq, discarded paths |
 | `types/wlr_primary_selection.c` | `types/wlr_primary_selection.blood` | pending |
 | `types/wlr_primary_selection_v1.c` | `types/wlr_primary_selection_v1.blood` | pending |
 | `types/wlr_region.c` | `types/wlr_region.blood` | pending |

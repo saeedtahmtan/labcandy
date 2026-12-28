@@ -1,0 +1,216 @@
+/// Converted from wlroots `types/wlr_presentation_time.c`:
+/// presentation feedback objects synced with surface commits
+/// (pending -> current on commit, previous current discarded),
+/// sampled when textured/scanned-out on an output, presented
+/// events matched by output commit_seq, discarded otherwise.
+/// Wire emission (wp_presentation_feedback) lands with the
+/// protocol layer; events are recorded here for it to send.
+namespace wlood.types.wlr_presentation_time
+
+pub const KIND_VSYNC: u32 = 1 << 0
+pub const KIND_HARDWARE_COMPLETION: u32 = 1 << 1
+pub const KIND_ZERO_COPY: u32 = 1 << 2
+
+pub struct PresentedEvent {
+    pub feedback_id: u64,
+    pub client_id: u64,
+    pub output_name: str,
+    pub tv_sec: u64,
+    pub tv_nsec: u32,
+    pub refresh: u32,
+    pub seq: u64,
+    pub flags: u32,
+}
+
+pub struct Feedback {
+    pub resources: Vec<u64>,
+    pub output_name: str,
+    pub zero_copy: bool,
+    pub output_committed: bool,
+    pub output_commit_seq: u64,
+    pub destroyed: bool,
+}
+
+pub struct SurfacePresentation {
+    pub surface_id: u64,
+    pub pending: i64,
+    pub current: i64,
+}
+
+pub struct PresentationManager {
+    pub feedbacks: Vec<Feedback>,
+    pub surfaces: Vec<SurfacePresentation>,
+    pub presented_events: Vec<PresentedEvent>,
+    pub discarded: Vec<u64>,
+}
+
+pub fn new_manager() -> PresentationManager {
+    PresentationManager { feedbacks: std.Vec.new(), surfaces: std.Vec.new(), presented_events: std.Vec.new(), discarded: std.Vec.new() }
+}
+
+fn find_surface(mgr: PresentationManager, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.surfaces.len() {
+        if mgr.surfaces[i].surface_id == surface_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn ensure_surface(mut mgr: PresentationManager, surface_id: u64) -> u64 {
+    let idx = find_surface(mgr, surface_id)
+    if idx >= 0 {
+        return idx.to_u64()
+    }
+    let at = mgr.surfaces.len()
+    mgr.surfaces.push(SurfacePresentation { surface_id, pending: -1, current: -1 })
+    at
+}
+
+fn new_feedback(mut mgr: PresentationManager) -> u64 {
+    let at = mgr.feedbacks.len()
+    mgr.feedbacks.push(Feedback {
+        resources: std.Vec.new(), output_name: "".clone(),
+        zero_copy: false, output_committed: false, output_commit_seq: 0, destroyed: false,
+    })
+    at
+}
+
+/// presentation_handle_feedback: add a client resource to the
+/// surface's pending feedback (created on first use).
+pub fn create_feedback(mut mgr: PresentationManager, surface_id: u64, client_id: u64) -> u64 {
+    let si = ensure_surface(mut mgr, surface_id)
+    let pending = mgr.surfaces[si].pending
+    let fb = if pending < 0 {
+        let f = new_feedback(mut mgr)
+        mgr.surfaces[si].pending = f.to_i64()
+        f
+    } else {
+        pending.to_u64()
+    }
+    mgr.feedbacks[fb].resources.push(client_id)
+    fb
+}
+
+fn destroy_feedback(mut mgr: PresentationManager, fb: u64) {
+    if mgr.feedbacks[fb].destroyed {
+        return
+    }
+    mgr.feedbacks[fb].destroyed = true
+    mgr.discarded.push(fb)
+}
+
+/// Synced move on surface commit: previous current feedback
+/// is discarded, pending becomes current.
+pub fn on_surface_commit(mut mgr: PresentationManager, surface_id: u64) {
+    let si = find_surface(mgr, surface_id)
+    if si < 0 {
+        return
+    }
+    let sidx = si.to_u64()
+    let old_current = mgr.surfaces[sidx].current
+    if old_current >= 0 {
+        destroy_feedback(mut mgr, old_current.to_u64())
+    }
+    mgr.surfaces[sidx].current = mgr.surfaces[sidx].pending
+    mgr.surfaces[sidx].pending = -1
+}
+
+/// wlr_presentation_surface_sampled: take current feedback.
+pub fn sampled(mut mgr: PresentationManager, surface_id: u64) -> i64 {
+    let si = find_surface(mgr, surface_id)
+    if si < 0 {
+        return -1
+    }
+    let cur = mgr.surfaces[si.to_u64()].current
+    mgr.surfaces[si.to_u64()].current = -1
+    cur
+}
+
+/// presentation_surface_queued_on_output (textured/scanned-out).
+pub fn queued_on_output(mut mgr: PresentationManager, surface_id: u64, output_name: str, zero_copy: bool) {
+    let fb = sampled(mut mgr, surface_id)
+    if fb < 0 {
+        return
+    }
+    let i = fb.to_u64()
+    mgr.feedbacks[i].output_name = output_name.clone()
+    mgr.feedbacks[i].zero_copy = zero_copy
+    mgr.feedbacks[i].output_committed = false
+}
+
+/// feedback_handle_output_commit.
+pub fn on_output_commit(mut mgr: PresentationManager, output_name: str, commit_seq: u64) {
+    let i = 0u64
+    while i < mgr.feedbacks.len() {
+        let f = mgr.feedbacks[i]
+        if !f.destroyed && f.output_name == output_name && !f.output_committed {
+            mgr.feedbacks[i].output_committed = true
+            mgr.feedbacks[i].output_commit_seq = commit_seq
+        }
+        i = i + 1
+    }
+}
+
+/// feedback_handle_output_present.
+pub fn on_output_present(mut mgr: PresentationManager, output_name: str, presented: bool, seq: u64, tv_sec: u64, tv_nsec: u32, refresh: u32, flags_in: u32) {
+    let i = 0u64
+    while i < mgr.feedbacks.len() {
+        let f = mgr.feedbacks[i]
+        if !f.destroyed && f.output_name.len() > 0 && f.output_name == output_name && f.output_committed && f.output_commit_seq == seq {
+            if presented {
+                let flags = if f.zero_copy { flags_in } else { flags_in & ~KIND_ZERO_COPY }
+                for client in f.resources.view_of() {
+                    mgr.presented_events.push(PresentedEvent {
+                        feedback_id: i, client_id: client, output_name: output_name.clone(),
+                        tv_sec, tv_nsec, refresh, seq, flags,
+                    })
+                }
+                mgr.feedbacks[i].destroyed = true
+            } else {
+                destroy_feedback(mut mgr, i)
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// feedback_handle_output_destroy.
+pub fn on_output_destroyed(mut mgr: PresentationManager, output_name: str) {
+    let i = 0u64
+    while i < mgr.feedbacks.len() {
+        if !mgr.feedbacks[i].destroyed && mgr.feedbacks[i].output_name == output_name {
+            destroy_feedback(mut mgr, i)
+        }
+        i = i + 1
+    }
+}
+
+test "presentation: feedback lifecycle commit/sample/present/discard" {
+    let mgr = new_manager()
+    let fb = create_feedback(mut mgr, 1, 100)
+    create_feedback(mut mgr, 1, 101)
+    // commit moves pending -> current
+    on_surface_commit(mut mgr, 1)
+    assert mgr.surfaces[0].current == fb.to_i64()
+    queued_on_output(mut mgr, 1, "HDMI-A-1", true)
+    on_output_commit(mut mgr, "HDMI-A-1", 7)
+    on_output_present(mut mgr, "HDMI-A-1", true, 7, 10, 500, 60000, KIND_ZERO_COPY | KIND_VSYNC)
+    assert mgr.presented_events.len() == 2
+    assert mgr.presented_events[0].flags & KIND_ZERO_COPY != 0
+    // second feedback discarded on output destroy before present
+    create_feedback(mut mgr, 1, 102)
+    on_surface_commit(mut mgr, 1)
+    queued_on_output(mut mgr, 1, "HDMI-A-1", false)
+    on_output_destroyed(mut mgr, "HDMI-A-1")
+    assert mgr.discarded.len() >= 1
+    // present with wrong seq does not fire
+    create_feedback(mut mgr, 1, 103)
+    on_surface_commit(mut mgr, 1)
+    queued_on_output(mut mgr, 1, "DP-1", false)
+    on_output_commit(mut mgr, "DP-1", 9)
+    on_output_present(mut mgr, "DP-1", true, 8, 1, 0, 60000, 0)
+    assert mgr.presented_events.len() == 2
+}

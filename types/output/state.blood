@@ -1,0 +1,202 @@
+/// Converted from wlroots `types/output/state.c`:
+/// wlr_output_state double-buffered fields and setters
+/// (committed bitflags, buffer lock/unlock ownership,
+/// finish semantics). Syncobj timelines and color transforms
+/// are recorded as ids/presence until their files port.
+namespace wlood.types.output.state
+
+pub const ST_BUFFER: u64 = 1 << 0
+pub const ST_DAMAGE: u64 = 1 << 1
+pub const ST_MODE: u64 = 1 << 2
+pub const ST_ENABLED: u64 = 1 << 3
+pub const ST_SCALE: u64 = 1 << 4
+pub const ST_TRANSFORM: u64 = 1 << 5
+pub const ST_ADAPTIVE_SYNC_ENABLED: u64 = 1 << 6
+pub const ST_RENDER_FORMAT: u64 = 1 << 7
+pub const ST_SUBPIXEL: u64 = 1 << 8
+pub const ST_LAYERS: u64 = 1 << 9
+pub const ST_WAIT_TIMELINE: u64 = 1 << 10
+pub const ST_SIGNAL_TIMELINE: u64 = 1 << 11
+pub const ST_COLOR_TRANSFORM: u64 = 1 << 12
+pub const ST_IMAGE_DESCRIPTION: u64 = 1 << 13
+pub const ST_COLOR_REPRESENTATION: u64 = 1 << 14
+pub const ST_BACKEND_OPTIONAL: u64 = 1 << 15
+
+pub const MODE_FIXED: i64 = 0
+pub const MODE_CUSTOM: i64 = 1
+
+pub struct OutputState {
+    pub committed: u64,
+    pub enabled: bool,
+    pub allow_reconfiguration: bool,
+    pub mode_type: i64,
+    pub mode: wlood.types.output.output.Mode,
+    pub custom_width: i64,
+    pub custom_height: i64,
+    pub custom_refresh: i64,
+    pub scale: f64,
+    pub transform: i64,
+    pub adaptive_sync_enabled: bool,
+    pub render_format: u32,
+    pub subpixel: i64,
+    pub has_buffer: bool,
+    pub buffer: wlood.types.buffer.buffer.Buffer,
+    pub damage: wlood.util.region.Region,
+    pub tearing_page_flip: bool,
+    pub wait_timeline_id: u64,
+    pub wait_point: u64,
+    pub signal_timeline_id: u64,
+    pub signal_point: u64,
+    pub has_color_transform: bool,
+}
+
+fn empty_buffer() -> wlood.types.buffer.buffer.Buffer {
+    wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.Shm, 0, 0, 0, 0, std.Vec.new())
+}
+
+/// wlr_output_state_init.
+pub fn init_state() -> OutputState {
+    OutputState {
+        committed: 0, enabled: false, allow_reconfiguration: false,
+        mode_type: MODE_FIXED,
+        mode: wlood.types.output.output.Mode { width: 0, height: 0, refresh_mhz: 0, picture_aspect: 0, preferred: false },
+        custom_width: 0, custom_height: 0, custom_refresh: 0,
+        scale: 1.0, transform: 0, adaptive_sync_enabled: false,
+        render_format: 0, subpixel: 0,
+        has_buffer: false, buffer: empty_buffer(),
+        damage: wlood.util.region.new_region(),
+        tearing_page_flip: false,
+        wait_timeline_id: 0, wait_point: 0, signal_timeline_id: 0, signal_point: 0,
+        has_color_transform: false,
+    }
+}
+
+/// wlr_output_state_finish: unlock buffer, clear damage.
+pub fn finish_state(mut st: OutputState) needs { std.os.Libc } {
+    if st.has_buffer {
+        let _f = wlood.types.buffer.buffer.unlock(mut st.buffer)
+        st.has_buffer = false
+        st.buffer = empty_buffer()
+    }
+    st.damage = wlood.util.region.new_region()
+}
+
+pub fn set_enabled(mut st: OutputState, enabled: bool) {
+    st.committed = st.committed | ST_ENABLED
+    st.enabled = enabled
+    st.allow_reconfiguration = true
+}
+
+pub fn set_mode(mut st: OutputState, mode: wlood.types.output.output.Mode) {
+    st.committed = st.committed | ST_MODE
+    st.mode_type = MODE_FIXED
+    st.mode = mode
+    st.allow_reconfiguration = true
+}
+
+pub fn set_custom_mode(mut st: OutputState, width: i64, height: i64, refresh: i64) {
+    st.committed = st.committed | ST_MODE
+    st.mode_type = MODE_CUSTOM
+    st.custom_width = width
+    st.custom_height = height
+    st.custom_refresh = refresh
+    st.allow_reconfiguration = true
+}
+
+pub fn set_scale(mut st: OutputState, scale: f64) {
+    st.committed = st.committed | ST_SCALE
+    st.scale = scale
+}
+
+pub fn set_transform(mut st: OutputState, transform: i64) {
+    st.committed = st.committed | ST_TRANSFORM
+    st.transform = transform
+}
+
+pub fn set_adaptive_sync(mut st: OutputState, enabled: bool) {
+    st.committed = st.committed | ST_ADAPTIVE_SYNC_ENABLED
+    st.adaptive_sync_enabled = enabled
+}
+
+pub fn set_render_format(mut st: OutputState, format: u32) {
+    st.committed = st.committed | ST_RENDER_FORMAT
+    st.render_format = format
+}
+
+pub fn set_subpixel(mut st: OutputState, subpixel: i64) {
+    st.committed = st.committed | ST_SUBPIXEL
+    st.subpixel = subpixel
+}
+
+/// wlr_output_state_set_buffer: lock new, unlock old.
+pub fn set_buffer(mut st: OutputState, buffer: wlood.types.buffer.buffer.Buffer) needs { std.os.Libc } {
+    st.committed = st.committed | ST_BUFFER
+    if st.has_buffer {
+        let _f = wlood.types.buffer.buffer.unlock(mut st.buffer)
+    }
+    // store a locked clone (C locks the caller's buffer)
+    let nb = wlood.types.wlr_compositor.clone_buffer(buffer)
+    wlood.types.buffer.buffer.lock(mut nb)
+    st.buffer = nb
+    st.has_buffer = true
+}
+
+pub fn set_damage(mut st: OutputState, move damage: wlood.util.region.Region) {
+    st.committed = st.committed | ST_DAMAGE
+    st.damage = damage
+}
+
+pub fn set_wait_timeline(mut st: OutputState, timeline_id: u64, point: u64) {
+    st.committed = st.committed | ST_WAIT_TIMELINE
+    st.wait_timeline_id = timeline_id
+    st.wait_point = point
+}
+
+pub fn set_signal_timeline(mut st: OutputState, timeline_id: u64, point: u64) {
+    st.committed = st.committed | ST_SIGNAL_TIMELINE
+    st.signal_timeline_id = timeline_id
+    st.signal_point = point
+}
+
+pub fn set_color_transform(mut st: OutputState, present: bool) {
+    st.committed = st.committed | ST_COLOR_TRANSFORM
+    st.has_color_transform = present
+}
+
+/// output_pending_resolution (output.c helper used by state consumers).
+pub fn pending_resolution(output: wlood.types.output.output.Output, st: OutputState) -> (i64, i64) {
+    if (st.committed & ST_MODE) != 0 {
+        if st.mode_type == MODE_CUSTOM {
+            return (st.custom_width, st.custom_height)
+        }
+        return (st.mode.width, st.mode.height)
+    }
+    let m = wlood.types.output.output.current_mode(output)
+    (m.width, m.height)
+}
+
+/// output_pending_enabled.
+pub fn pending_enabled(output: wlood.types.output.output.Output, st: OutputState) -> bool {
+    if (st.committed & ST_ENABLED) != 0 {
+        return st.enabled
+    }
+    output.enabled
+}
+
+test "output state: setters flags, buffer lock lifecycle, pending resolution" {
+    provide { std.os.Libc } {
+        let st = init_state()
+        set_enabled(mut st, false)
+        assert (st.committed & ST_ENABLED) != 0 && st.allow_reconfiguration
+        set_custom_mode(mut st, 800, 600, 144000)
+        let out = wlood.types.output.output.new_output("X")
+        wlood.types.output.output.set_custom_mode(mut out, 1920, 1080, 60000)
+        let (w, h) = pending_resolution(out, st)
+        assert w == 800 && h == 600 && !pending_enabled(out, st)
+        let buf = wlood.types.buffer.buffer.init_buffer(1, wlood.types.buffer.buffer.BufferKind.Shm, 4, 4, wlood.render.drm_fourcc.ARGB8888, 16, wlood.util.mem.filled_vec(64, 0))
+        set_buffer(mut st, buf)
+        assert st.has_buffer && st.buffer.n_locks == 1
+        finish_state(mut st)
+        assert !st.has_buffer
+    }
+}
