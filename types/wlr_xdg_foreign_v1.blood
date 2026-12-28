@@ -1,0 +1,166 @@
+/// Converted from wlroots `types/wlr_xdg_foreign_v1.c`:
+/// zxdg_exporter_v1 exports xdg_toplevel surfaces under
+/// registry handles; zxdg_importer_v1 imports by handle,
+/// tracks exported destruction (destroyed event), and
+/// set_parent_of children (removed when the child toplevel
+/// is destroyed or gets its own parent). Unknown-handle
+/// imports stay inert in v1 (no destroyed event at import).
+namespace wlood.types.wlr_xdg_foreign_v1
+
+pub const EV_EXPORTED_HANDLE: i64 = 1
+pub const EV_IMPORTED_DESTROYED: i64 = 2
+
+pub struct ForeignEvent {
+    pub kind: i64,
+    pub idx: u64,
+    pub handle: str,
+    pub surface_id: u64,
+}
+
+pub struct Exported {
+    pub surface_id: u64,
+    pub handle: str,
+    pub registry_idx: u64,
+    pub destroyed: bool,
+}
+
+pub struct Imported {
+    pub handle: str,
+    pub exported_idx: i64,
+    pub children: Vec<u64>,
+    pub destroyed: bool,
+}
+
+pub struct ForeignV1 {
+    pub registry: wlood.types.wlr_xdg_foreign_registry.ForeignRegistry,
+    pub exported: Vec<Exported>,
+    pub imported: Vec<Imported>,
+    pub events: Vec<ForeignEvent>,
+}
+
+pub fn new_foreign() -> ForeignV1 {
+    ForeignV1 {
+        registry: wlood.types.wlr_xdg_foreign_registry.new_registry(),
+        exported: std.Vec.new(), imported: std.Vec.new(), events: std.Vec.new(),
+    }
+}
+
+/// xdg_exporter_handle_export. is_toplevel=false mirrors
+/// get_toplevel() posting an error and creating nothing.
+pub fn export_toplevel(mut f: ForeignV1, surface_id: u64, is_toplevel: bool) -> (bool, u64) needs { std.os.Libc } {
+    if !is_toplevel {
+        return (false, 0)
+    }
+    let (ok, ridx) = wlood.types.wlr_xdg_foreign_registry.exported_init(mut f.registry, surface_id)
+    if !ok {
+        return (false, 0)
+    }
+    let handle = f.registry.exported[ridx].handle.clone()
+    let at = f.exported.len()
+    f.exported.push(Exported { surface_id, handle: handle.clone(), registry_idx: ridx, destroyed: false })
+    f.events.push(ForeignEvent { kind: EV_EXPORTED_HANDLE, idx: at, handle, surface_id })
+    (true, at)
+}
+
+/// xdg_importer_handle_import (v1: inert on unknown handle).
+pub fn import_handle(mut f: ForeignV1, handle: str) -> u64 {
+    let ridx = wlood.types.wlr_xdg_foreign_registry.find_by_handle(f.registry, handle.clone())
+    let exp_idx = -1i64
+    if ridx >= 0 {
+        let i = 0u64
+        while i < f.exported.len() {
+            if f.exported[i].registry_idx == ridx.to_u64() && !f.exported[i].destroyed {
+                exp_idx = i.to_i64()
+                break
+            }
+            i = i + 1
+        }
+    }
+    let at = f.imported.len()
+    f.imported.push(Imported { handle: handle.clone(), exported_idx: exp_idx, children: std.Vec.new(), destroyed: false })
+    at
+}
+
+/// xdg_imported_handle_set_parent_of: inert import ignores.
+/// Returns false on inert import (C: null user_data returns).
+pub fn set_parent_of(mut f: ForeignV1, imported_idx: u64, child_surface_id: u64) -> bool {
+    if f.imported[imported_idx].destroyed || f.imported[imported_idx].exported_idx < 0 {
+        return false
+    }
+    f.imported[imported_idx].children.push(child_surface_id)
+    true
+}
+
+fn remove_child(mut f: ForeignV1, imported_idx: u64, child_surface_id: u64) {
+    let kept: Vec<u64> = std.Vec.new()
+    for c in f.imported[imported_idx].children.view_of() {
+        if c != child_surface_id {
+            kept.push(c)
+        }
+    }
+    f.imported[imported_idx].children = kept
+}
+
+/// handle_child_xdg_toplevel_set_parent / destroy: child
+/// leaves every imported's child list.
+pub fn on_child_toplevel_gone(mut f: ForeignV1, child_surface_id: u64) {
+    let i = 0u64
+    while i < f.imported.len() {
+        remove_child(mut f, i, child_surface_id)
+        i = i + 1
+    }
+}
+
+/// xdg_imported_handle_exported_destroy + destroy_exported.
+pub fn on_exported_destroyed(mut f: ForeignV1, exported_idx: u64) {
+    if f.exported[exported_idx].destroyed {
+        return
+    }
+    f.exported[exported_idx].destroyed = true
+    let ridx = f.exported[exported_idx].registry_idx
+    wlood.types.wlr_xdg_foreign_registry.exported_finish(mut f.registry, ridx)
+    let i = 0u64
+    while i < f.imported.len() {
+        if f.imported[i].exported_idx == exported_idx.to_i64() && !f.imported[i].destroyed {
+            f.imported[i].destroyed = true
+            f.imported[i].children = std.Vec.new()
+            f.events.push(ForeignEvent { kind: EV_IMPORTED_DESTROYED, idx: i, handle: f.imported[i].handle.clone(), surface_id: 0 })
+        }
+        i = i + 1
+    }
+}
+
+/// handle_xdg_toplevel_destroy for an exported surface.
+pub fn on_toplevel_destroyed(mut f: ForeignV1, surface_id: u64) {
+    let i = 0u64
+    while i < f.exported.len() {
+        if f.exported[i].surface_id == surface_id && !f.exported[i].destroyed {
+            on_exported_destroyed(mut f, i)
+        }
+        i = i + 1
+    }
+    on_child_toplevel_gone(mut f, surface_id)
+}
+
+test "foreign v1: export/import/inert/parent-of/destroyed flow" {
+    provide { std.os.Libc } {
+        let f = new_foreign()
+        let (bad, _) = export_toplevel(mut f, 9, false)
+        assert !bad
+        let (ok, exp) = export_toplevel(mut f, 9, true)
+        assert ok
+        let handle = f.exported[exp].handle.clone()
+        assert handle.len() == 32
+        let imp = import_handle(mut f, handle.clone())
+        assert f.imported[imp].exported_idx == exp.to_i64()
+        assert set_parent_of(mut f, imp, 55)
+        let imp_bad = import_handle(mut f, "no-such-handle".clone())
+        assert f.imported[imp_bad].exported_idx == -1
+        assert !set_parent_of(mut f, imp_bad, 56)
+        on_child_toplevel_gone(mut f, 55)
+        assert f.imported[imp].children.len() == 0
+        on_toplevel_destroyed(mut f, 9)
+        assert f.exported[exp].destroyed && f.imported[imp].destroyed
+        assert f.events.len() == 2 && f.events[1].kind == EV_IMPORTED_DESTROYED
+    }
+}

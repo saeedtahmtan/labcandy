@@ -191,8 +191,8 @@ glue modules are marked `extra`.
 | `types/wlr_xdg_decoration_v1.c` | `types/wlr_xdg_decoration_v1.blood` | converted: requested/scheduled/pending modes with configure-list ack pruning |
 | `types/wlr_xdg_dialog_v1.c` | `types/wlr_xdg_dialog_v1.blood` | pending |
 | `types/wlr_xdg_foreign_registry.c` | `types/wlr_xdg_foreign_registry.blood` | converted: exported handle registry with token generation + collision retry + size-gated lookup |
-| `types/wlr_xdg_foreign_v1.c` | `types/wlr_xdg_foreign_v1.blood` | pending |
-| `types/wlr_xdg_foreign_v2.c` | `types/wlr_xdg_foreign_v2.blood` | pending |
+| `types/wlr_xdg_foreign_v1.c` | `types/wlr_xdg_foreign_v1.blood` | converted: exporter/importer by handle, inert unknown imports, set_parent_of children tracking, destroyed propagation |
+| `types/wlr_xdg_foreign_v2.c` | `types/wlr_xdg_foreign_v2.blood` | converted: like v1 with immediate destroyed on unknown-handle import |
 | `types/wlr_xdg_output_v1.c` | `types/wlr_xdg_output_v1.blood` | pending |
 | `types/wlr_xdg_system_bell_v1.c` | `types/wlr_xdg_system_bell_v1.blood` | converted: bell ring event records |
 | `types/wlr_xdg_toplevel_icon_v1.c` | `types/wlr_xdg_toplevel_icon_v1.blood` | converted: icon buffer validation (shm+square), immutability, refcounted destroy |
