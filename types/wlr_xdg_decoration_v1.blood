@@ -1,0 +1,153 @@
+/// Converted from wlroots `types/wlr_xdg_decoration_v1.c`:
+/// per-toplevel decoration mode negotiation: client
+/// requested_mode (set_mode/unset_mode -> request_mode
+/// signal), compositor scheduled_mode, pending mode applied
+/// on ack_configure with configure list pruning. Wire
+/// configure serials are supplied by the xdg-shell layer.
+namespace wlood.types.wlr_xdg_decoration_v1
+
+pub const MODE_NONE: i64 = 0
+pub const MODE_CLIENT_SIDE: i64 = 1
+pub const MODE_SERVER_SIDE: i64 = 2
+
+@derive(Copy)
+pub struct Configure {
+    pub serial: u64,
+    pub mode: i64,
+}
+
+pub struct Decoration {
+    pub surface_id: u64,
+    pub requested_mode: i64,
+    pub scheduled_mode: i64,
+    pub pending_mode: i64,
+    pub configures: Vec<Configure>,
+    pub inert: bool,
+}
+
+pub struct DecorationManager {
+    pub items: Vec<Decoration>,
+    pub pending_requests: Vec<(u64, i64)>,
+}
+
+pub fn new_manager() -> DecorationManager {
+    DecorationManager { items: std.Vec.new(), pending_requests: std.Vec.new() }
+}
+
+pub fn find(mgr: DecorationManager, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].surface_id == surface_id && !mgr.items[i].inert {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// decoration_manager_handle_get_toplevel_decoration.
+pub fn get_toplevel_decoration(mut mgr: DecorationManager, surface_id: u64) -> u64 {
+    let idx = find(mgr, surface_id)
+    if idx >= 0 {
+        return idx.to_u64()
+    }
+    let at = mgr.items.len()
+    mgr.items.push(Decoration {
+        surface_id, requested_mode: MODE_NONE, scheduled_mode: MODE_NONE,
+        pending_mode: MODE_NONE, configures: std.Vec.new(), inert: false,
+    })
+    at
+}
+
+/// toplevel_decoration_handle_set_mode.
+pub fn set_mode_request(mut mgr: DecorationManager, idx: u64, mode: i64) {
+    if mgr.items[idx].inert {
+        return
+    }
+    mgr.items[idx].requested_mode = mode
+    mgr.pending_requests.push((mgr.items[idx].surface_id, mode))
+}
+
+/// toplevel_decoration_handle_unset_mode.
+pub fn unset_mode(mut mgr: DecorationManager, idx: u64) {
+    if mgr.items[idx].inert {
+        return
+    }
+    mgr.items[idx].requested_mode = MODE_NONE
+    mgr.pending_requests.push((mgr.items[idx].surface_id, MODE_NONE))
+}
+
+/// wlr_xdg_toplevel_decoration_v1_set_mode: schedule configure.
+/// Returns true (caller schedules xdg configure with a serial).
+pub fn schedule_mode(mut mgr: DecorationManager, idx: u64, mode: i64) -> bool {
+    if mode == MODE_NONE || mgr.items[idx].inert {
+        return false
+    }
+    mgr.items[idx].scheduled_mode = mode
+    true
+}
+
+/// toplevel_decoration_handle_surface_configure: when pending
+/// != scheduled, emit decoration configure with scheduled mode.
+/// Returns mode to send, or -1 when nothing to send.
+pub fn on_surface_configure(mut mgr: DecorationManager, idx: u64, serial: u64) -> i64 {
+    if mgr.items[idx].pending_mode == mgr.items[idx].scheduled_mode {
+        return -1
+    }
+    let mode = mgr.items[idx].scheduled_mode
+    mgr.items[idx].configures.push(Configure { serial, mode })
+    mode
+}
+
+/// toplevel_decoration_handle_surface_ack_configure: prune
+/// older configures, apply acked mode to pending.
+pub fn on_ack_configure(mut mgr: DecorationManager, idx: u64, serial: u64) {
+    let items = mgr.items[idx].configures.view_of()
+    let found_at = -1i64
+    let i = 0u64
+    while i < items.len() {
+        if items[i].serial == serial {
+            found_at = i.to_i64()
+            break
+        }
+        i = i + 1
+    }
+    if found_at < 0 {
+        return
+    }
+    let mode = mgr.items[idx].configures[found_at.to_u64()].mode
+    let keep: Vec<Configure> = std.Vec.new()
+    let j = found_at.to_u64() + 1
+    while j < items.len() {
+        keep.push(items[j])
+        j = j + 1
+    }
+    mgr.items[idx].configures = keep
+    mgr.items[idx].pending_mode = mode
+}
+
+pub fn surface_destroyed(mut mgr: DecorationManager, surface_id: u64) {
+    let idx = find(mgr, surface_id)
+    if idx >= 0 {
+        mgr.items[idx.to_u64()].inert = true
+    }
+}
+
+test "xdg decoration: request/schedule/configure/ack flow" {
+    let mgr = new_manager()
+    let d = get_toplevel_decoration(mut mgr, 7)
+    set_mode_request(mut mgr, d, MODE_CLIENT_SIDE)
+    assert mgr.pending_requests.len() == 1 && mgr.pending_requests[0].1 == MODE_CLIENT_SIDE
+    assert schedule_mode(mut mgr, d, MODE_SERVER_SIDE)
+    assert on_surface_configure(mut mgr, d, 100) == MODE_SERVER_SIDE
+    // still pending until ack
+    assert mgr.items[d].pending_mode == MODE_NONE
+    on_ack_configure(mut mgr, d, 100)
+    assert mgr.items[d].pending_mode == MODE_SERVER_SIDE
+    // no new configure needed now
+    assert on_surface_configure(mut mgr, d, 101) == -1
+    unset_mode(mut mgr, d)
+    assert mgr.items[d].requested_mode == MODE_NONE
+    surface_destroyed(mut mgr, 7)
+    assert find(mgr, 7) == -1
+}

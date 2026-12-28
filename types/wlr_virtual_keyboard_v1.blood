@@ -1,0 +1,108 @@
+/// Converted from wlroots `types/wlr_virtual_keyboard_v1.c`
+/// (core): virtual keyboard objects bound to a seat;
+/// keymap must be defined before key/modifiers (protocol
+/// errors otherwise), keymap format validated against
+/// wl_keyboard keymap formats for version 1. Keysym
+/// translation through the keymap is done by the seat
+/// keyboard implementation (xkbcommon shim), so this module
+/// stores keymap bytes and forwards key/modifier events.
+namespace wlood.types.wlr_virtual_keyboard_v1
+
+pub struct VKeyEvent {
+    pub kind: i64,
+    pub time: u32,
+    pub keycode: u32,
+    pub state: u32,
+    pub depressed: u32,
+    pub latched: u32,
+    pub locked: u32,
+    pub group: u32,
+}
+
+pub struct VirtualKeyboard {
+    pub seat_id: u64,
+    pub has_keymap: bool,
+    pub keymap_format: u32,
+    pub keymap_data: Vec<u8>,
+    pub events: Vec<VKeyEvent>,
+    pub inert: bool,
+}
+
+pub struct VirtualKeyboardManager {
+    pub keyboards: Vec<VirtualKeyboard>,
+}
+
+pub fn new_manager() -> VirtualKeyboardManager {
+    VirtualKeyboardManager { keyboards: std.Vec.new() }
+}
+
+/// manager_create_virtual_keyboard.
+pub fn create_virtual_keyboard(mut mgr: VirtualKeyboardManager, seat_id: u64) -> u64 {
+    let at = mgr.keyboards.len()
+    mgr.keyboards.push(VirtualKeyboard {
+        seat_id, has_keymap: false, keymap_format: 0,
+        keymap_data: std.Vec.new(), events: std.Vec.new(), inert: false,
+    })
+    at
+}
+
+/// virtual_keyboard_keymap: format must be a valid
+/// wl_keyboard keymap format for version 1 (xkb_v1 = 0 only,
+/// wl_keyboard_keymap_format_is_valid(fmt, 1)).
+pub fn keymap(mut mgr: VirtualKeyboardManager, idx: u64, format: u32, move data: Vec<u8>) -> bool {
+    if mgr.keyboards[idx].inert {
+        return false
+    }
+    if format != 0 {
+        return false
+    }
+    if data.len() == 0 {
+        return false
+    }
+    mgr.keyboards[idx].keymap_format = format
+    mgr.keyboards[idx].keymap_data = data
+    mgr.keyboards[idx].has_keymap = true
+    true
+}
+
+/// virtual_keyboard_handle_key (gated on has_keymap).
+pub fn send_key(mut mgr: VirtualKeyboardManager, idx: u64, time: u32, keycode: u32, state: u32) -> bool {
+    if mgr.keyboards[idx].inert || !mgr.keyboards[idx].has_keymap {
+        return false
+    }
+    mgr.keyboards[idx].events.push(VKeyEvent { kind: 1, time, keycode, state, depressed: 0, latched: 0, locked: 0, group: 0 })
+    true
+}
+
+/// virtual_keyboard_handle_modifiers (gated on has_keymap).
+pub fn send_modifiers(mut mgr: VirtualKeyboardManager, idx: u64, depressed: u32, latched: u32, locked: u32, group: u32) -> bool {
+    if mgr.keyboards[idx].inert || !mgr.keyboards[idx].has_keymap {
+        return false
+    }
+    mgr.keyboards[idx].events.push(VKeyEvent { kind: 2, time: 0, keycode: 0, state: 0, depressed, latched, locked, group })
+    true
+}
+
+pub fn seat_destroyed(mut mgr: VirtualKeyboardManager, seat_id: u64) {
+    let i = 0u64
+    while i < mgr.keyboards.len() {
+        if mgr.keyboards[i].seat_id == seat_id {
+            mgr.keyboards[i].inert = true
+        }
+        i = i + 1
+    }
+}
+
+test "virtual keyboard: keymap gating for key/modifiers" {
+    let mgr = new_manager()
+    let kb = create_virtual_keyboard(mut mgr, 5)
+    assert !send_key(mut mgr, kb, 100, 30, 1)
+    assert !send_modifiers(mut mgr, kb, 1, 0, 0, 0)
+    assert !keymap(mut mgr, kb, 1, b"xkb_keymap {}")
+    assert keymap(mut mgr, kb, 0, b"xkb_keymap {}")
+    assert send_key(mut mgr, kb, 100, 30, 1)
+    assert send_modifiers(mut mgr, kb, 1, 0, 0, 0)
+    assert mgr.keyboards[kb].events.len() == 2
+    seat_destroyed(mut mgr, 5)
+    assert !send_key(mut mgr, kb, 200, 30, 0)
+}

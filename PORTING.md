@@ -184,11 +184,11 @@ glue modules are marked `extra`.
 | `types/wlr_touch.c` | `types/wlr_touch.blood` | pending |
 | `types/wlr_transient_seat_v1.c` | `types/wlr_transient_seat_v1.blood` | pending |
 | `types/wlr_viewporter.c` | `types/wlr_viewporter.blood` | converted: viewport source/destination validation + client-commit bounds checks on pending surface state |
-| `types/wlr_virtual_keyboard_v1.c` | `types/wlr_virtual_keyboard_v1.blood` | pending |
+| `types/wlr_virtual_keyboard_v1.c` | `types/wlr_virtual_keyboard_v1.blood` | converted (core): keymap gating/validation, key+modifier forwarding (keysym translation pending seat/xkbcommon layer) |
 | `types/wlr_virtual_pointer_v1.c` | `types/wlr_virtual_pointer_v1.blood` | pending |
 | `types/wlr_xcursor_manager.c` | `types/wlr_xcursor_manager.blood` | pending |
 | `types/wlr_xdg_activation_v1.c` | `types/wlr_xdg_activation_v1.blood` | pending |
-| `types/wlr_xdg_decoration_v1.c` | `types/wlr_xdg_decoration_v1.blood` | pending |
+| `types/wlr_xdg_decoration_v1.c` | `types/wlr_xdg_decoration_v1.blood` | converted: requested/scheduled/pending modes with configure-list ack pruning |
 | `types/wlr_xdg_dialog_v1.c` | `types/wlr_xdg_dialog_v1.blood` | pending |
 | `types/wlr_xdg_foreign_registry.c` | `types/wlr_xdg_foreign_registry.blood` | pending |
 | `types/wlr_xdg_foreign_v1.c` | `types/wlr_xdg_foreign_v1.blood` | pending |
