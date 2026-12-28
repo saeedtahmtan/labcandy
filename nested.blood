@@ -194,6 +194,20 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         finish_req(mut n, aw, toplevel, 3)
     }
     flush(mut n)
+    if xdg_name != 0 {
+        // Commit EMPTY (no buffer attached) so the host sends the
+        // initial xdg configure, then ack it immediately, before any
+        // buffer is attached. (Attaching first is rejected by
+        // xdg-shell hosts; Blood's own pkg/ui does it this way.)
+        let ac = begin_req(mut n, surface, 6) // commit, no buffer
+        finish_req(mut n, ac, surface, 6)
+        flush(mut n)
+        let serial = wait_configure(mut n, xdg_surface)
+        let at4 = begin_req(mut n, xdg_surface, 4) // ack_configure
+        wlood.wire.put_u32(mut n.out, serial)
+        finish_req(mut n, at4, xdg_surface, 4)
+        flush(mut n)
+    }
     // Backing file for the pool: any mmap-able fd works for wl_shm.
     let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
     let path = "${runtime}/wlood-frame"
@@ -228,16 +242,6 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
     n.xdg_surface = if xdg_name != 0 { xdg_surface } else { 0 }
     n.toplevel = if xdg_name != 0 { toplevel } else { 0 }
     n.connected = true
-    if xdg_name != 0 {
-        // Attach + commit once so the host sends xdg configure,
-        // then ack it. After this the surface is mapped.
-        commit_buffer(mut n)
-        let serial = wait_configure(mut n, xdg_surface)
-        let at4 = begin_req(mut n, xdg_surface, 4) // ack_configure
-        wlood.wire.put_u32(mut n.out, serial)
-        finish_req(mut n, at4, xdg_surface, 4)
-        flush(mut n)
-    }
     n
 }
 
@@ -318,4 +322,5 @@ pub fn present(mut n: Nested, frame: wlood.scene.Frame) needs { wlood.fdpass.FdP
     }
     commit_buffer(mut n)
 }
+
 
