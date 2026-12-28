@@ -78,7 +78,7 @@ pub fn read_string(mut r: Reader) -> [u8] fails { std.Malformed } {
         return b""
     }
     let body = read_bytes(mut r, len - 1)? // drop the NUL
-    let skip = padding(len) // padding follows the NUL
+    let skip = 1 + padding(len) // the NUL itself, plus tail padding
     if r.pos + skip > r.bytes.len() {
         fail std.Malformed { at: r.pos }
     }
@@ -173,4 +173,17 @@ test "string round trip" {
     let s = read_string(mut r)?
     assert s.len() == 5
     assert s[0] == 104 && s[1] == 101 && s[2] == 108 && s[3] == 108 && s[4] == 111
+}
+
+test "string followed by u32 stays aligned" {
+    // Regression: read_string must skip the NUL terminator too, or
+    // every field after a string (e.g. a bind's new id) is shifted.
+    let bytes = std.Vec.with_capacity_u8(64)
+    std.Vec.push_u32_le(mut bytes, 8) // "wl_seat\0" (len % 4 == 0)
+    put_string(mut bytes, b"wl_seat")
+    put_u32(mut bytes, 42)
+    let r = Reader { bytes: bytes.view_of(), pos: 0 }
+    let s = read_string(mut r)?
+    assert s.len() == 7
+    assert read_u32(mut r)? == 42
 }

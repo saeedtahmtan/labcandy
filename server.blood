@@ -249,7 +249,7 @@ fn send_output_events(mut c: Client, output: u32) {
     labcandy.wire.put_i32(mut c.out, 0)
     labcandy.wire.put_u32(mut c.out, 9)
     labcandy.wire.put_string(mut c.out, b"Labcandy")
-    labcandy.wire.put_u32(mut c.out, 17)
+    labcandy.wire.put_u32(mut c.out, 15)
     labcandy.wire.put_string(mut c.out, b"Virtual output")
     labcandy.wire.put_i32(mut c.out, 0)
     emit_end(mut c, at, output, 0)

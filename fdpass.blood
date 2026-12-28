@@ -11,6 +11,6 @@ namespace labcandy.fdpass
 /// descriptors. Returns the byte count, or a negative errno value.
 /// `nfds` (a one-element slice) receives the descriptor count.
 pub extern service FdPass {
-    fn recv_fds(fd: i32, @ptr mut buf: [u8], @ptr mut fds: [i32], mut nfds: [u32]) -> i64 = "labcandy_recv_fds"
+    fn recv_fds(fd: i32, mut buf: [u8], mut fds: [i32], mut nfds: [u32]) -> i64 = "labcandy_recv_fds"
     fn send_fds(fd: i32, buf: [u8], fds: [i32]) -> i64 = "labcandy_send_fds"
 }

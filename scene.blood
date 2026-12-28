@@ -100,7 +100,16 @@ pub fn draw_decoration(mut f: Frame, x: i64, y: i64, width: i64, height: i64, d:
     let cy = (top + bottom) / 2.0
     let hx = (right - left) / 2.0
     let hy = (bottom - top) / 2.0
-    let r = d.radius
+    // The rounded-box SDF assumes r <= min(half extents); clamp so
+    // tiny windows still get a sane border instead of all-shadow.
+    let r = if d.radius > hx {
+        hx
+    } else if d.radius > hy {
+        hy
+    } else {
+        d.radius
+    }
+    let ri = if r > bw { r - bw } else { 0.0 }
     // Band: everything within 72px outside the border box.
     let x0 = left.to_i64() - 72
     let x1 = right.to_i64() + 72
@@ -124,7 +133,7 @@ pub fn draw_decoration(mut f: Frame, x: i64, y: i64, width: i64, height: i64, d:
             // Inside the border box: titlebar fill above the client,
             // border ring between the outer and inner rounded rects.
             let in_titlebar = py.to_f64() < y.to_f64()
-            let inner = rounded_box_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, cx, cy, hx - bw, hy - bw, r - bw)
+            let inner = rounded_box_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, cx, cy, hx - bw, hy - bw, ri)
             if in_titlebar && inner <= 0.0 {
                 set_pixel(mut f, px, py, d.titlebar)
             } else if inner > 0.0 {
