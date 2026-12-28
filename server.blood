@@ -1866,7 +1866,18 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             emit_end(mut c, at, ptr_obj, 4)
         }
     } else if ev.kind == 8 {
-        // keyboard key
+        // keyboard key: self-focus if pointer hit-testing never did
+        if kb_obj != 0 && c.kb_surface == 0 {
+            let surf = first_top_surface(c)
+            if surf != 0 {
+                c.kb_surface = surf
+                let at0 = emit_begin(mut c, kb_obj, 0)
+                wlood.wire.put_u32(mut c.out, next_serial(mut c))
+                wlood.wire.put_u32(mut c.out, surf)
+                wlood.wire.put_u32(mut c.out, 0)
+                emit_end(mut c, at0, kb_obj, 0)
+            }
+        }
         if kb_obj != 0 && c.kb_surface != 0 {
             let at = emit_begin(mut c, kb_obj, 2)
             wlood.wire.put_u32(mut c.out, ev.time)

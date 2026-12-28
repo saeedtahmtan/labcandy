@@ -79,14 +79,22 @@ pub fn blit(mut f: Frame, src: std.SharedReadMap, stride: u64, width: u64, heigh
             let px = dx + col.to_i64()
             let py = dy + row.to_i64()
             // Only pixels near a corner can fall outside the arc.
+            let cov = 1.0
             let near_corner = (col.to_i64() < r.to_i64() || col.to_i64() >= ri - r.to_i64())
                 && (row.to_i64() < r.to_i64() || row.to_i64() >= rj - r.to_i64())
-            if near_corner && rounded_box_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, cx, cy, hx, hy, r) > 0.0 {
-                continue
+            if near_corner {
+                cov = clamp01(0.5 - rounded_box_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, cx, cy, hx, hy, r))
+                if cov <= 0.0 {
+                    continue
+                }
             }
             let p = src.load_u32_le(row * stride + col * 4)
             if p >> 24 != 0 {
-                set_pixel(mut f, px, py, p)
+                if cov >= 1.0 {
+                    set_pixel(mut f, px, py, p)
+                } else {
+                    blend_pixel(mut f, px, py, p, cov)
+                }
             }
         }
     }
@@ -115,6 +123,42 @@ pub struct Decoration {
     pub border_width: i64
     pub titlebar_height: i64
     pub radius: f64
+}
+
+fn clamp01(v: f64) -> f64 {
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+fn mix_ch(x: u32, y: u32, tt: u32) -> u32 {
+    (x * (255 - tt) + y * tt) / 255
+}
+
+fn mix_color(a: u32, b: u32, t: f64) -> u32 {
+    let tt = (clamp01(t) * 255.0).to_u32()
+    let r = mix_ch((a >> 16) & 0xff, (b >> 16) & 0xff, tt)
+    let g = mix_ch((a >> 8) & 0xff, (b >> 8) & 0xff, tt)
+    let bl = mix_ch(a & 0xff, b & 0xff, tt)
+    0xff000000 | r << 16 | g << 8 | bl
+}
+
+/// Blend `color` over the current pixel by coverage cov (0..1):
+/// SDF anti-aliasing for decoration edges.
+pub fn blend_pixel(mut f: Frame, x: i64, y: i64, color: u32, cov: f64) {
+    if cov <= 0.0 {
+        return
+    }
+    if cov >= 1.0 {
+        set_pixel(mut f, x, y, color)
+        return
+    }
+    let cur = get_pixel(f, x, y)
+    set_pixel(mut f, x, y, mix_color(cur, color, cov))
 }
 
 pub fn draw_decoration(mut f: Frame, x: i64, y: i64, width: i64, height: i64, d: Decoration) {
@@ -158,13 +202,16 @@ pub fn draw_decoration(mut f: Frame, x: i64, y: i64, width: i64, height: i64, d:
                 continue
             }
             // Inside the border box: titlebar fill above the client,
-            // border ring between the outer and inner rounded rects.
+            // border ring between outer and inner rounded rects. Both
+            // edges use SDF coverage for anti-aliasing.
             let in_titlebar = py.to_f64() < y.to_f64()
             let inner = rounded_box_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, cx, cy, hx - bw, hy - bw, ri)
-            if in_titlebar && inner <= 0.0 {
-                set_pixel(mut f, px, py, d.titlebar)
+            let outer_cov = clamp01(0.5 - dist)
+            if in_titlebar {
+                let icov = clamp01(0.5 - inner)
+                blend_pixel(mut f, px, py, mix_color(d.border, d.titlebar, icov), outer_cov)
             } else if inner > 0.0 {
-                set_pixel(mut f, px, py, d.border)
+                blend_pixel(mut f, px, py, d.border, outer_cov)
             }
         }
     }
