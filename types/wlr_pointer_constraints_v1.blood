@@ -16,6 +16,7 @@ pub const LIFETIME_PERSISTENT: i64 = 1
 pub const ST_REGION: u64 = 1 << 0
 pub const ST_CURSOR_HINT: u64 = 1 << 1
 
+@derive(Copy)
 pub struct CursorHint {
     pub enabled: bool,
     pub x: f64,
@@ -114,7 +115,7 @@ pub fn create_constraint(mut mgr: PointerConstraintsManager, surface_id: u64, se
     let pending = new_cstate()
     let current = new_cstate()
     if has_region {
-        current.reg = reg_param
+        current.reg = wlood.util.region.Region { rects: reg_param.rects.clone() }
         pending.reg = reg_param
     }
     let idx = mgr.constraints.len()
@@ -154,14 +155,16 @@ pub fn on_commit(mut mgr: PointerConstraintsManager, idx: u64, surf_input: wlood
     if mgr.constraints[idx].inert {
         return false
     }
-    let pending = mgr.constraints[idx].pending
-    if (pending.committed & ST_REGION) != 0 {
-        mgr.constraints[idx].current.reg = pending.reg
+    let p_reg = wlood.util.region.Region { rects: mgr.constraints[idx].pending.reg.rects.clone() }
+    let p_hint = mgr.constraints[idx].pending.cursor_hint
+    let p_committed = mgr.constraints[idx].pending.committed
+    if (p_committed & ST_REGION) != 0 {
+        mgr.constraints[idx].current.reg = p_reg
     }
-    if (pending.committed & ST_CURSOR_HINT) != 0 {
-        mgr.constraints[idx].current.cursor_hint = pending.cursor_hint
+    if (p_committed & ST_CURSOR_HINT) != 0 {
+        mgr.constraints[idx].current.cursor_hint = p_hint
     }
-    mgr.constraints[idx].current.committed = pending.committed
+    mgr.constraints[idx].current.committed = p_committed
     mgr.constraints[idx].pending.committed = 0
     update_region(mut mgr, idx, surf_input)
 }
