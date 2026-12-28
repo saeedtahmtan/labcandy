@@ -4,7 +4,7 @@
 /// size in the top 16 bits and the opcode in the bottom 16, then the
 /// arguments packed little-endian, padded to 4-byte alignment.
 /// Strings and arrays are length-prefixed the same way.
-namespace labcandy.wire
+namespace wlood.wire
 
 @derive(Copy, Eq)
 pub struct Header {

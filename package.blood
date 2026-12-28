@@ -1,9 +1,9 @@
 Package {
-    name: "labcandy"
+    name: "wlood"
     version: "0.1.0"
-    entry: "labcandy.main"
+    entry: "wlood.main"
     ffi: Ffi {
-        symbols: ["labcandy_recv_fds", "labcandy_send_fds"]
+        symbols: ["wlood_recv_fds", "wlood_send_fds"]
         linux: Link { c_sources: ["native/fdpass.c"] }
     }
 }

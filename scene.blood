@@ -5,7 +5,7 @@
 /// pass, so UI is never a separate window. Drawing is per-pixel
 /// software rendering for now — correct first, fast (damage tracking,
 /// row copies, GPU) later.
-namespace labcandy.scene
+namespace wlood.scene
 
 /// An XRGB8888 framebuffer, row-major, no padding.
 pub struct Frame {

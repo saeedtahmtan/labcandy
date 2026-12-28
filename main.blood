@@ -1,47 +1,74 @@
-/// labcandy — a macOS-like Wayland compositor in Blood.
+/// wlood — a macOS-like Wayland compositor in Blood.
 ///
 /// One process, one scene: client surfaces and the compositor's own
 /// decorations are drawn together into a single framebuffer.
 /// See README.md for the architecture and roadmap.
-namespace labcandy
+namespace wlood
+
+/// Socket-file presence check that never fails (absent on error).
+fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
 
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
-    provide { std.sys.Host, labcandy.fdpass.FdPass, std.Unsafe, std.os.Libc } {
+    provide { std.sys.Host, wlood.fdpass.FdPass, std.Unsafe, std.os.Libc } {
         let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-        // Our own socket: LABCANDY_SOCKET (default wayland-1). Set it
-        // to something else when nested so we never steal the host's.
-        let sock_name = std.sys.Env.var("LABCANDY_SOCKET") ?? "wayland-1"
+        // Auto-detect the host socket: explicit WLOOD_HOST_SOCKET
+        // wins, else $WAYLAND_DISPLAY (relative names resolve
+        // against $XDG_RUNTIME_DIR, absolute ones are used as-is).
+        let host_path = match std.sys.Env.var("WLOOD_HOST_SOCKET") {
+            .Some(p) => p,
+            .None => match std.sys.Env.var("WAYLAND_DISPLAY") {
+                .Some(wd) => if wd.starts_with("/") { wd.clone() } else { "${runtime}/${wd}" },
+                .None => "",
+            },
+        }
+        // Our own socket: WLOOD_SOCKET, else the first free
+        // wayland-N that is not the host's socket.
+        let sock_name = match std.sys.Env.var("WLOOD_SOCKET") {
+            .Some(s) => s,
+            .None => {
+                let chosen = "wayland-1"
+                for i in 1..10 {
+                    let cand = "wayland-${i}"
+                    let cpath = "${runtime}/${cand}"
+                    if cpath != host_path && !path_exists(cpath) {
+                        chosen = cand
+                        break
+                    }
+                }
+                chosen
+            }
+        }
         let path = "${runtime}/${sock_name}"
         // Remove a stale socket from a previous run, then listen.
         try { std.sys.Fs.remove(path)? } catch { _ => {} }
         let listener = std.sys.Unix.listen(path, 8)?
         defer std.os.close_quiet(move listener)
-        std.sys.Stdio.write_out("labcandy: listening on ${path}\n")?
+        std.sys.Stdio.write_out("wlood: listening on ${path}\n")?
         // Nested presentation: a client connection to the host
-        // compositor, used as our output when LABCANDY_HOST_SOCKET
-        // is set (e.g. $XDG_RUNTIME_DIR/wayland-0). Without it we
-        // run headless: frames render but are not shown.
-        let nested = match std.sys.Env.var("LABCANDY_HOST_SOCKET") {
-            .Some(host_path) => labcandy.nested.open(host_path, labcandy.server.OUTPUT_W, labcandy.server.OUTPUT_H)?,
-            .None => {
-                let (dummy_fd, other) = std.sys.Unix.pair()?
-                std.os.close_quiet(other)
-                labcandy.nested.Nested {
-                    fd: dummy_fd, out: std.Vec.new(), out_fds: std.Vec.new(),
-                    map: std.SharedReadWriteMap.empty(),
-                    width: labcandy.server.OUTPUT_W, height: labcandy.server.OUTPUT_H,
-                    surface: 0, buffer: 0, connected: false, next_id: 10,
-                }
+        // compositor, used as our output when a host socket was
+        // detected. Without one we run headless (render-only).
+        let nested = if host_path != "" && host_path != path && path_exists(host_path) {
+            wlood.nested.open(host_path, wlood.server.OUTPUT_W, wlood.server.OUTPUT_H)?
+        } else {
+            let (dummy_fd, other) = std.sys.Unix.pair()?
+            std.os.close_quiet(other)
+            wlood.nested.Nested {
+                fd: dummy_fd, out: std.Vec.new(), out_fds: std.Vec.new(),
+                map: std.SharedReadWriteMap.empty(),
+                width: wlood.server.OUTPUT_W, height: wlood.server.OUTPUT_H,
+                surface: 0, buffer: 0, xdg_surface: 0, toplevel: 0, connected: false, next_id: 10,
             }
         }
-        defer labcandy.nested.close(move nested)
-        std.sys.Stdio.write_out("labcandy: nested output ${if nested.connected { "on" } else { "off (headless)" }}\n")?
+        defer wlood.nested.close(move nested)
+        std.sys.Stdio.write_out("wlood: nested output ${if nested.connected { "on" } else { "off (headless)" }}\n")?
         // Commit one blank frame now: a wl_surface only gets mapped
         // by the host after its first buffer, so without this the
         // nested window stays invisible until a client commits.
         if nested.connected {
-            let first = labcandy.scene.new(labcandy.server.OUTPUT_W, labcandy.server.OUTPUT_H)
-            labcandy.nested.present(mut nested, first)
+            let first = wlood.scene.new(wlood.server.OUTPUT_W, wlood.server.OUTPUT_H)
+            wlood.nested.present(mut nested, first)
         }
         loop {
             let conn = std.sys.Unix.accept(listener)?
@@ -54,17 +81,17 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
 /// Serve one client until it disconnects: receive chunks (with any
 /// descriptors), dispatch every complete message, flush replies,
 /// and re-render the scene after commits.
-fn serve_client(move conn: std.os.Fd, mut nested: labcandy.nested.Nested) needs { std.sys.Host, labcandy.fdpass.FdPass, std.Unsafe, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { std.sys.Host, wlood.fdpass.FdPass, std.Unsafe, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let raw = conn.borrow().raw_fd()
     defer std.os.close_quiet(move conn)
-    let client = labcandy.server.new_client()
-    defer labcandy.server.close_client(move client)
-    let frame = labcandy.scene.new(labcandy.server.OUTPUT_W, labcandy.server.OUTPUT_H)
+    let client = wlood.server.new_client()
+    defer wlood.server.close_client(move client)
+    let frame = wlood.scene.new(wlood.server.OUTPUT_W, wlood.server.OUTPUT_H)
     let buf = std.buf.filled(262144, 0u8)
     let fd_buf = std.buf.filled(28, 0i32)
     loop {
         let nfds_out = std.buf.filled(1, 0u32)
-        let n = labcandy.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
+        let n = wlood.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
         if n <= 0 {
             break
         }
@@ -75,26 +102,26 @@ fn serve_client(move conn: std.os.Fd, mut nested: labcandy.nested.Nested) needs 
         let at = 0u64
         let view = std.buf.view_of(buf)
         while at + 8 <= count {
-            let header = labcandy.wire.decode_header(view, at)
+            let header = wlood.wire.decode_header(view, at)
             if header is .Some(h) {
                 if h.size.to_u64() < 8 || at + h.size.to_u64() > count {
                     break // incomplete message: wait for more bytes
                 }
-                labcandy.server.dispatch(mut client, h, view[at + 8 .. at + h.size.to_u64()], fds[0..have_fds.to_u64()], mut fd_pos)?
+                wlood.server.dispatch(mut client, h, view[at + 8 .. at + h.size.to_u64()], fds[0..have_fds.to_u64()], mut fd_pos)?
                 at = at + h.size.to_u64()
             } else {
                 break
             }
         }
         if client.out.len() > 0 {
-            let _sent = labcandy.fdpass.FdPass.send_fds(raw, client.out.view_of(), client.out_fds.view_of())
+            let _sent = wlood.fdpass.FdPass.send_fds(raw, client.out.view_of(), client.out_fds.view_of())
             client.out = std.Vec.new()
             client.out_fds = std.Vec.new()
         }
         if client.dirty {
             client.dirty = false
-            labcandy.server.render(mut client, mut frame)?
-            labcandy.nested.present(mut nested, frame)
+            wlood.server.render(mut client, mut frame)?
+            wlood.nested.present(mut nested, frame)
         }
         if nfds_out.view_of()[0] > 0 {
             // Descriptors not consumed by a request this round would

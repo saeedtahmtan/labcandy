@@ -1,13 +1,13 @@
-/// Nested presentation: labcandy as a Wayland client of the host
+/// Nested presentation: wlood as a Wayland client of the host
 /// compositor it was started from.
 ///
 /// The compositor renders everything into one software framebuffer
 /// (scene.blood). This module shows that framebuffer in a host
 /// window by committing it as a wl_shm buffer on a plain wl_surface
 /// — no xdg decoration of our own, the host window *is* our output.
-/// It is only used when LABCANDY_HOST_SOCKET names the host socket;
-/// without it labcandy runs headless (render-only, for tests).
-namespace labcandy.nested
+/// It is only used when WLOOD_HOST_SOCKET names the host socket;
+/// without it wlood runs headless (render-only, for tests).
+namespace wlood.nested
 
 pub struct Nested {
     pub fd: std.os.Fd
@@ -18,6 +18,8 @@ pub struct Nested {
     pub height: u32
     pub surface: u32
     pub buffer: u32
+    pub xdg_surface: u32
+    pub toplevel: u32
     pub connected: bool
     pub next_id: u32
 }
@@ -32,37 +34,38 @@ fn alloc_id(mut n: Nested) -> u32 {
 
 /// Append a request header; args are put_*'d next, then finish_req.
 fn begin_req(mut n: Nested, object: u32, opcode: u16) -> u64 {
-    labcandy.wire.begin(mut n.out, object, opcode)
+    wlood.wire.begin(mut n.out, object, opcode)
 }
 
 fn finish_req(mut n: Nested, at: u64, object: u32, opcode: u16) {
-    labcandy.wire.finish(mut n.out, at, object, opcode)
+    wlood.wire.finish(mut n.out, at, object, opcode)
 }
 
 /// Flush queued requests (with any pending descriptors) to the host.
-fn flush(mut n: Nested) needs { labcandy.fdpass.FdPass } {
+fn flush(mut n: Nested) needs { wlood.fdpass.FdPass } {
     if n.out.len() == 0 {
         return
     }
     let raw = n.fd.borrow().raw_fd()
-    let _sent = labcandy.fdpass.FdPass.send_fds(raw, n.out.view_of(), n.out_fds.view_of())
+    let _sent = wlood.fdpass.FdPass.send_fds(raw, n.out.view_of(), n.out_fds.view_of())
     n.out = std.Vec.new()
     n.out_fds = std.Vec.new()
 }
 
 /// Read one chunk of host events and parse registry globals until
 /// the sync callback lands. Returns the (compositor, shm) globals.
-fn handshake(mut n: Nested) -> (u32, u32) needs { labcandy.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+fn handshake(mut n: Nested) -> (u32, u32, u32) needs { wlood.fdpass.FdPass, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     // wl_display.get_registry(2), then wl_display.sync(3).
     let at = begin_req(mut n, 1, 1)
-    labcandy.wire.put_u32(mut n.out, 2)
+    wlood.wire.put_u32(mut n.out, 2)
     finish_req(mut n, at, 1, 1)
     let at2 = begin_req(mut n, 1, 0)
-    labcandy.wire.put_u32(mut n.out, 3)
+    wlood.wire.put_u32(mut n.out, 3)
     finish_req(mut n, at2, 1, 0)
     flush(mut n)
     let compositor_name = 0u32
     let shm_name = 0u32
+    let xdg_name = 0u32
     let compositor_version = 0u32
     let shm_version = 0u32
     let buf = std.buf.filled(65536, 0u8)
@@ -71,7 +74,7 @@ fn handshake(mut n: Nested) -> (u32, u32) needs { labcandy.fdpass.FdPass, std.os
     let raw = n.fd.borrow().raw_fd()
     let done = false
     while !done {
-        let count = labcandy.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
+        let count = wlood.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
         if count <= 0 {
             break
         }
@@ -79,15 +82,15 @@ fn handshake(mut n: Nested) -> (u32, u32) needs { labcandy.fdpass.FdPass, std.os
         let total = count.to_u64()
         let at3 = 0u64
         while at3 + 8 <= total {
-            let h = labcandy.wire.decode_header(view, at3)
+            let h = wlood.wire.decode_header(view, at3)
             if h is .Some(hh) {
                 let args = view[at3 + 8 .. at3 + hh.size.to_u64()]
-                let r = labcandy.wire.Reader { bytes: args, pos: 0 }
+                let r = wlood.wire.Reader { bytes: args, pos: 0 }
                 if hh.object == 2 && hh.opcode == 0 {
                     // wl_registry.global(name, interface, version)
-                    let name = labcandy.wire.read_u32(mut r) ?? 0
-                    let iface = labcandy.wire.read_string(mut r) ?? b""
-                    let version = labcandy.wire.read_u32(mut r) ?? 0
+                    let name = wlood.wire.read_u32(mut r) ?? 0
+                    let iface = wlood.wire.read_string(mut r) ?? b""
+                    let version = wlood.wire.read_u32(mut r) ?? 0
                     if iface == b"wl_compositor" {
                         compositor_name = name
                         compositor_version = version
@@ -95,6 +98,9 @@ fn handshake(mut n: Nested) -> (u32, u32) needs { labcandy.fdpass.FdPass, std.os
                     if iface == b"wl_shm" {
                         shm_name = name
                         shm_version = version
+                    }
+                    if iface == b"xdg_wm_base" {
+                        xdg_name = name
                     }
                 }
                 if hh.object == 3 && hh.opcode == 0 {
@@ -109,16 +115,16 @@ fn handshake(mut n: Nested) -> (u32, u32) needs { labcandy.fdpass.FdPass, std.os
     // Bind what we will use. Ids are allocated in order: the caller
     // reads them back from the returned names via bind_global.
     let _keep = (compositor_version, shm_version)
-    (compositor_name, shm_name)
+    (compositor_name, shm_name, xdg_name)
 }
 
 fn bind_global(mut n: Nested, registry: u32, name: u32, iface: [u8], version: u32, id: u32) {
     let at = begin_req(mut n, registry, 0)
-    labcandy.wire.put_u32(mut n.out, name)
-    labcandy.wire.put_u32(mut n.out, iface.len().to_u32() + 1)
-    labcandy.wire.put_string(mut n.out, iface)
-    labcandy.wire.put_u32(mut n.out, version)
-    labcandy.wire.put_u32(mut n.out, id)
+    wlood.wire.put_u32(mut n.out, name)
+    wlood.wire.put_u32(mut n.out, iface.len().to_u32() + 1)
+    wlood.wire.put_string(mut n.out, iface)
+    wlood.wire.put_u32(mut n.out, version)
+    wlood.wire.put_u32(mut n.out, id)
     finish_req(mut n, at, registry, 0)
 }
 
@@ -133,7 +139,7 @@ pub fn close(move n: Nested) needs { std.os.Libc } {
 
 /// Connect to the host compositor at `socket_path` and create the
 /// output surface plus its wl_shm buffer of `width` x `height`.
-pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { labcandy.fdpass.FdPass, std.sys.Unix, std.sys.Env, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.fdpass.FdPass, std.sys.Unix, std.sys.Env, std.os.Libc, std.sys.Fs, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let fd = std.sys.Unix.connect(socket_path)?
     let n = Nested {
         fd,
@@ -144,46 +150,73 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { labcand
         height,
         surface: 0,
         buffer: 0,
+        xdg_surface: 0,
+        toplevel: 0,
         connected: false,
         next_id: 10,
     }
     errdefer close(move n)
-    let (compositor_name, shm_name) = handshake(mut n)?
+    let (compositor_name, shm_name, xdg_name) = handshake(mut n)?
     if compositor_name == 0 || shm_name == 0 {
         fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: socket_path.clone() }
     }
     let compositor = alloc_id(mut n)
     let shm = alloc_id(mut n)
+    let xdg_base = alloc_id(mut n)
     bind_global(mut n, 2, compositor_name, b"wl_compositor", 4, compositor)
     bind_global(mut n, 2, shm_name, b"wl_shm", 1, shm)
+    if xdg_name != 0 {
+        bind_global(mut n, 2, xdg_name, b"xdg_wm_base", 2, xdg_base)
+    }
     let surface = alloc_id(mut n)
     let at = begin_req(mut n, compositor, 0)
-    labcandy.wire.put_u32(mut n.out, surface)
+    wlood.wire.put_u32(mut n.out, surface)
     finish_req(mut n, at, compositor, 0)
+    // A bare wl_surface is not mapped by wlroots hosts: wrap it in
+    // an xdg toplevel so the host opens a real window for us.
+    let xdg_surface = alloc_id(mut n)
+    let toplevel = alloc_id(mut n)
+    if xdg_name != 0 {
+        let ax = begin_req(mut n, xdg_base, 2) // get_xdg_surface(surface)
+        wlood.wire.put_u32(mut n.out, xdg_surface)
+        wlood.wire.put_u32(mut n.out, surface)
+        finish_req(mut n, ax, xdg_base, 2)
+        let ay = begin_req(mut n, xdg_surface, 1) // get_toplevel
+        wlood.wire.put_u32(mut n.out, toplevel)
+        finish_req(mut n, ay, xdg_surface, 1)
+        let az = begin_req(mut n, toplevel, 2) // set_title
+        wlood.wire.put_u32(mut n.out, 9)
+        wlood.wire.put_string(mut n.out, b"wlood")
+        finish_req(mut n, az, toplevel, 2)
+        let aw = begin_req(mut n, toplevel, 3) // set_app_id
+        wlood.wire.put_u32(mut n.out, 9)
+        wlood.wire.put_string(mut n.out, b"wlood")
+        finish_req(mut n, aw, toplevel, 3)
+    }
     flush(mut n)
     // Backing file for the pool: any mmap-able fd works for wl_shm.
     let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-    let path = "${runtime}/labcandy-frame"
+    let path = "${runtime}/wlood-frame"
     let file = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
     let size = width.to_u64() * height.to_u64() * 4
     try { std.sys.Fs.truncate(file, size)? } catch { std.sys.IoError { .. } => {} }
     let map = try { std.sys.mmap_shm_rw_fd(file)? } catch { std.sys.IoError { .. } => std.SharedReadWriteMap.empty() }
     let pool = alloc_id(mut n)
     let at2 = begin_req(mut n, shm, 0)
-    labcandy.wire.put_u32(mut n.out, pool)
-    labcandy.wire.put_i32(mut n.out, size.to_i64().to_i32())
+    wlood.wire.put_u32(mut n.out, pool)
+    wlood.wire.put_i32(mut n.out, size.to_i64().to_i32())
     finish_req(mut n, at2, shm, 0)
     let raw = file.borrow().raw_fd()
     std.Vec.push(mut n.out_fds, raw)
     flush(mut n)
     let buffer = alloc_id(mut n)
     let at3 = begin_req(mut n, pool, 0)
-    labcandy.wire.put_u32(mut n.out, buffer)
-    labcandy.wire.put_i32(mut n.out, 0)
-    labcandy.wire.put_i32(mut n.out, width.to_i32())
-    labcandy.wire.put_i32(mut n.out, height.to_i32())
-    labcandy.wire.put_i32(mut n.out, (width * 4).to_i32())
-    labcandy.wire.put_u32(mut n.out, 0) // WL_SHM_FORMAT_ARGB8888
+    wlood.wire.put_u32(mut n.out, buffer)
+    wlood.wire.put_i32(mut n.out, 0)
+    wlood.wire.put_i32(mut n.out, width.to_i32())
+    wlood.wire.put_i32(mut n.out, height.to_i32())
+    wlood.wire.put_i32(mut n.out, (width * 4).to_i32())
+    wlood.wire.put_u32(mut n.out, 0) // WL_SHM_FORMAT_ARGB8888
     finish_req(mut n, at3, pool, 0)
     flush(mut n)
     std.os.close_quiet(move file)
@@ -191,13 +224,76 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { labcand
     std.SharedReadWriteMap.close(move old_map)?
     n.surface = surface
     n.buffer = buffer
+    n.xdg_surface = if xdg_name != 0 { xdg_surface } else { 0 }
+    n.toplevel = if xdg_name != 0 { toplevel } else { 0 }
     n.connected = true
+    if xdg_name != 0 {
+        // Attach + commit once so the host sends xdg configure,
+        // then ack it. After this the surface is mapped.
+        commit_buffer(mut n)
+        let serial = wait_configure(mut n, xdg_surface)
+        let at4 = begin_req(mut n, xdg_surface, 4) // ack_configure
+        wlood.wire.put_u32(mut n.out, serial)
+        finish_req(mut n, at4, xdg_surface, 4)
+        flush(mut n)
+    }
     n
+}
+
+/// Attach the (still blank) buffer and commit, without copying pixels.
+fn commit_buffer(mut n: Nested) needs { wlood.fdpass.FdPass } {
+    let at = begin_req(mut n, n.surface, 1) // attach(buffer, 0, 0)
+    wlood.wire.put_u32(mut n.out, n.buffer)
+    wlood.wire.put_fixed(mut n.out, 0)
+    wlood.wire.put_fixed(mut n.out, 0)
+    finish_req(mut n, at, n.surface, 1)
+    let at2 = begin_req(mut n, n.surface, 9) // damage_buffer(0,0,w,h)
+    wlood.wire.put_i32(mut n.out, 0)
+    wlood.wire.put_i32(mut n.out, 0)
+    wlood.wire.put_i32(mut n.out, n.width.to_i32())
+    wlood.wire.put_i32(mut n.out, n.height.to_i32())
+    finish_req(mut n, at2, n.surface, 9)
+    let at3 = begin_req(mut n, n.surface, 6) // commit
+    finish_req(mut n, at3, n.surface, 6)
+    flush(mut n)
+}
+
+/// Read host events until xdg_surface.configure arrives; return its serial.
+fn wait_configure(mut n: Nested, xdg_surface: u32) -> u32 needs { wlood.fdpass.FdPass } {
+    let buf = std.buf.filled(65536, 0u8)
+    let fd_buf = std.buf.filled(28, 0i32)
+    let nfds_out = std.buf.filled(1, 0u32)
+    let raw = n.fd.borrow().raw_fd()
+    let serial = 0u32
+    let got = false
+    while !got {
+        let count = wlood.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
+        if count <= 0 {
+            break
+        }
+        let view = std.buf.view_of(buf)
+        let total = count.to_u64()
+        let at = 0u64
+        while at + 8 <= total {
+            let h = wlood.wire.decode_header(view, at)
+            if h is .Some(hh) {
+                if hh.object == xdg_surface && hh.opcode == 0 {
+                    let r = wlood.wire.Reader { bytes: view[at + 8 .. at + hh.size.to_u64()], pos: 0 }
+                    serial = wlood.wire.read_u32(mut r) ?? 0
+                    got = true
+                }
+                at = at + hh.size.to_u64()
+            } else {
+                break
+            }
+        }
+    }
+    serial
 }
 
 /// Copy the compositor framebuffer into the host buffer, attach it,
 /// damage the whole surface and commit.
-pub fn present(mut n: Nested, frame: labcandy.scene.Frame) needs { labcandy.fdpass.FdPass } {
+pub fn present(mut n: Nested, frame: wlood.scene.Frame) needs { wlood.fdpass.FdPass } {
     if !n.connected {
         return
     }
@@ -218,15 +314,15 @@ pub fn present(mut n: Nested, frame: labcandy.scene.Frame) needs { labcandy.fdpa
         .None => {},
     }
     let at = begin_req(mut n, n.surface, 1) // attach(buffer, 0, 0)
-    labcandy.wire.put_u32(mut n.out, n.buffer)
-    labcandy.wire.put_fixed(mut n.out, 0)
-    labcandy.wire.put_fixed(mut n.out, 0)
+    wlood.wire.put_u32(mut n.out, n.buffer)
+    wlood.wire.put_fixed(mut n.out, 0)
+    wlood.wire.put_fixed(mut n.out, 0)
     finish_req(mut n, at, n.surface, 1)
     let at2 = begin_req(mut n, n.surface, 9) // damage_buffer(0,0,w,h)
-    labcandy.wire.put_i32(mut n.out, 0)
-    labcandy.wire.put_i32(mut n.out, 0)
-    labcandy.wire.put_i32(mut n.out, n.width.to_i32())
-    labcandy.wire.put_i32(mut n.out, n.height.to_i32())
+    wlood.wire.put_i32(mut n.out, 0)
+    wlood.wire.put_i32(mut n.out, 0)
+    wlood.wire.put_i32(mut n.out, n.width.to_i32())
+    wlood.wire.put_i32(mut n.out, n.height.to_i32())
     finish_req(mut n, at2, n.surface, 9)
     let at3 = begin_req(mut n, n.surface, 6) // commit
     finish_req(mut n, at3, n.surface, 6)

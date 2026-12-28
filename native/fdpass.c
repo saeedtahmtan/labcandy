@@ -13,7 +13,7 @@
 /* Receive up to len bytes and up to maxfds descriptors.
  * On success returns bytes read (>=0) and stores the descriptor count
  * in *nfds_out. Returns -1 with errno preserved on error. */
-int64_t labcandy_recv_fds(int fd, uint8_t *buf, uint64_t len,
+int64_t wlood_recv_fds(int fd, uint8_t *buf, uint64_t len,
                           int32_t *fds, uint64_t maxfds, uint32_t *nfds_out)
 {
     char control[CMSG_SPACE(sizeof(int32_t) * 28)];
@@ -49,7 +49,7 @@ int64_t labcandy_recv_fds(int fd, uint8_t *buf, uint64_t len,
 /* Send len bytes plus nfds descriptors (may be 0). Returns bytes
  * written or -1 with errno preserved. Retries short writes for the
  * data portion by looping in the caller (messages here are small). */
-int64_t labcandy_send_fds(int fd, const uint8_t *buf, uint64_t len,
+int64_t wlood_send_fds(int fd, const uint8_t *buf, uint64_t len,
                           const int32_t *fds, uint64_t nfds)
 {
     char control[CMSG_SPACE(sizeof(int32_t) * 28)];

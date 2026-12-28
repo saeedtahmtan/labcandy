@@ -1,4 +1,4 @@
-# labcandy
+# wlood
 
 A macOS-like Wayland compositor written entirely in [Blood](https://blood-lang.org/),
 using only Blood itself: its standard library, its FFI layer for the one
@@ -23,7 +23,7 @@ branch and is no longer developed.
 | `fdpass.blood` + `native/fdpass.c` | `SCM_RIGHTS` send/receive via Blood FFI |
 | `server.blood` | Object table and request dispatch (display, registry, surfaces, shm, xdg-shell, seat, output) |
 | `scene.blood` | Software framebuffer: client blits + SSD decoration (border, titlebar, soft shadow) |
-| `nested.blood` | Optional nested output: labcandy as a Wayland client of the host compositor, presenting frames in a host window |
+| `nested.blood` | Optional nested output: wlood as a Wayland client of the host compositor, presenting frames in a host window |
 | `protocols.blood` | Protocol coverage table (`all()`) and per-protocol tests |
 
 ## Build and run
@@ -40,13 +40,13 @@ Clients connect to `$XDG_RUNTIME_DIR/wayland-1` as usual.
 To inspect it nested inside your current session (so you can see a
 window), give it a distinct socket name and point it at the host:
 
-    LABCANDY_SOCKET=wayland-9 \
-    LABCANDY_HOST_SOCKET=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY \
+    WLOOD_SOCKET=wayland-9 \
+    WLOOD_HOST_SOCKET=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY \
     blood run --dev
     # then, in another terminal:
     WAYLAND_DISPLAY=wayland-9 foot    # or kitty, weston-terminal, ...
 
-Without `LABCANDY_HOST_SOCKET` it runs headless: frames render into
+Without `WLOOD_HOST_SOCKET` it runs headless: frames render into
 the framebuffer but are not displayed.
 
 ## Status / roadmap
