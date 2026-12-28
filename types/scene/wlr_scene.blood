@@ -55,7 +55,7 @@ pub struct Node {
 pub struct Scene {
     pub nodes: Vec<Node>,
     pub root: u64,
-    pub ring: wlood.util.damage.DamageRing,
+    pub ring: wlood.types.wlr_damage_ring.DamageRing,
     pub next_buffer: u64,
     pub bg: u32,
 }
@@ -75,7 +75,7 @@ fn base_node(parent: i64, kind: NodeKind, x: i64, y: i64) -> Node {
 pub fn create_scene(bg: u32) -> Scene {
     let s = Scene {
         nodes: std.Vec.new(), root: 0,
-        ring: wlood.util.damage.new_ring(2), next_buffer: 0, bg,
+        ring: wlood.types.wlr_damage_ring.new_ring(2), next_buffer: 0, bg,
     }
     s.nodes.push(base_node(-1, NodeKind.Tree, 0, 0))
     s
@@ -131,7 +131,7 @@ fn damage_node(mut s: Scene, idx: u64) {
     if is_visible_chain(s, idx) {
         let r = node_rect(s, idx)
         if r.x1 > r.x0 && r.y1 > r.y0 {
-            s.ring = wlood.util.damage.ring_add_rect(move s.ring, r)
+            s.ring = wlood.types.wlr_damage_ring.ring_add_rect(move s.ring, r)
         }
     }
 }
@@ -426,9 +426,9 @@ fn walk(s: Scene, mut f: Frame, idx: u64, ancestors_enabled: bool) {
 /// damaged rects to bg, walks the tree painter-order.
 pub fn render(mut s: Scene, mut f: Frame) -> wlood.util.region.Region {
     let slot = s.next_buffer
-    let acc = wlood.util.damage.accumulate(s.ring, slot)
-    let clipped = wlood.util.damage.clip(acc, f.w, f.h)
-    if wlood.util.damage.is_empty(clipped) {
+    let acc = wlood.types.wlr_damage_ring.accumulate(s.ring, slot)
+    let clipped = wlood.types.wlr_damage_ring.clip(acc, f.w, f.h)
+    if wlood.types.wlr_damage_ring.is_empty(clipped) {
         return clipped
     }
     for r in clipped.rects.view_of() {
@@ -451,7 +451,7 @@ pub fn render(mut s: Scene, mut f: Frame) -> wlood.util.region.Region {
     f.clip_y0 = 0
     f.clip_x1 = f.w
     f.clip_y1 = f.h
-    s.ring = wlood.util.damage.commit_buffer(move s.ring, slot, move wlood.util.region.Region { rects: clipped.rects.clone() })
+    s.ring = wlood.types.wlr_damage_ring.commit_buffer(move s.ring, slot, move wlood.util.region.Region { rects: clipped.rects.clone() })
     s.next_buffer = if slot == 0 { 1 } else { 0 }
     clipped
 }
@@ -469,7 +469,7 @@ test "scene tree: nested offsets, move damage, disable hides" {
     assert f.pixels[(17u64 * 64 + 17)] == 0xff00ff00u32
     assert f.pixels[(14u64 * 64 + 14)] == 0xff202020u32
     let p2 = render(mut s, mut f)
-    assert wlood.util.damage.is_empty(p2)
+    assert wlood.types.wlr_damage_ring.is_empty(p2)
     set_position(mut s, buf, 20, 20)
     let _ = render(mut s, mut f)
     assert f.pixels[(17u64 * 64 + 17)] == 0xff202020u32

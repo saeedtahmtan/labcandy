@@ -92,10 +92,10 @@ glue modules are marked `extra`.
 | `test/test_vulkan_stage_buffer.c` | `test/test_vulkan_stage_buffer.blood` | pending |
 | `tinywl/tinywl.c` | `tinywl/tinywl.blood` | pending |
 | `types/buffer/buffer.c` | `types/buffer/buffer.blood` | converted: lock/drop/destroy deferral, data-ptr gating, release/destroy listener tokens, is_opaque, get_shm/dmabuf/format |
-| `types/buffer/client.c` | `types/buffer/client.blood` | pending (needs wl_resource protocol layer) |
-| `types/buffer/dmabuf.c` | `types/buffer/dmabuf.blood` | pending (needs types/wlr_buffer dmabuf + linux-dmabuf protocol) |
+| `types/buffer/client.c` | `types/buffer/client.blood` | pending |
+| `types/buffer/dmabuf.c` | `types/buffer/dmabuf.blood` | pending |
 | `types/buffer/readonly_data.c` | `types/buffer/readonly_data.blood` | converted: readonly data buffer (owned copy; drop always ok) |
-| `types/buffer/resource.c` | `types/buffer/resource.blood` | pending (wl_resource management layer) |
+| `types/buffer/resource.c` | `types/buffer/resource.blood` | pending |
 | `types/data_device/wlr_data_device.c` | `types/data_device/wlr_data_device.blood` | pending |
 | `types/data_device/wlr_data_offer.c` | `types/data_device/wlr_data_offer.blood` | pending |
 | `types/data_device/wlr_data_source.c` | `types/data_device/wlr_data_source.blood` | pending |
@@ -114,7 +114,7 @@ glue modules are marked `extra`.
 | `types/scene/output_layout.c` | `types/scene/output_layout.blood` | converted: scene-output layout binding + position sync on layout change |
 | `types/scene/subsurface_tree.c` | `types/scene/subsurface_tree.blood` | pending |
 | `types/scene/surface.c` | `types/scene/surface.blood` | pending |
-| `types/scene/wlr_scene.c` | `types/scene/scene.blood` | see scene.c above |
+| `types/scene/wlr_scene.c` | `types/scene/wlr_scene.blood` | converted (core): node tree (tree/buffer/rect), parent walks, damage-on-mutate into DamageRing, painter-order render scissored to damage, plain-radius buffer clipping, raise/destroy; surface/text/shadow node kinds pending their files |
 | `types/scene/xdg_shell.c` | `types/scene/xdg_shell.blood` | pending |
 | `types/seat/wlr_seat.c` | `types/seat/wlr_seat.blood` | pending |
 | `types/seat/wlr_seat_keyboard.c` | `types/seat/wlr_seat_keyboard.blood` | pending |
@@ -131,7 +131,7 @@ glue modules are marked `extra`.
 | `types/wlr_content_type_v1.c` | `types/wlr_content_type_v1.blood` | pending |
 | `types/wlr_cursor.c` | `types/wlr_cursor.blood` | pending |
 | `types/wlr_cursor_shape_v1.c` | `types/wlr_cursor_shape_v1.blood` | pending |
-| `types/wlr_damage_ring.c` | `types/wlr_damage_ring.blood` | pending |
+| `types/wlr_damage_ring.c` | `types/wlr_damage_ring.blood` | converted: DamageRing accumulate/commit on util/region algebra, tested |
 | `types/wlr_data_control_v1.c` | `types/wlr_data_control_v1.blood` | pending |
 | `types/wlr_drm.c` | `types/wlr_drm.blood` | pending |
 | `types/wlr_drm_lease_v1.c` | `types/wlr_drm_lease_v1.blood` | pending |
@@ -233,6 +233,7 @@ glue modules are marked `extra`.
 | `xwayland/xwm.c` | `xwayland/xwm.blood` | pending |
 
 | (extra) | `util/eventloop.blood` | foundation: unified PollBatch poll over backend+client fds |
+| (extra) | `render/drm_fourcc.blood` | DRM_FORMAT_* fourcc constants parsed from linux drm_fourcc.h (system header in C wlroots) |
 | (extra) | `main.blood` | entry stub; replaced by backend/compositor wiring as ports land |
 
 Total wlroots `.c` files: 223
