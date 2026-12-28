@@ -217,6 +217,7 @@ pub struct Conn {
     pub last_ptr_x: i64
     pub last_ptr_y: i64
     pub last_ptr_has: bool
+    pub pending_damage: Vec<wlood.server.WinRect>
 }
 
 /// Multi-client serve loop: accept new guests while existing ones
@@ -263,6 +264,7 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 pending: std.Vec.new(), pending_fds: std.Vec.new(),
                 last_cursor_has: false, last_cursor_buf: 0, last_cursor_hx: 0, last_cursor_hy: 0, dead: false,
                 cursor_sent: false, last_ptr_x: -100, last_ptr_y: -100, last_ptr_has: false, rank: new_rank,
+                pending_damage: std.Vec.new(),
             })
         }
         // Receive + dispatch per client; disconnects become zombies.
@@ -397,6 +399,9 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
         }
         let dmi = 0u64
         while dmi < conns.len() {
+            for r in conns[dmi].pending_damage.view_of() {
+                damages.push(r)
+            }
             if !conns[dmi].dead {
                 for r in wlood.server.damage_rects(mut conns[dmi].client) {
                     damages.push(r)
@@ -484,6 +489,7 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                     conns[mi].last_ptr_x = conns[mi].client.ptr_x
                     conns[mi].last_ptr_y = conns[mi].client.ptr_y
                 }
+                conns[mi].pending_damage = std.Vec.new()
                 mi = mi + 1
             }
             last_present_ns = present_timer.elapsed_ns()
@@ -515,6 +521,10 @@ fn cleanup_conn(mut c: Conn) -> Vec<wlood.server.WinRect> needs { std.os.Libc } 
     std.os.close_quiet(std.os.from_raw(raw))
     wlood.server.close_client_inplace(mut c.client)
     c.dead = true
+    // Persist the vacated rects until a present actually lands:
+    // cleanup damage is one-shot, and a throttled present would
+    // otherwise drop it and leave the closed window on screen.
+    c.pending_damage = rects.clone()
     c.pending = std.Vec.new()
     c.pending_fds = std.Vec.new()
     rects
