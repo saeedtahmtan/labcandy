@@ -65,7 +65,7 @@ pub enum Obj {
     Shm
     Seat
     Output { version: u32 }
-    Pointer { surface: u32, cursor_buffer: u32, hot_x: i32, hot_y: i32 }
+    Pointer { surface: u32, cursor_surface: u32, hot_x: i32, hot_y: i32 }
     Keyboard
     Region
     Subcompositor
@@ -206,7 +206,7 @@ fn consume_old(move old: Obj) needs { std.os.Libc } {
         Obj.Shm => {},
         Obj.Seat => {},
         Obj.Output { version: _ } => {},
-        Obj.Pointer { surface: _, cursor_buffer: _, hot_x: _, hot_y: _ } => {},
+        Obj.Pointer { surface: _, cursor_surface: _, hot_x: _, hot_y: _ } => {},
         Obj.Keyboard => {},
         Obj.Region => {},
         Obj.Subcompositor => {},
@@ -905,7 +905,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             match h.opcode {
                 0 => { // get_pointer: new id
                     let id = wlood.wire.read_u32(mut r)?
-                    push_object(mut c, id, Obj.Pointer { surface: 0, cursor_buffer: 0, hot_x: 0, hot_y: 0 })
+                    push_object(mut c, id, Obj.Pointer { surface: 0, cursor_surface: 0, hot_x: 0, hot_y: 0 })
                 }
                 1 => { // get_keyboard: new id; send keymap + repeat_info
                     let id = wlood.wire.read_u32(mut r)?
@@ -959,15 +959,14 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
             }
             put_back(mut c, h.object, Obj.Seat)
         }
-        Obj.Pointer { surface, cursor_buffer, hot_x, hot_y } => {
+        Obj.Pointer { surface, cursor_surface, hot_x, hot_y } => {
             match h.opcode {
                 0 => { // set_cursor: serial, surface, hotspot_x, hotspot_y
                     let _serial = wlood.wire.read_u32(mut r) ?? 0
                     let csurf = wlood.wire.read_u32(mut r) ?? 0
                     let hx = wlood.wire.read_i32(mut r) ?? 0
                     let hy = wlood.wire.read_i32(mut r) ?? 0
-                    let cbuf = if csurf != 0 { surface_buffer_of(c, csurf) } else { 0 }
-                    put_back(mut c, h.object, Obj.Pointer { surface, cursor_buffer: cbuf, hot_x: hx, hot_y: hy })
+                    put_back(mut c, h.object, Obj.Pointer { surface, cursor_surface: csurf, hot_x: hx, hot_y: hy })
                 }
                 1 => { // release (v3+)
                     send_delete_id(mut c, h.object)
@@ -975,7 +974,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     return
                 }
                 _ => {
-                    put_back(mut c, h.object, Obj.Pointer { surface, cursor_buffer, hot_x, hot_y })
+                    put_back(mut c, h.object, Obj.Pointer { surface, cursor_surface, hot_x, hot_y })
                 }
             }
         }
@@ -1688,7 +1687,7 @@ const OUTPUT_H: u32 = 720
 
 fn find_ptr_obj(c: Client) -> u32 {
     for entry in c.entries {
-        if entry.obj is .Pointer { surface: _, cursor_buffer: _, hot_x: _, hot_y: _ } {
+        if entry.obj is .Pointer { surface: _, cursor_surface: _, hot_x: _, hot_y: _ } {
             return entry.id
         }
     }
@@ -1824,18 +1823,19 @@ fn send_kb_modifiers_zero(mut c: Client, kb_obj: u32) {
     emit_end(mut c, at, kb_obj, 3)
 }
 
-/// Forward one normalized nested-host input event (see
-/// wlood.nested.InputEvent kinds) to this client's seat objects.
-pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
-    let ptr_obj = find_ptr_obj(c)
-    let kb_obj = find_kb_obj(c)
-    if ev.kind == 1 {
-        // pointer enter: focus follows the pointer.
+fn ptr_do_enter(mut c: Client, ev: wlood.nested.InputEvent, ptr_obj: u32, kb_obj: u32) {        // pointer enter: focus follows the pointer.
         let px = (ev.x / 256).to_i64()
         let py = (ev.y / 256).to_i64()
         let (surf, sx, sy) = surface_at(c, px, py)
         if surf == 0 {
             return
+        }
+        if ptr_obj != 0 && c.ptr_surface != 0 && c.ptr_surface != surf {
+            let atl = emit_begin(mut c, ptr_obj, 1)
+            wlood.wire.put_u32(mut c.out, next_serial(mut c))
+            wlood.wire.put_u32(mut c.out, c.ptr_surface)
+            emit_end(mut c, atl, ptr_obj, 1)
+            send_ptr_frame(mut c, ptr_obj)
         }
         if c.kb_surface != 0 && c.kb_surface != surf && kb_obj != 0 {
             let at = emit_begin(mut c, kb_obj, 1)
@@ -1864,13 +1864,25 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             emit_end(mut c, at, kb_obj, 0)
             send_kb_modifiers_zero(mut c, kb_obj)
         }
+}
+
+/// Forward one normalized nested-host input event (see
+/// wlood.nested.InputEvent kinds) to this client's seat objects.
+pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
+    if ev.kind >= 1 && ev.kind <= 5 {
+        c.dirty = true // cursor/pointer changes need a repaint
+    }
+    let ptr_obj = find_ptr_obj(c)
+    let kb_obj = find_kb_obj(c)
+    if ev.kind == 1 {
+        ptr_do_enter(mut c, ev, ptr_obj, kb_obj)
     } else if ev.kind == 2 {
         // pointer leave
         if ptr_obj != 0 && c.ptr_surface != 0 {
-            let at = emit_begin(mut c, ptr_obj, 3)
+            let at = emit_begin(mut c, ptr_obj, 1)
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, c.ptr_surface)
-            emit_end(mut c, at, ptr_obj, 3)
+            emit_end(mut c, at, ptr_obj, 1)
             send_ptr_frame(mut c, ptr_obj)
         }
         if kb_obj != 0 && c.kb_surface != 0 {
@@ -1884,8 +1896,27 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
         c.ptr_x = -100
         c.ptr_y = -100
     } else if ev.kind == 3 {
-        // pointer motion (surface-local fixed coords)
-        if ptr_obj != 0 && c.ptr_surface != 0 {
+        // pointer motion: re-hit-test (host sends enter only once per
+        // window entry; motion into a surface must acquire focus here)
+        let mpx = (ev.x / 256).to_i64()
+        let mpy = (ev.y / 256).to_i64()
+        let (hit, _, _) = surface_at(c, mpx, mpy)
+        if hit != c.ptr_surface {
+            if hit == 0 {
+                if ptr_obj != 0 && c.ptr_surface != 0 {
+                    let at = emit_begin(mut c, ptr_obj, 1)
+                    wlood.wire.put_u32(mut c.out, next_serial(mut c))
+                    wlood.wire.put_u32(mut c.out, c.ptr_surface)
+                    emit_end(mut c, at, ptr_obj, 1)
+                    send_ptr_frame(mut c, ptr_obj)
+                }
+                c.ptr_surface = 0
+                c.ptr_x = mpx
+                c.ptr_y = mpy
+            } else {
+                ptr_do_enter(mut c, ev, ptr_obj, kb_obj)
+            }
+        } else if ptr_obj != 0 && c.ptr_surface != 0 {
             c.ptr_x = (ev.x / 256).to_i64()
             c.ptr_y = (ev.y / 256).to_i64()
             let (sx, sy) = surface_pos_of(c, c.ptr_surface)
@@ -2020,8 +2051,8 @@ pub fn render(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc }
         let cursor_buf = 0u32
         let cursor_hot = (0i32, 0i32)
         for entry in c.entries {
-            if entry.obj is .Pointer { cursor_buffer: cb, hot_x: hx, hot_y: hy, surface: _ } {
-                cursor_buf = cb
+            if entry.obj is .Pointer { cursor_surface: cs, hot_x: hx, hot_y: hy, surface: _ } {
+                cursor_buf = surface_buffer_of(c, cs)
                 cursor_hot = (hx, hy)
             }
         }
