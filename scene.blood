@@ -54,13 +54,30 @@ pub fn shade_pixel(mut f: Frame, x: i64, y: i64, shadow: u32, alpha: f64) {
     set_pixel(mut f, x, y, 0xff000000 | r << 16 | g << 8 | b)
 }
 
-/// Copy a client `wl_shm` buffer into the frame at (dx, dy).
+/// Copy a client `wl_shm` buffer into the frame at (dx, dy),
+/// clipping pixels outside the rounded rect (same corner radius
+/// as the decoration) so client corners never poke past the frame.
 /// Source pixels are read one by one for now.
-pub fn blit(mut f: Frame, src: std.SharedReadMap, stride: u64, width: u64, height: u64, dx: i64, dy: i64) {
+pub fn blit(mut f: Frame, src: std.SharedReadMap, stride: u64, width: u64, height: u64, dx: i64, dy: i64, radius: f64) {
+    let cx = dx.to_f64() + width.to_f64() / 2.0
+    let cy = dy.to_f64() + height.to_f64() / 2.0
+    let hx = width.to_f64() / 2.0
+    let hy = height.to_f64() / 2.0
+    let r = if radius > hx { hx } else if radius > hy { hy } else { radius }
+    let ri = width.to_i64()
+    let rj = height.to_i64()
     for row in 0..height {
         for col in 0..width {
-            let px = src.load_u32_le(row * stride + col * 4)
-            set_pixel(mut f, dx + col.to_i64(), dy + row.to_i64(), px)
+            let px = dx + col.to_i64()
+            let py = dy + row.to_i64()
+            // Only pixels near a corner can fall outside the arc.
+            let near_corner = (col.to_i64() < r.to_i64() || col.to_i64() >= ri - r.to_i64())
+                && (row.to_i64() < r.to_i64() || row.to_i64() >= rj - r.to_i64())
+            if near_corner && rounded_box_sdf(px.to_f64() + 0.5, py.to_f64() + 0.5, cx, cy, hx, hy, r) > 0.0 {
+                continue
+            }
+            let p = src.load_u32_le(row * stride + col * 4)
+            set_pixel(mut f, px, py, p)
         }
     }
 }

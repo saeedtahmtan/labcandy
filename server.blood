@@ -579,7 +579,7 @@ pub fn render(mut c: Client, mut frame: labcandy.scene.Frame) fails { std.os.Err
         let pool_obj = take_out(mut c, b.pool)
         match move pool_obj {
             .Pool(map) => {
-                labcandy.scene.blit(mut frame, map, b.stride, b.width.to_u64(), b.height.to_u64(), s.x, s.y)
+                labcandy.scene.blit(mut frame, map, b.stride, b.width.to_u64(), b.height.to_u64(), s.x, s.y, 12.0)
                 put_back(mut c, b.pool, Obj.Pool(map))
             }
             other => {
