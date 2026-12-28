@@ -882,10 +882,24 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     // committed screen-space rects (like wlr_surface
                     // commit -> scene damage). Others stay pending.
                     let (cex, cey) = effective_pos(c, s)
+                    // Clip to the attached buffer's extents: clients
+                    // (Mesa/GLFW) send whole-surface damage as
+                    // INT_MAX x INT_MAX, which must never reach the
+                    // renderer unclipped.
+                    let (bw, bh) = match buffer_of(c, s.buffer) {
+                        .Some(bb) => (bb.width, bb.height),
+                        .None => (wlood.server.OUTPUT_W.to_i64(), wlood.server.OUTPUT_H.to_i64()),
+                    }
                     let keep_dm: Vec<DamageReq> = std.Vec.new()
                     for dm in c.surface_damage.view_of() {
                         if dm.surface == h.object {
-                            c.committed_damage.push(WinRect { x0: cex + dm.x, y0: cey + dm.y, x1: cex + dm.x + dm.w, y1: cey + dm.y + dm.h })
+                            let lx0 = if dm.x < 0 { 0 } else if dm.x > bw { bw } else { dm.x }
+                            let ly0 = if dm.y < 0 { 0 } else if dm.y > bh { bh } else { dm.y }
+                            let lx1 = if dm.x + dm.w < lx0 { lx0 } else if dm.x + dm.w > bw { bw } else { dm.x + dm.w }
+                            let ly1 = if dm.y + dm.h < ly0 { ly0 } else if dm.y + dm.h > bh { bh } else { dm.y + dm.h }
+                            if lx1 > lx0 && ly1 > ly0 {
+                                c.committed_damage.push(WinRect { x0: cex + lx0, y0: cey + ly0, x1: cex + lx1, y1: cey + ly1 })
+                            }
                         } else {
                             keep_dm.push(DamageReq { surface: dm.surface, x: dm.x, y: dm.y, w: dm.w, h: dm.h })
                         }

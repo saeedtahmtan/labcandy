@@ -514,6 +514,16 @@ fn cleanup_conn(mut c: Conn) -> Vec<wlood.server.WinRect> needs { std.os.Libc } 
 /// Merge overlapping/touching damage rects (union), so a drag
 /// touching old+new rects renders+presents once over their bbox.
 fn merge_damages(mut damages: Vec<wlood.server.WinRect>) -> Vec<wlood.server.WinRect> {
+    // Clamp every rect to the output first (defense in depth: no
+    // damage rect may exceed the framebuffer, whatever its source).
+    let ci = 0u64
+    while ci < damages.len() {
+        if damages[ci].x0 < 0 { damages[ci].x0 = 0 }
+        if damages[ci].y0 < 0 { damages[ci].y0 = 0 }
+        if damages[ci].x1 > wlood.server.OUTPUT_W.to_i64() { damages[ci].x1 = wlood.server.OUTPUT_W.to_i64() }
+        if damages[ci].y1 > wlood.server.OUTPUT_H.to_i64() { damages[ci].y1 = wlood.server.OUTPUT_H.to_i64() }
+        ci = ci + 1
+    }
     let i = 0u64
     while i < damages.len() {
         let j = i + 1

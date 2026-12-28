@@ -49,16 +49,34 @@ pub fn reset_clip(mut f: Frame) {
 }
 
 pub fn fill_rect(mut f: Frame, x0: i64, y0: i64, x1: i64, y1: i64, color: u32) {
-    for py in y0..y1 {
-        for px in x0..x1 {
+    // Intersect with clip and frame first: an unclipped huge rect
+    // (e.g. INT_MAX client damage) must not loop billions of times.
+    let ix0 = if x0 < f.clip_x0 { f.clip_x0 } else { x0 }
+    let iy0 = if y0 < f.clip_y0 { f.clip_y0 } else { y0 }
+    let ix1 = if x1 > f.clip_x1 { f.clip_x1 } else { x1 }
+    let iy1 = if y1 > f.clip_y1 { f.clip_y1 } else { y1 }
+    let fx1 = if ix1 > f.width.to_i64() { f.width.to_i64() } else { ix1 }
+    let fy1 = if iy1 > f.height.to_i64() { f.height.to_i64() } else { iy1 }
+    let fx0 = if ix0 < 0 { 0 } else { ix0 }
+    let fy0 = if iy0 < 0 { 0 } else { iy0 }
+    for py in fy0..fy1 {
+        for px in fx0..fx1 {
             set_pixel(mut f, px, py, color)
         }
     }
 }
 
 pub fn fill_rect_blend(mut f: Frame, x0: i64, y0: i64, x1: i64, y1: i64, color: u32, alpha: f64) {
-    for py in y0..y1 {
-        for px in x0..x1 {
+    let ix0 = if x0 < f.clip_x0 { f.clip_x0 } else { x0 }
+    let iy0 = if y0 < f.clip_y0 { f.clip_y0 } else { y0 }
+    let ix1 = if x1 > f.clip_x1 { f.clip_x1 } else { x1 }
+    let iy1 = if y1 > f.clip_y1 { f.clip_y1 } else { y1 }
+    let fx1 = if ix1 > f.width.to_i64() { f.width.to_i64() } else { ix1 }
+    let fy1 = if iy1 > f.height.to_i64() { f.height.to_i64() } else { iy1 }
+    let fx0 = if ix0 < 0 { 0 } else { ix0 }
+    let fy0 = if iy0 < 0 { 0 } else { iy0 }
+    for py in fy0..fy1 {
+        for px in fx0..fx1 {
             blend_pixel(mut f, px, py, color, alpha)
         }
     }
