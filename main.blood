@@ -195,47 +195,43 @@ fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { s
     let buf = std.buf.filled(262144, 0u8)
     let fd_buf = std.buf.filled(28, 0i32)
     loop {
+        // Wait briefly for client input so host events stay serviced.
+        let ready = std.os.term_poll(raw, 1, 32)
+        let nfds_out = std.buf.filled(1, 0u32)
+        let fd_pos = 0u64
+        let have_fds = 0u32
+        if ready > 0 {
+            let n = wlood.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
+            if n <= 0 {
+                break
+            }
+            let count = n.to_u64()
+            let fds = std.buf.view_of(fd_buf)
+            have_fds = nfds_out.view_of()[0]
+            let at = 0u64
+            let view = std.buf.view_of(buf)
+            while at + 8 <= count {
+                let header = wlood.wire.decode_header(view, at)
+                if header is .Some(h) {
+                    if h.size.to_u64() < 8 || at + h.size.to_u64() > count {
+                        break // incomplete message: wait for more bytes
+                    }
+                    wlood.server.dispatch(mut client, h, view[at + 8 .. at + h.size.to_u64()], fds[0..have_fds.to_u64()], mut fd_pos)?
+                    at = at + h.size.to_u64()
+                } else {
+                    break
+                }
+            }
+        }
         // Forward nested host input (pointer/keyboard) to the
-        // client's seat, then flush any replies it produced.
+        // client's seat, then flush everything queued — bytes and
+        // their descriptors — in a single sendmsg.
         wlood.nested.poll_events(mut nested)
         let queued = std.mem.replace(mut nested.events, std.Vec.new())
         for ev in move queued {
             wlood.server.dispatch_input(mut client, ev)
         }
-        if client.out.len() > 0 {
-            let _sent = wlood.fdpass.FdPass.send_fds(raw, client.out.view_of(), client.out_fds.view_of())
-            client.out = std.Vec.new()
-            client.out_fds = std.Vec.new()
-        }
-        // Wait briefly for client input so host events stay serviced.
-        let ready = std.os.term_poll(raw, 1, 32)
-        if ready <= 0 {
-            continue
-        }
-        let nfds_out = std.buf.filled(1, 0u32)
-        let n = wlood.fdpass.FdPass.recv_fds(raw, mut std.buf.view_of_mut(mut buf), mut std.buf.view_of_mut(mut fd_buf), mut std.buf.view_of_mut(mut nfds_out))
-        if n <= 0 {
-            break
-        }
-        let count = n.to_u64()
-        let fds = std.buf.view_of(fd_buf)
-        let have_fds = nfds_out.view_of()[0]
-        let fd_pos = 0u64
-        let at = 0u64
-        let view = std.buf.view_of(buf)
-        while at + 8 <= count {
-            let header = wlood.wire.decode_header(view, at)
-            if header is .Some(h) {
-                if h.size.to_u64() < 8 || at + h.size.to_u64() > count {
-                    break // incomplete message: wait for more bytes
-                }
-                wlood.server.dispatch(mut client, h, view[at + 8 .. at + h.size.to_u64()], fds[0..have_fds.to_u64()], mut fd_pos)?
-                at = at + h.size.to_u64()
-            } else {
-                break
-            }
-        }
-        if client.out.len() > 0 {
+        if client.out.len() > 0 || client.out_fds.len() > 0 {
             let _sent = wlood.fdpass.FdPass.send_fds(raw, client.out.view_of(), client.out_fds.view_of())
             client.out = std.Vec.new()
             client.out_fds = std.Vec.new()
@@ -245,12 +241,17 @@ fn serve_client(move conn: std.os.Fd, mut nested: wlood.nested.Nested) needs { s
             wlood.server.render(mut client, mut frame)?
             wlood.nested.present(mut nested, frame)
         }
-        if nfds_out.view_of()[0] > 0 {
+        if have_fds > 0 {
             // Descriptors not consumed by a request this round would
             // leak; close the leftovers.
+            let fds = std.buf.view_of(fd_buf)
             for i in fd_pos..have_fds.to_u64() {
                 std.os.close(std.os.from_raw(fds[i]))?
             }
         }
     }
+    // Client disconnected (or crashed): clear its pixels so the
+    // nested window doesn't keep showing a dead client's frame.
+    wlood.scene.clear(mut frame)
+    wlood.nested.present(mut nested, frame)
 }
