@@ -38,6 +38,12 @@ pub struct ToplevelState {
     pub xdg_surface: u32
     pub title: Vec<u8>
     pub sent_configure: bool
+    pub maximized: bool
+    pub fullscreen: bool
+}
+
+pub struct DataSourceState {
+    pub mimes: Vec<Vec<u8>>
 }
 
 pub struct DmabufParamsState {
@@ -65,6 +71,9 @@ pub enum Obj {
     Subcompositor
     Subsurface { surface: u32, parent: u32 }
     DataManager
+    DataDevice { seat: u32 }
+    DataSource(DataSourceState)
+    DataOffer { source: u32 }
     Dmabuf
     DmabufFeedback
     DmabufParams(DmabufParamsState)
@@ -113,6 +122,8 @@ pub struct Client {
     pub kb_surface: u32
     pub next_synth: u32
     pub held_fds: Vec<std.os.Fd>
+    pub sel_source: u32
+    pub sel_mimes: Vec<Vec<u8>>
 }
 
 pub fn new_client() -> Client needs { std.os.Libc } {
@@ -129,6 +140,8 @@ pub fn new_client() -> Client needs { std.os.Libc } {
         kb_surface: 0,
         next_synth: 0x40000000,
         held_fds: std.Vec.new(),
+        sel_source: 0,
+        sel_mimes: std.Vec.new(),
     }
     push_object(mut c, 1, Obj.Display)
     c
@@ -193,6 +206,9 @@ fn consume_old(move old: Obj) needs { std.os.Libc } {
         Obj.Subcompositor => {},
         Obj.Subsurface { surface: _, parent: _ } => {},
         Obj.DataManager => {},
+        Obj.DataDevice { seat: _ } => {},
+        Obj.DataSource(_) => {},
+        Obj.DataOffer { source: _ } => {},
         Obj.Presentation => {},
         Obj.FracManager => {},
         Obj.FracSurface => {},
@@ -434,6 +450,11 @@ fn send_output_events(mut c: Client, output: u32, version: u32) {
     wlood.wire.put_i32(mut c.out, 720)
     wlood.wire.put_i32(mut c.out, 60000)
     emit_end(mut c, at, output, 1)
+    if version >= 2 {
+        at = emit_begin(mut c, output, 3) // scale
+        wlood.wire.put_i32(mut c.out, 1)
+        emit_end(mut c, at, output, 3)
+    }
     if version >= 4 {
         at = emit_begin(mut c, output, 4) // name (v4)
         wlood.wire.put_len_string(mut c.out, b"wlood-0")
@@ -454,7 +475,7 @@ fn send_shm_formats(mut c: Client, shm: u32) {
     }
 }
 
-fn send_configure(mut c: Client, toplevel_id: u32, xdg_id: u32, width: i32, height: i32) {
+fn send_configure(mut c: Client, toplevel_id: u32, xdg_id: u32, width: i32, height: i32, maximized: bool, fullscreen: bool) {
     let serial = next_serial(mut c)
     // Order matters: toplevel configure (with bounds), then the
     // xdg_surface configure carrying the serial the client acks.
@@ -465,8 +486,16 @@ fn send_configure(mut c: Client, toplevel_id: u32, xdg_id: u32, width: i32, heig
     at = emit_begin(mut c, toplevel_id, 0) // xdg_toplevel.configure
     wlood.wire.put_i32(mut c.out, width)
     wlood.wire.put_i32(mut c.out, height)
-    wlood.wire.put_u32(mut c.out, 4) // states array: one u32
-    wlood.wire.put_u32(mut c.out, 1) // ACTIVATED
+    // states array: ACTIVATED(4) always, MAXIMIZED(1)/FULLSCREEN(2) per flags
+    let nstates: u32 = 1 + (if maximized { 1u32 } else { 0u32 }) + (if fullscreen { 1u32 } else { 0u32 })
+    wlood.wire.put_u32(mut c.out, nstates * 4)
+    wlood.wire.put_u32(mut c.out, 4) // ACTIVATED
+    if maximized {
+        wlood.wire.put_u32(mut c.out, 1)
+    }
+    if fullscreen {
+        wlood.wire.put_u32(mut c.out, 2)
+    }
     emit_end(mut c, at, toplevel_id, 0)
     at = emit_begin(mut c, xdg_id, 0) // xdg_surface.configure
     wlood.wire.put_u32(mut c.out, serial)
@@ -481,6 +510,44 @@ pub fn create_pool(mut c: Client, id: u32, move map: std.SharedReadMap) needs { 
 
 // -- dispatch -------------------------------------------------------------
 
+
+
+/// Send the current selection (or its absence) to every data device:
+/// a fresh data_offer object per device when a source is set.
+fn notify_selection(mut c: Client) needs { std.os.Libc } {
+    let devices = std.Vec.new()
+    for entry in c.entries {
+        if entry.obj is .DataDevice { seat: _ } {
+            devices.push(entry.id)
+        }
+    }
+    for dev in devices.view_of() {
+        if c.sel_source == 0 {
+            let at = emit_begin(mut c, dev, 5) // selection(null)
+            wlood.wire.put_u32(mut c.out, 0)
+            emit_end(mut c, at, dev, 5)
+        } else {
+            send_offer_to_device(mut c, dev)
+        }
+    }
+}
+
+fn send_offer_to_device(mut c: Client, device_id: u32) needs { std.os.Libc } {
+    let offer_id = c.next_synth
+    c.next_synth = c.next_synth + 1
+    push_object(mut c, offer_id, Obj.DataOffer { source: c.sel_source })
+    let at = emit_begin(mut c, device_id, 0) // data_offer(offer)
+    wlood.wire.put_u32(mut c.out, offer_id)
+    emit_end(mut c, at, device_id, 0)
+    for mime in c.sel_mimes.view_of() {
+        let at2 = emit_begin(mut c, offer_id, 0) // offer(mime)
+        wlood.wire.put_len_string(mut c.out, mime)
+        emit_end(mut c, at2, offer_id, 0)
+    }
+    let at3 = emit_begin(mut c, device_id, 5) // selection(offer)
+    wlood.wire.put_u32(mut c.out, offer_id)
+    emit_end(mut c, at3, device_id, 5)
+}
 
 /// Pop the next attached fd from this chunk, or -1 when none remain.
 fn take_fd(fds: [i32], mut fd_pos: u64) -> i32 {
@@ -760,6 +827,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                     let id = wlood.wire.read_u32(mut r)?
                     push_object(mut c, id, Obj.Toplevel(ToplevelState {
                         xdg_surface: h.object, title: std.Vec.new(), sent_configure: false,
+                        maximized: false, fullscreen: false,
                     }))
                     // link back: rewrite this entry with the toplevel id
                     put_back(mut c, h.object, Obj.XdgSurface { surface, toplevel: id })
@@ -783,6 +851,38 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                 }
                 3 => { // set_app_id: recorded nowhere yet
                     let _app = wlood.wire.read_string(mut r)?
+                }
+                9 => { // set_maximized
+                    t.maximized = true
+                    let xs = find_xdg_surface(c, h.object)
+                    if xs != 0 {
+                        let (w2, h2) = surface_size(c, t.xdg_surface)
+                        send_configure(mut c, h.object, xs, w2, h2, true, t.fullscreen)
+                    }
+                }
+                10 => { // unset_maximized
+                    t.maximized = false
+                    let xs = find_xdg_surface(c, h.object)
+                    if xs != 0 {
+                        let (w2, h2) = surface_size(c, t.xdg_surface)
+                        send_configure(mut c, h.object, xs, w2, h2, false, t.fullscreen)
+                    }
+                }
+                11 => { // set_fullscreen(output): we have one 1280x720 output
+                    let _output = wlood.wire.read_u32(mut r) ?? 0
+                    t.fullscreen = true
+                    let xs = find_xdg_surface(c, h.object)
+                    if xs != 0 {
+                        send_configure(mut c, h.object, xs, OUTPUT_W.to_i32(), OUTPUT_H.to_i32(), t.maximized, true)
+                    }
+                }
+                12 => { // unset_fullscreen
+                    t.fullscreen = false
+                    let xs = find_xdg_surface(c, h.object)
+                    if xs != 0 {
+                        let (w2, h2) = surface_size(c, t.xdg_surface)
+                        send_configure(mut c, h.object, xs, w2, h2, t.maximized, false)
+                    }
                 }
                 _ => {},
             }
@@ -927,19 +1027,120 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
         }
         Obj.DataManager => {
             match h.opcode {
-                0 => { // create_data_device: new id, seat — tracked, no selection
+                0 => { // create_data_device: new id, seat
                     let id = wlood.wire.read_u32(mut r)?
-                    let _seat = wlood.wire.read_u32(mut r)?
-                    push_object(mut c, id, Obj.Generic)
+                    let seat = wlood.wire.read_u32(mut r)?
+                    push_object(mut c, id, Obj.DataDevice { seat })
+                    if c.sel_source != 0 {
+                        send_offer_to_device(mut c, id)
+                    }
                 }
-                1 => { // create_data_source: new id, mime type — tracked stub
+                1 => { // create_data_source: new id (mimes arrive via offer requests)
                     let id = wlood.wire.read_u32(mut r)?
-                    let _mime = wlood.wire.read_string(mut r) ?? b""
-                    push_object(mut c, id, Obj.Generic)
+                    push_object(mut c, id, Obj.DataSource(DataSourceState { mimes: std.Vec.new() }))
                 }
                 _ => {},
             }
             put_back(mut c, h.object, Obj.DataManager)
+        }
+        Obj.DataDevice { seat } => {
+            match h.opcode {
+                0 => { // start_drag: source, origin, icon, serial — ignored
+                    let _source = wlood.wire.read_u32(mut r) ?? 0
+                    let _origin = wlood.wire.read_u32(mut r) ?? 0
+                    let _icon = wlood.wire.read_u32(mut r) ?? 0
+                    let _serial = wlood.wire.read_u32(mut r) ?? 0
+                }
+                1 => { // set_selection: source (0 = none), serial
+                    let source = wlood.wire.read_u32(mut r)?
+                    let _serial = wlood.wire.read_u32(mut r) ?? 0
+                    c.sel_source = source
+                    c.sel_mimes = std.Vec.new()
+                    if source != 0 {
+                        for entry in c.entries {
+                            if entry.id == source {
+                                if entry.obj is .DataSource(ds) {
+                                    for mime in ds.mimes.view_of() {
+                                        let copy = std.Vec.new()
+                                        for b in mime {
+                                            std.Vec.push_byte(mut copy, b)
+                                        }
+                                        c.sel_mimes.push(copy)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    notify_selection(mut c)
+                }
+                2 => { // release
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.DataDevice { seat })
+        }
+        Obj.DataSource(ds0) => {
+            match h.opcode {
+                0 => { // offer(mime_type)
+                    let mime = wlood.wire.read_string(mut r)?
+                    let ds = ds0
+                    let copy = std.Vec.new()
+                    for b in mime {
+                        std.Vec.push_byte(mut copy, b)
+                    }
+                    ds.mimes.push(copy)
+                    if c.sel_source == h.object {
+                        let copy2 = std.Vec.new()
+                        for b in mime {
+                            std.Vec.push_byte(mut copy2, b)
+                        }
+                        c.sel_mimes.push(copy2)
+                    }
+                    put_back(mut c, h.object, Obj.DataSource(ds))
+                }
+                1 => { // destroy
+                    if c.sel_source == h.object {
+                        c.sel_source = 0
+                        c.sel_mimes = std.Vec.new()
+                        notify_selection(mut c)
+                    }
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                _ => {
+                    put_back(mut c, h.object, Obj.DataSource(ds0))
+                }
+            }
+        }
+        Obj.DataOffer { source } => {
+            match h.opcode {
+                0 => { // accept: serial, mime_type — ignored
+                    let _serial = wlood.wire.read_u32(mut r) ?? 0
+                    let _mime = wlood.wire.read_string(mut r) ?? b""
+                }
+                1 => { // receive: mime_type, fd — ask the source to write into fd
+                    let mime = wlood.wire.read_string(mut r)?
+                    let fd = take_fd(fds, mut fd_pos)
+                    if source != 0 && fd >= 0 {
+                        std.Vec.push(mut c.out_fds, fd)
+                        let at = emit_begin(mut c, source, 1) // wl_data_source.send
+                        wlood.wire.put_len_string(mut c.out, mime)
+                        wlood.wire.put_i32(mut c.out, fd)
+                        emit_end(mut c, at, source, 1)
+                    }
+                }
+                2 => { // destroy
+                    send_delete_id(mut c, h.object)
+                    put_back(mut c, h.object, Obj.Gone)
+                    return
+                }
+                _ => {},
+            }
+            put_back(mut c, h.object, Obj.DataOffer { source })
         }
         Obj.Dmabuf => {
             match h.opcode {
@@ -1106,7 +1307,7 @@ pub fn dispatch(mut c: Client, h: wlood.wire.Header, args: [u8], fds: [i32], mut
                         if entry.obj is .XdgSurface { surface, toplevel: xt } {
                             if xt == toplevel {
                                 let (w, h) = surface_size(c, surface)
-                                send_configure(mut c, toplevel, entry.id, w, h)
+                                send_configure(mut c, toplevel, entry.id, w, h, false, false)
                             }
                         }
                     }
@@ -1365,6 +1566,17 @@ fn maybe_send_layer_configure(mut c: Client, surface_id: u32) {
     }
 }
 
+fn find_xdg_surface(c: Client, toplevel_id: u32) -> u32 {
+    for entry in c.entries {
+        if entry.obj is .XdgSurface { surface: _, toplevel: xt } {
+            if xt == toplevel_id {
+                return entry.id
+            }
+        }
+    }
+    0
+}
+
 fn maybe_send_configure(mut c: Client, surface_id: u32) needs { std.os.Libc } {
     for i in 0..c.entries.len() {
         let entry_id = c.entries[i].id
@@ -1382,8 +1594,10 @@ fn maybe_send_configure(mut c: Client, surface_id: u32) needs { std.os.Libc } {
                 } else {
                     t.sent_configure = true
                     let (w, h) = surface_size(c, surface_id)
+                    let mx = t.maximized
+                    let fs = t.fullscreen
                     put_back(mut c, toplevel, Obj.Toplevel(t))
-                    send_configure(mut c, toplevel, entry_id, w, h)
+                    send_configure(mut c, toplevel, entry_id, w, h, mx, fs)
                     return
                 }
             } else {
