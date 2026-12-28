@@ -1768,6 +1768,17 @@ fn blit_buffer_at(mut c: Client, mut frame: wlood.scene.Frame, buffer_id: u32, x
     }
 }
 
+fn first_top_surface(c: Client) -> u32 {
+    for entry in c.entries {
+        if entry.obj is .Surface(s) {
+            if s.parent == 0 && s.committed != 0 {
+                return entry.id
+            }
+        }
+    }
+    0
+}
+
 /// Forward one normalized nested-host input event (see
 /// wlood.nested.InputEvent kinds) to this client's seat objects.
 pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
@@ -1873,8 +1884,30 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             wlood.wire.put_u32(mut c.out, ev.button)
             emit_end(mut c, at, kb_obj, 3)
         }
+    } else if ev.kind == 6 {
+        // Host keyboard entered our surface: focus the first client
+        // surface if pointer hit-testing hasn't already.
+        if kb_obj != 0 && c.kb_surface == 0 {
+            let surf = first_top_surface(c)
+            if surf != 0 {
+                c.kb_surface = surf
+                let at = emit_begin(mut c, kb_obj, 0)
+                wlood.wire.put_u32(mut c.out, next_serial(mut c))
+                wlood.wire.put_u32(mut c.out, surf)
+                wlood.wire.put_u32(mut c.out, 0)
+                emit_end(mut c, at, kb_obj, 0)
+            }
+        }
+    } else if ev.kind == 7 {
+        // Host keyboard left: drop keyboard focus.
+        if kb_obj != 0 && c.kb_surface != 0 {
+            let at = emit_begin(mut c, kb_obj, 1)
+            wlood.wire.put_u32(mut c.out, next_serial(mut c))
+            wlood.wire.put_u32(mut c.out, c.kb_surface)
+            emit_end(mut c, at, kb_obj, 1)
+            c.kb_surface = 0
+        }
     }
-    // kinds 6/7 (host keyboard enter/leave): focus follows pointer, ignore.
 }
 
 /// Draw every committed surface (decoration first, then pixels) into
