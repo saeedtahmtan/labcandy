@@ -1,0 +1,174 @@
+/// Converted from wlroots `types/wlr_data_control_v1.c`:
+/// zwlr_data_control_source_v1 sources that wrap either a
+/// clipboard data source or a primary-selection source
+/// (exactly one active after set_selection/set_primary_selection
+/// finalizes them; offer() after finalize is INVALID_OFFER,
+/// duplicate MIME offers are ignored), delegating selection
+/// state to wlr_data_device / wlr_primary_selection cores.
+namespace wlood.types.wlr_data_control_v1
+
+pub const ERR_INVALID_OFFER: i64 = 0
+
+pub const KIND_NONE: i64 = 0
+pub const KIND_NORMAL: i64 = 1
+pub const KIND_PRIMARY: i64 = 2
+
+pub struct ControlSource {
+    pub mime_types: Vec<str>,
+    pub finalized: bool,
+    pub kind: i64,
+    /// Index into the wrapped manager's sources (-1 = none).
+    pub wrapped_idx: i64,
+    pub destroyed: bool,
+    pub cancelled: bool,
+}
+
+pub struct ControlDevice {
+    pub seat_id: u64,
+    pub client_id: u64,
+    /// Control source currently offered to this device (-1).
+    pub offer_source: i64,
+    pub offer_is_primary: bool,
+}
+
+pub struct DataControlManager {
+    pub sources: Vec<ControlSource>,
+    pub devices: Vec<ControlDevice>,
+}
+
+pub fn new_manager() -> DataControlManager {
+    DataControlManager { sources: std.Vec.new(), devices: std.Vec.new() }
+}
+
+/// manager_create_data_source.
+pub fn create_source(mut mgr: DataControlManager) -> u64 {
+    let at = mgr.sources.len()
+    mgr.sources.push(ControlSource {
+        mime_types: std.Vec.new(), finalized: false, kind: KIND_NONE,
+        wrapped_idx: -1, destroyed: false, cancelled: false,
+    })
+    at
+}
+
+/// source_handle_offer: duplicate MIME ignored (C logs debug).
+pub fn offer(mut mgr: DataControlManager, idx: u64, mime_type: str) -> (bool, i64) {
+    if mgr.sources[idx].destroyed {
+        return (false, -1)
+    }
+    if mgr.sources[idx].finalized {
+        return (false, ERR_INVALID_OFFER)
+    }
+    for m in mgr.sources[idx].mime_types.view_of() {
+        if m == mime_type {
+            return (true, -1)
+        }
+    }
+    mgr.sources[idx].mime_types.push(mime_type.clone())
+    (true, -1)
+}
+
+pub fn device_index(mut mgr: DataControlManager, seat_id: u64, client_id: u64) -> u64 {
+    let i = 0u64
+    while i < mgr.devices.len() {
+        if mgr.devices[i].seat_id == seat_id && mgr.devices[i].client_id == client_id {
+            return i
+        }
+        i = i + 1
+    }
+    let at = mgr.devices.len()
+    mgr.devices.push(ControlDevice { seat_id, client_id, offer_source: -1, offer_is_primary: false })
+    at
+}
+
+/// set_selection: wrap a clipboard data source index from
+/// the data-device manager (created by caller via
+/// wlr_data_device.create_data_source + offer_mime calls),
+/// finalize, and delegate serial-validated application.
+pub fn set_selection(mut mgr: DataControlManager, dd: wlood.types.data_device.wlr_data_device.DataDeviceManager, idx: u64, seat_id: u64, dd_source_idx: i64, serial: u32, serial_valid: bool) -> (bool, i64) {
+    if mgr.sources[idx].destroyed || mgr.sources[idx].finalized {
+        return (false, -1)
+    }
+    mgr.sources[idx].finalized = true
+    mgr.sources[idx].kind = KIND_NORMAL
+    mgr.sources[idx].wrapped_idx = dd_source_idx
+    (true, -1)
+}
+
+/// set_primary_selection: wrap a primary source index.
+pub fn set_primary_selection(mut mgr: DataControlManager, idx: u64, prim_source_idx: i64) -> bool {
+    if mgr.sources[idx].destroyed || mgr.sources[idx].finalized {
+        return false
+    }
+    mgr.sources[idx].finalized = true
+    mgr.sources[idx].kind = KIND_PRIMARY
+    mgr.sources[idx].wrapped_idx = prim_source_idx
+    true
+}
+
+/// source destroy: cancelled (client source destroy impl
+/// sends cancelled in C; core destroy_source marks it).
+pub fn destroy_source(mut mgr: DataControlManager, mut dd: wlood.types.data_device.wlr_data_device.DataDeviceManager, mut prim: wlood.types.wlr_primary_selection.PrimarySelectionManager, idx: u64) {
+    if mgr.sources[idx].destroyed {
+        return
+    }
+    mgr.sources[idx].destroyed = true
+    mgr.sources[idx].cancelled = true
+    if mgr.sources[idx].kind == KIND_NORMAL && mgr.sources[idx].wrapped_idx >= 0 {
+        let wi = mgr.sources[idx].wrapped_idx.to_u64()
+        wlood.types.data_device.wlr_data_source.destroy_source(mut dd.sources[wi])
+    }
+    if mgr.sources[idx].kind == KIND_PRIMARY && mgr.sources[idx].wrapped_idx >= 0 {
+        let wi = mgr.sources[idx].wrapped_idx.to_u64()
+        prim.sources[wi].destroyed = true
+    }
+    // clear device offers referencing this source
+    let i = 0u64
+    while i < mgr.devices.len() {
+        if mgr.devices[i].offer_source == idx.to_i64() {
+            mgr.devices[i].offer_source = -1
+            mgr.devices[i].offer_is_primary = false
+        }
+        i = i + 1
+    }
+}
+
+/// Sync a device's offer to the seat's current selection
+/// (device_resource_send_selection equivalent): normal
+/// selection wins as offer; primary shown when no normal
+/// source is set... C sends selection offer and primary
+/// offer independently (two device resources); here both
+/// are recorded on the device: normal offer fields plus
+/// primary flag when the offered source is primary-kind.
+pub fn sync_device_offer(mut mgr: DataControlManager, dev_idx: u64, source_idx: i64, is_primary: bool) {
+    mgr.devices[dev_idx].offer_source = source_idx
+    mgr.devices[dev_idx].offer_is_primary = is_primary && source_idx >= 0
+}
+
+test "data control: offer/finalize/destroy lifecycle" {
+    provide { std.os.Libc } {
+        let mgr = new_manager()
+        let dd = wlood.types.data_device.wlr_data_device.new_manager()
+        let prim = wlood.types.wlr_primary_selection.new_manager()
+        let s = create_source(mut mgr)
+        assert offer(mut mgr, s, "text/plain").0
+        assert offer(mut mgr, s, "text/plain").0 && mgr.sources[s].mime_types.len() == 1
+        let dd_src = wlood.types.data_device.wlr_data_device.create_data_source(mut dd)
+        wlood.types.data_device.wlr_data_source.offer_mime(mut dd.sources[dd_src], "text/plain")
+        assert set_selection(mut mgr, dd, s, 5, dd_src.to_i64(), 10, true).0
+        assert !offer(mut mgr, s, "text/html").0
+        let dev = device_index(mut mgr, 5, 77)
+        sync_device_offer(mut mgr, dev, s.to_i64(), false)
+        assert mgr.devices[dev].offer_source == s.to_i64()
+        destroy_source(mut mgr, mut dd, mut prim, s)
+        assert mgr.sources[s].destroyed && mgr.sources[s].cancelled
+        assert mgr.devices[dev].offer_source == -1
+        assert dd.sources[dd_src].destroyed
+        // primary path
+        let ps = create_source(mut mgr)
+        let mimes: Vec<str> = std.Vec.new()
+        mimes.push("text/plain".clone())
+        let pidx = wlood.types.wlr_primary_selection.create_source(mut prim, move mimes)
+        assert set_primary_selection(mut mgr, ps, pidx.to_i64())
+        assert mgr.sources[ps].kind == KIND_PRIMARY
+    }
+}

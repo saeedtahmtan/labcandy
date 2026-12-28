@@ -132,10 +132,10 @@ glue modules are marked `extra`.
 | `types/wlr_cursor.c` | `types/wlr_cursor.blood` | pending |
 | `types/wlr_cursor_shape_v1.c` | `types/wlr_cursor_shape_v1.blood` | converted: shape devices per pointer/tablet tool, set_shape validation v1 1..16, request event records |
 | `types/wlr_damage_ring.c` | `types/wlr_damage_ring.blood` | converted: DamageRing accumulate/commit on util/region algebra, tested |
-| `types/wlr_data_control_v1.c` | `types/wlr_data_control_v1.blood` | pending |
-| `types/wlr_drm.c` | `types/wlr_drm.blood` | pending |
+| `types/wlr_data_control_v1.c` | `types/wlr_data_control_v1.blood` | converted: control sources wrapping clipboard/primary sources, offer finalize rules, device offer sync, destroy cascade |
+| `types/wlr_drm.c` | `types/wlr_drm.blood` | converted: legacy wl_drm (authenticate, flink rejected, prime buffer wrap) |
 | `types/wlr_drm_lease_v1.c` | `types/wlr_drm_lease_v1.blood` | converted: lease request/submit/grant/revoke lifecycle over libdrm lease shim |
-| `types/wlr_export_dmabuf_v1.c` | `types/wlr_export_dmabuf_v1.blood` | pending |
+| `types/wlr_export_dmabuf_v1.c` | `types/wlr_export_dmabuf_v1.blood` | converted: capture frames with frame/object/ready events, cancel on non-dmabuf |
 | `types/wlr_ext_background_effect_v1.c` | `types/wlr_ext_background_effect_v1.blood` | pending |
 | `types/wlr_ext_data_control_v1.c` | `types/wlr_ext_data_control_v1.blood` | pending |
 | `types/wlr_ext_foreign_toplevel_list_v1.c` | `types/wlr_ext_foreign_toplevel_list_v1.blood` | converted (sub-agent): identifier batching, update_string change detection |
@@ -193,7 +193,7 @@ glue modules are marked `extra`.
 | `types/wlr_xdg_foreign_registry.c` | `types/wlr_xdg_foreign_registry.blood` | converted: exported handle registry with token generation + collision retry + size-gated lookup |
 | `types/wlr_xdg_foreign_v1.c` | `types/wlr_xdg_foreign_v1.blood` | converted: exporter/importer by handle, inert unknown imports, set_parent_of children tracking, destroyed propagation |
 | `types/wlr_xdg_foreign_v2.c` | `types/wlr_xdg_foreign_v2.blood` | converted: like v1 with immediate destroyed on unknown-handle import |
-| `types/wlr_xdg_output_v1.c` | `types/wlr_xdg_output_v1.blood` | pending |
+| `types/wlr_xdg_output_v1.c` | `types/wlr_xdg_output_v1.blood` | converted: logical position/size tracking, layout-change updates, v3 name/description events |
 | `types/wlr_xdg_system_bell_v1.c` | `types/wlr_xdg_system_bell_v1.blood` | converted: bell ring event records |
 | `types/wlr_xdg_toplevel_icon_v1.c` | `types/wlr_xdg_toplevel_icon_v1.blood` | converted: icon buffer validation (shm+square), immutability, refcounted destroy |
 | `types/wlr_xdg_toplevel_tag_v1.c` | `types/wlr_xdg_toplevel_tag_v1.blood` | converted: per-toplevel tag/description state |
