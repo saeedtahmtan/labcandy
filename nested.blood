@@ -388,7 +388,7 @@ pub fn set_host_cursor(mut n: Nested, move pixels: Vec<u32>, w: u32, h: u32, hot
                         if bit == 0 {
                             continue
                         }
-                        let mut edge = coli == 0 || rowi == 0 || coli == 15 || rowi == 15
+                        let edge = coli == 0 || rowi == 0 || coli == 15 || rowi == 15
                         if coli > 0 && ((mask >> (15 - (coli - 1))) & 1) == 0 {
                             edge = true
                         }
