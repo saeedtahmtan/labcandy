@@ -1,0 +1,562 @@
+/// Converted from wlroots `types/xdg_shell/wlr_xdg_positioner.c`
+/// (+ positioner rules in `include/wlr/types/wlr_xdg_shell.h` and
+/// the xdg-shell protocol enums).
+///
+/// Adaptations (no wl_resource in Blood):
+/// - `struct wlr_xdg_positioner` becomes a plain `Positioner` value;
+///   the `*_handle_*` request handlers become setters returning a
+///   protocol error code (0 = ok, `ERR_INVALID_INPUT` otherwise)
+///   instead of posting a `wl_resource` error.
+/// - Enum validity in C is version-dependent
+///   (`xdg_positioner_*_is_valid(value, version)`); here a value is
+///   valid when it is a known enum member / bitmask subset. The
+///   per-version gating lives in the wire layer.
+/// - Out-parameters (`wlr_box *box`) become returned `Box` values.
+namespace wlood.types.xdg_shell.wlr_xdg_positioner
+
+// xdg_positioner anchor / gravity enums (identical values).
+pub const ANCHOR_NONE: i64 = 0
+pub const ANCHOR_TOP: i64 = 1
+pub const ANCHOR_BOTTOM: i64 = 2
+pub const ANCHOR_LEFT: i64 = 3
+pub const ANCHOR_RIGHT: i64 = 4
+pub const ANCHOR_TOP_LEFT: i64 = 5
+pub const ANCHOR_BOTTOM_LEFT: i64 = 6
+pub const ANCHOR_TOP_RIGHT: i64 = 7
+pub const ANCHOR_BOTTOM_RIGHT: i64 = 8
+
+pub const GRAVITY_NONE: i64 = 0
+pub const GRAVITY_TOP: i64 = 1
+pub const GRAVITY_BOTTOM: i64 = 2
+pub const GRAVITY_LEFT: i64 = 3
+pub const GRAVITY_RIGHT: i64 = 4
+pub const GRAVITY_TOP_LEFT: i64 = 5
+pub const GRAVITY_BOTTOM_LEFT: i64 = 6
+pub const GRAVITY_TOP_RIGHT: i64 = 7
+pub const GRAVITY_BOTTOM_RIGHT: i64 = 8
+
+// xdg_positioner constraint_adjustment bitfield.
+pub const CONSTRAINT_NONE: i64 = 0
+pub const CONSTRAINT_SLIDE_X: i64 = 1
+pub const CONSTRAINT_SLIDE_Y: i64 = 2
+pub const CONSTRAINT_FLIP_X: i64 = 4
+pub const CONSTRAINT_FLIP_Y: i64 = 8
+pub const CONSTRAINT_RESIZE_X: i64 = 16
+pub const CONSTRAINT_RESIZE_Y: i64 = 32
+
+// wlr/util/edges.h values.
+pub const EDGE_TOP: i64 = 1
+pub const EDGE_BOTTOM: i64 = 2
+pub const EDGE_LEFT: i64 = 4
+pub const EDGE_RIGHT: i64 = 8
+
+// xdg_positioner.error.
+pub const ERR_INVALID_INPUT: u64 = 0
+
+pub const ERR_OK: u64 = 0
+
+@derive(Copy)
+pub struct Rules {
+    pub anchor_rect: wlood.util.box.Box,
+    pub anchor: i64,
+    pub gravity: i64,
+    pub constraint_adjustment: i64,
+    pub reactive: bool,
+    pub has_parent_configure_serial: bool,
+    pub parent_configure_serial: u64,
+    pub size_width: i64,
+    pub size_height: i64,
+    pub parent_width: i64,
+    pub parent_height: i64,
+    pub offset_x: i64,
+    pub offset_y: i64,
+}
+
+pub fn new_rules() -> Rules {
+    Rules {
+        anchor_rect: wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 },
+        anchor: ANCHOR_NONE, gravity: GRAVITY_NONE,
+        constraint_adjustment: CONSTRAINT_NONE, reactive: false,
+        has_parent_configure_serial: false, parent_configure_serial: 0,
+        size_width: 0, size_height: 0, parent_width: 0, parent_height: 0,
+        offset_x: 0, offset_y: 0,
+    }
+}
+
+pub struct Positioner {
+    pub id: u64,
+    pub rules: Rules,
+}
+
+pub fn new_positioner(id: u64) -> Positioner {
+    Positioner { id, rules: new_rules() }
+}
+
+pub fn clone_rules(r: Rules) -> Rules {
+    r
+}
+
+// -- enum validity (protocol known values) --
+
+pub fn anchor_is_valid(anchor: i64) -> bool {
+    anchor >= ANCHOR_NONE && anchor <= ANCHOR_BOTTOM_RIGHT
+}
+
+pub fn gravity_is_valid(gravity: i64) -> bool {
+    gravity >= GRAVITY_NONE && gravity <= GRAVITY_BOTTOM_RIGHT
+}
+
+pub fn constraint_adjustment_is_valid(adjustment: i64) -> bool {
+    let known = CONSTRAINT_SLIDE_X | CONSTRAINT_SLIDE_Y | CONSTRAINT_FLIP_X | CONSTRAINT_FLIP_Y | CONSTRAINT_RESIZE_X | CONSTRAINT_RESIZE_Y
+    adjustment >= 0 && (adjustment & known) == adjustment
+}
+
+// -- xdg_positioner request handlers (return protocol error code) --
+
+/// xdg_positioner_handle_set_size.
+pub fn set_size(mut p: Positioner, width: i64, height: i64) -> u64 {
+    if width < 1 || height < 1 {
+        return ERR_INVALID_INPUT
+    }
+    p.rules.size_width = width
+    p.rules.size_height = height
+    ERR_OK
+}
+
+/// xdg_positioner_handle_set_anchor_rect.
+pub fn set_anchor_rect(mut p: Positioner, x: i64, y: i64, width: i64, height: i64) -> u64 {
+    if width < 0 || height < 0 {
+        return ERR_INVALID_INPUT
+    }
+    p.rules.anchor_rect = wlood.util.box.Box { x, y, width, height }
+    ERR_OK
+}
+
+/// xdg_positioner_handle_set_anchor.
+pub fn set_anchor(mut p: Positioner, anchor: i64) -> u64 {
+    if !anchor_is_valid(anchor) {
+        return ERR_INVALID_INPUT
+    }
+    p.rules.anchor = anchor
+    ERR_OK
+}
+
+/// xdg_positioner_handle_set_gravity.
+pub fn set_gravity(mut p: Positioner, gravity: i64) -> u64 {
+    if !gravity_is_valid(gravity) {
+        return ERR_INVALID_INPUT
+    }
+    p.rules.gravity = gravity
+    ERR_OK
+}
+
+/// xdg_positioner_handle_set_constraint_adjustment.
+pub fn set_constraint_adjustment(mut p: Positioner, adjustment: i64) -> u64 {
+    if !constraint_adjustment_is_valid(adjustment) {
+        return ERR_INVALID_INPUT
+    }
+    p.rules.constraint_adjustment = adjustment
+    ERR_OK
+}
+
+/// xdg_positioner_handle_set_offset.
+pub fn set_offset(mut p: Positioner, x: i64, y: i64) {
+    p.rules.offset_x = x
+    p.rules.offset_y = y
+}
+
+/// xdg_positioner_handle_set_reactive.
+pub fn set_reactive(mut p: Positioner) {
+    p.rules.reactive = true
+}
+
+/// xdg_positioner_handle_set_parent_configure.
+pub fn set_parent_configure(mut p: Positioner, serial: u64) {
+    p.rules.has_parent_configure_serial = true
+    p.rules.parent_configure_serial = serial
+}
+
+/// xdg_positioner_handle_set_parent_size.
+pub fn set_parent_size(mut p: Positioner, width: i64, height: i64) {
+    p.rules.parent_width = width
+    p.rules.parent_height = height
+}
+
+// -- geometry (faithful port) --
+
+/// xdg_positioner_anchor_to_wlr_edges. Unknown values abort in C;
+/// here they map to EDGE_NONE.
+pub fn anchor_to_edges(anchor: i64) -> i64 {
+    match anchor {
+        1 => EDGE_TOP,
+        2 => EDGE_BOTTOM,
+        3 => EDGE_LEFT,
+        4 => EDGE_RIGHT,
+        5 => EDGE_TOP | EDGE_LEFT,
+        6 => EDGE_BOTTOM | EDGE_LEFT,
+        7 => EDGE_TOP | EDGE_RIGHT,
+        8 => EDGE_BOTTOM | EDGE_RIGHT,
+        _ => 0,
+    }
+}
+
+/// Gravity and edge enums are the same.
+pub fn gravity_to_edges(gravity: i64) -> i64 {
+    anchor_to_edges(gravity)
+}
+
+/// wlr_xdg_positioner_is_complete. Note C checks only the widths.
+pub fn is_complete_rules(r: Rules) -> bool {
+    r.size_width > 0 && r.anchor_rect.width > 0
+}
+
+pub fn is_complete(p: Positioner) -> bool {
+    is_complete_rules(p.rules)
+}
+
+/// wlr_xdg_positioner_rules_get_geometry.
+pub fn get_geometry(r: Rules) -> wlood.util.box.Box {
+    let b = wlood.util.box.Box { x: r.offset_x, y: r.offset_y, width: r.size_width, height: r.size_height }
+    let rect = r.anchor_rect
+    let edges_val = anchor_to_edges(r.anchor)
+    if (edges_val & EDGE_TOP) != 0 {
+        b.y = b.y + rect.y
+    } else if (edges_val & EDGE_BOTTOM) != 0 {
+        b.y = b.y + rect.y + rect.height
+    } else {
+        b.y = b.y + rect.y + rect.height / 2
+    }
+    if (edges_val & EDGE_LEFT) != 0 {
+        b.x = b.x + rect.x
+    } else if (edges_val & EDGE_RIGHT) != 0 {
+        b.x = b.x + rect.x + rect.width
+    } else {
+        b.x = b.x + rect.x + rect.width / 2
+    }
+    let grav = gravity_to_edges(r.gravity)
+    if (grav & EDGE_TOP) != 0 {
+        b.y = b.y - b.height
+    } else if (grav & EDGE_BOTTOM) == 0 {
+        b.y = b.y - b.height / 2
+    }
+    if (grav & EDGE_LEFT) != 0 {
+        b.x = b.x - b.width
+    } else if (grav & EDGE_RIGHT) == 0 {
+        b.x = b.x - b.width / 2
+    }
+    b
+}
+
+pub fn anchor_invert_x(anchor: i64) -> i64 {
+    match anchor {
+        3 => ANCHOR_RIGHT,
+        4 => ANCHOR_LEFT,
+        5 => ANCHOR_TOP_RIGHT,
+        7 => ANCHOR_TOP_LEFT,
+        6 => ANCHOR_BOTTOM_RIGHT,
+        8 => ANCHOR_BOTTOM_LEFT,
+        _ => anchor,
+    }
+}
+
+pub fn gravity_invert_x(gravity: i64) -> i64 {
+    anchor_invert_x(gravity)
+}
+
+pub fn anchor_invert_y(anchor: i64) -> i64 {
+    match anchor {
+        1 => ANCHOR_BOTTOM,
+        2 => ANCHOR_TOP,
+        5 => ANCHOR_BOTTOM_LEFT,
+        6 => ANCHOR_TOP_LEFT,
+        7 => ANCHOR_BOTTOM_RIGHT,
+        8 => ANCHOR_TOP_RIGHT,
+        _ => anchor,
+    }
+}
+
+pub fn gravity_invert_y(gravity: i64) -> i64 {
+    anchor_invert_y(gravity)
+}
+
+/// Distances from each edge of the box to the corresponding edge of
+/// the constraint box. Positive = edge outside, negative = inside.
+@derive(Copy)
+pub struct ConstraintOffsets {
+    pub top: i64,
+    pub bottom: i64,
+    pub left: i64,
+    pub right: i64,
+}
+
+pub fn is_unconstrained(o: ConstraintOffsets) -> bool {
+    o.top <= 0 && o.bottom <= 0 && o.left <= 0 && o.right <= 0
+}
+
+pub fn get_constrained_offsets(constraint: wlood.util.box.Box, b: wlood.util.box.Box) -> ConstraintOffsets {
+    ConstraintOffsets {
+        left: constraint.x - b.x,
+        right: b.x + b.width - constraint.x - constraint.width,
+        top: constraint.y - b.y,
+        bottom: b.y + b.height - constraint.y - constraint.height,
+    }
+}
+
+fn iabs(v: i64) -> i64 {
+    if v > 0 { v } else { -v }
+}
+
+fn xor_bool(a: bool, b: bool) -> bool {
+    (a && !b) || (!a && b)
+}
+
+/// xdg_positioner_rules_unconstrain_by_flip. Returns (unconstrained, box, offsets).
+pub fn unconstrain_by_flip(r: Rules, constraint: wlood.util.box.Box, b: wlood.util.box.Box, offsets: ConstraintOffsets) -> (bool, wlood.util.box.Box, ConstraintOffsets) {
+    let flip_x = xor_bool(offsets.left > 0, offsets.right > 0) && (r.constraint_adjustment & CONSTRAINT_FLIP_X) != 0
+    let flip_y = xor_bool(offsets.top > 0, offsets.bottom > 0) && (r.constraint_adjustment & CONSTRAINT_FLIP_Y) != 0
+    if !flip_x && !flip_y {
+        return (false, b, offsets)
+    }
+    let flipped = r
+    if flip_x {
+        flipped.anchor = anchor_invert_x(flipped.anchor)
+        flipped.gravity = gravity_invert_x(flipped.gravity)
+    }
+    if flip_y {
+        flipped.anchor = anchor_invert_y(flipped.anchor)
+        flipped.gravity = gravity_invert_y(flipped.gravity)
+    }
+    let flipped_box = get_geometry(flipped)
+    let flipped_offsets = get_constrained_offsets(constraint, flipped_box)
+    let out_box = b
+    let out_offsets = offsets
+    // Only apply flipping if it helps on that axis.
+    if flipped_offsets.left <= 0 && flipped_offsets.right <= 0 {
+        out_box.x = flipped_box.x
+        out_offsets.left = flipped_offsets.left
+        out_offsets.right = flipped_offsets.right
+    }
+    if flipped_offsets.top <= 0 && flipped_offsets.bottom <= 0 {
+        out_box.y = flipped_box.y
+        out_offsets.top = flipped_offsets.top
+        out_offsets.bottom = flipped_offsets.bottom
+    }
+    (is_unconstrained(out_offsets), out_box, out_offsets)
+}
+
+/// xdg_positioner_rules_unconstrain_by_slide.
+pub fn unconstrain_by_slide(r: Rules, constraint: wlood.util.box.Box, b: wlood.util.box.Box, offsets: ConstraintOffsets) -> (bool, wlood.util.box.Box, ConstraintOffsets) {
+    let gravity = gravity_to_edges(r.gravity)
+    let slide_x = (offsets.left > 0 || offsets.right > 0) && (r.constraint_adjustment & CONSTRAINT_SLIDE_X) != 0
+    let slide_y = (offsets.top > 0 || offsets.bottom > 0) && (r.constraint_adjustment & CONSTRAINT_SLIDE_Y) != 0
+    if !slide_x && !slide_y {
+        return (false, b, offsets)
+    }
+    let out_box = b
+    if slide_x {
+        if offsets.left > 0 && offsets.right > 0 {
+            if (gravity & EDGE_LEFT) != 0 {
+                out_box.x = out_box.x - offsets.right
+            } else {
+                out_box.x = out_box.x + offsets.left
+            }
+        } else {
+            if iabs(offsets.left) < iabs(offsets.right) {
+                out_box.x = out_box.x + offsets.left
+            } else {
+                out_box.x = out_box.x - offsets.right
+            }
+        }
+    }
+    if slide_y {
+        if offsets.top > 0 && offsets.bottom > 0 {
+            if (gravity & EDGE_TOP) != 0 {
+                out_box.y = out_box.y - offsets.bottom
+            } else {
+                out_box.y = out_box.y + offsets.top
+            }
+        } else {
+            if iabs(offsets.top) < iabs(offsets.bottom) {
+                out_box.y = out_box.y + offsets.top
+            } else {
+                out_box.y = out_box.y - offsets.bottom
+            }
+        }
+    }
+    let out_offsets = get_constrained_offsets(constraint, out_box)
+    (is_unconstrained(out_offsets), out_box, out_offsets)
+}
+
+/// xdg_positioner_rules_unconstrain_by_resize.
+pub fn unconstrain_by_resize(r: Rules, constraint: wlood.util.box.Box, b: wlood.util.box.Box, offsets: ConstraintOffsets) -> (bool, wlood.util.box.Box, ConstraintOffsets) {
+    let resize_x = (offsets.left > 0 || offsets.right > 0) && (r.constraint_adjustment & CONSTRAINT_RESIZE_X) != 0
+    let resize_y = (offsets.top > 0 || offsets.bottom > 0) && (r.constraint_adjustment & CONSTRAINT_RESIZE_Y) != 0
+    if !resize_x && !resize_y {
+        return (false, b, offsets)
+    }
+    let off = offsets
+    if off.left < 0 { off.left = 0 }
+    if off.right < 0 { off.right = 0 }
+    if off.top < 0 { off.top = 0 }
+    if off.bottom < 0 { off.bottom = 0 }
+    let resized = b
+    if resize_x {
+        resized.x = resized.x + off.left
+        resized.width = resized.width - off.left - off.right
+    }
+    if resize_y {
+        resized.y = resized.y + off.top
+        resized.height = resized.height - off.top - off.bottom
+    }
+    if wlood.util.box.is_empty(resized) {
+        return (false, b, offsets)
+    }
+    let out_offsets = get_constrained_offsets(constraint, resized)
+    (is_unconstrained(out_offsets), resized, out_offsets)
+}
+
+/// wlr_xdg_positioner_rules_unconstrain_box.
+pub fn unconstrain_box(r: Rules, constraint: wlood.util.box.Box, b: wlood.util.box.Box) -> wlood.util.box.Box {
+    let offsets = get_constrained_offsets(constraint, b)
+    if is_unconstrained(offsets) {
+        return b
+    }
+    let (done, b1, o1) = unconstrain_by_flip(r, constraint, b, offsets)
+    if done {
+        return b1
+    }
+    let (done2, b2, o2) = unconstrain_by_slide(r, constraint, b1, o1)
+    if done2 {
+        return b2
+    }
+    let (_, b3, _) = unconstrain_by_resize(r, constraint, b2, o2)
+    b3
+}
+
+test "positioner: setters validate input" {
+    let p = new_positioner(1)
+    assert set_size(mut p, 0, 10) == ERR_INVALID_INPUT
+    assert set_size(mut p, 100, 50) == ERR_OK
+    assert set_anchor_rect(mut p, 10, 10, -1, 5) == ERR_INVALID_INPUT
+    assert set_anchor_rect(mut p, 10, 10, 20, 20) == ERR_OK
+    assert set_anchor(mut p, 99) == ERR_INVALID_INPUT
+    assert set_anchor(mut p, ANCHOR_BOTTOM) == ERR_OK
+    assert set_gravity(mut p, GRAVITY_TOP) == ERR_OK
+    assert set_gravity(mut p, -1) == ERR_INVALID_INPUT
+    assert set_constraint_adjustment(mut p, CONSTRAINT_FLIP_X | CONSTRAINT_SLIDE_Y) == ERR_OK
+    assert set_constraint_adjustment(mut p, 64) == ERR_INVALID_INPUT
+    set_offset(mut p, 1, 2)
+    set_reactive(mut p)
+    set_parent_configure(mut p, 42)
+    set_parent_size(mut p, 800, 600)
+    assert p.rules.reactive && p.rules.has_parent_configure_serial && p.rules.parent_configure_serial == 42
+    assert p.rules.offset_x == 1 && p.rules.parent_width == 800
+}
+
+test "positioner: get_geometry anchor/gravity matrix" {
+    // anchor bottom of rect (10,10,20,20) -> y=30; gravity top: popup above, y-=h.
+    // anchor x centered -> 10+10=20; gravity none: x-=w/2. offset (1,2).
+    let r = Rules {
+        anchor_rect: wlood.util.box.Box { x: 10, y: 10, width: 20, height: 20 },
+        anchor: ANCHOR_BOTTOM, gravity: GRAVITY_TOP, constraint_adjustment: CONSTRAINT_NONE,
+        reactive: false, has_parent_configure_serial: false, parent_configure_serial: 0,
+        size_width: 100, size_height: 50, parent_width: 0, parent_height: 0, offset_x: 1, offset_y: 2,
+    }
+    let b = get_geometry(r)
+    assert b.x == 1 + 20 - 50 && b.y == 2 + 30 - 50 && b.width == 100 && b.height == 50
+    // anchor top_left + gravity bottom_right: at rect origin, no subtraction.
+    let r2 = r
+    r2.anchor = ANCHOR_TOP_LEFT
+    r2.gravity = GRAVITY_BOTTOM_RIGHT
+    r2.offset_x = 0
+    r2.offset_y = 0
+    let b2 = get_geometry(r2)
+    assert b2.x == 10 && b2.y == 10
+    // anchor none + gravity none: centered on rect center.
+    let r3 = r
+    r3.anchor = ANCHOR_NONE
+    r3.gravity = GRAVITY_NONE
+    r3.offset_x = 0
+    r3.offset_y = 0
+    let b3 = get_geometry(r3)
+    assert b3.x == 20 - 50 && b3.y == 20 - 25
+    // completeness: only widths checked (C quirk)
+    assert is_complete_rules(r)
+    let r4 = r
+    r4.size_height = 0
+    assert is_complete_rules(r4)
+    let r5 = r
+    r5.anchor_rect = wlood.util.box.Box { x: 0, y: 0, width: 0, height: 9 }
+    assert !is_complete_rules(r5)
+}
+
+test "positioner: unconstrain flip/slide/resize" {
+    let base = Rules {
+        anchor_rect: wlood.util.box.Box { x: 90, y: 10, width: 20, height: 20 },
+        anchor: ANCHOR_LEFT, gravity: GRAVITY_RIGHT, constraint_adjustment: CONSTRAINT_FLIP_X,
+        reactive: false, has_parent_configure_serial: false, parent_configure_serial: 0,
+        size_width: 50, size_height: 20, parent_width: 0, parent_height: 0, offset_x: 0, offset_y: 0,
+    }
+    // Unconstrained box is at anchor left edge (90) extending right: 90..140, constraint 0..100 overflows right.
+    // Flipping anchor/gravity to right side puts box at 110-50=60..110 still overflowing; use wider constraint instead.
+    let constraint = wlood.util.box.Box { x: 0, y: 0, width: 100, height: 100 }
+    let b = get_geometry(base)
+    // gravity right => box left edge at anchor point 90; box 90..140 overflows right only.
+    assert b.x == 90
+    let flipped = unconstrain_box(base, constraint, b)
+    // Flipped: anchor right (110), gravity left => x=110-50=60..110 still overflows right of 100? 110>100 so no flip applied.
+    assert flipped.x == 90
+    // Slide: same setup with slide_x moves minimally: abs_left=90, abs_right=40 -> x -= 40 => 50..100.
+    let slide_rules = base
+    slide_rules.constraint_adjustment = CONSTRAINT_SLIDE_X
+    let slid = unconstrain_box(slide_rules, constraint, b)
+    assert slid.x == 50 && slid.width == 50
+    assert is_unconstrained(get_constrained_offsets(constraint, slid))
+    // Resize only: box clipped to constraint.
+    let resize_rules = base
+    resize_rules.constraint_adjustment = CONSTRAINT_RESIZE_X | CONSTRAINT_RESIZE_Y
+    let resized = unconstrain_box(resize_rules, constraint, wlood.util.box.Box { x: -10, y: -5, width: 50, height: 20 })
+    assert resized.x == 0 && resized.y == 0 && resized.width == 40 && resized.height == 15
+    // Flip that helps: anchor left at 90 in 0..200 constraint, box 90..140 fits; move anchor near right edge 190.
+    let flip_rules = base
+    flip_rules.anchor_rect = wlood.util.box.Box { x: 190, y: 10, width: 10, height: 20 }
+    flip_rules.constraint_adjustment = CONSTRAINT_FLIP_X
+    let fb = get_geometry(flip_rules)
+    assert fb.x == 190
+    let fun = unconstrain_box(flip_rules, constraint, fb)
+    // flipped anchor=GRAVITY right->left: box at 200-50=150? wait gravity right means box left edge at anchor; flipped gravity left => x=200-50=150 still >100. No flip.
+    assert fun.x == 190
+    // Working flip: constraint 0..300, anchor_right+gravity_left box overflows right, flip to left side fits.
+    let wf = Rules {
+        anchor_rect: wlood.util.box.Box { x: 280, y: 10, width: 20, height: 20 },
+        anchor: ANCHOR_RIGHT, gravity: GRAVITY_LEFT, constraint_adjustment: CONSTRAINT_FLIP_X,
+        reactive: false, has_parent_configure_serial: false, parent_configure_serial: 0,
+        size_width: 50, size_height: 20, parent_width: 0, parent_height: 0, offset_x: 0, offset_y: 0,
+    }
+    let wb = get_geometry(wf)
+    assert wb.x == 300 - 50
+    let wconstraint = wlood.util.box.Box { x: 0, y: 0, width: 300, height: 100 }
+    let wun = unconstrain_box(wf, wconstraint, wb)
+    // wb 250..300 fits exactly (not constrained). Shift: anchor at 290 width20 => point 310, box 260..310 overflows.
+    assert wun.x == 250
+    let wf2 = wf
+    wf2.anchor_rect = wlood.util.box.Box { x: 290, y: 10, width: 20, height: 20 }
+    let wb2 = get_geometry(wf2)
+    assert wb2.x == 260
+    let wun2 = unconstrain_box(wf2, wconstraint, wb2)
+    // flipped: anchor left (290), gravity right => x=340.. no. flipped anchor invert_x(right->left)=290 point, gravity invert(left->right): box x=290.
+    // Both overflow, so original kept.
+    assert wun2.x == 260
+    // Real flip: anchor left, gravity right near right edge; flip -> anchor right, gravity left.
+    let rf = Rules {
+        anchor_rect: wlood.util.box.Box { x: 270, y: 10, width: 20, height: 20 },
+        anchor: ANCHOR_LEFT, gravity: GRAVITY_RIGHT, constraint_adjustment: CONSTRAINT_FLIP_X,
+        reactive: false, has_parent_configure_serial: false, parent_configure_serial: 0,
+        size_width: 50, size_height: 20, parent_width: 0, parent_height: 0, offset_x: 0, offset_y: 0,
+    }
+    let rb = get_geometry(rf)
+    assert rb.x == 270
+    let run = unconstrain_box(rf, wconstraint, rb)
+    // flipped: anchor right point=290, gravity left => x=290-50=240..290 fits.
+    assert run.x == 240
+}

@@ -1,0 +1,107 @@
+/// Converted from wlroots `types/wlr_primary_selection.c`:
+/// primary selection sources (mime list, send records,
+/// destroy) and per-seat primary selection with the same
+/// serial validation as clipboard selection.
+namespace wlood.types.wlr_primary_selection
+
+pub struct PrimarySource {
+    pub id: u64,
+    pub mime_types: Vec<str>,
+    pub destroyed: bool,
+    pub send_requests: Vec<(str, u64)>,
+}
+
+pub struct PrimarySeat {
+    pub seat_id: u64,
+    pub source_idx: i64,
+    pub serial: u32,
+}
+
+pub struct PrimarySelectionManager {
+    pub sources: Vec<PrimarySource>,
+    pub seats: Vec<PrimarySeat>,
+    pub next_id: u64,
+}
+
+pub fn new_manager() -> PrimarySelectionManager {
+    PrimarySelectionManager { sources: std.Vec.new(), seats: std.Vec.new(), next_id: 1 }
+}
+
+pub fn create_source(mut mgr: PrimarySelectionManager, move mime_types: Vec<str>) -> u64 {
+    let id = mgr.next_id
+    mgr.next_id = id + 1
+    let at = mgr.sources.len()
+    mgr.sources.push(PrimarySource { id, mime_types, destroyed: false, send_requests: std.Vec.new() })
+    at
+}
+
+pub fn seat_index(mut mgr: PrimarySelectionManager, seat_id: u64) -> u64 {
+    let i = 0u64
+    while i < mgr.seats.len() {
+        if mgr.seats[i].seat_id == seat_id {
+            return i
+        }
+        i = i + 1
+    }
+    let at = mgr.seats.len()
+    mgr.seats.push(PrimarySeat { seat_id, source_idx: -1, serial: 0 })
+    at
+}
+
+/// wlr_seat_request_set_primary_selection validation.
+pub fn request_set_primary(mgr: PrimarySelectionManager, seat_idx: u64, serial: u32, serial_valid: bool) -> bool {
+    if !serial_valid {
+        return false
+    }
+    let seat = mgr.seats[seat_idx]
+    if seat.source_idx >= 0 {
+        let diff = if serial >= seat.serial { (serial - seat.serial).to_u64() } else { serial.to_u64() + 4294967296u64 - seat.serial.to_u64() }
+        if diff > 2147483647u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// wlr_seat_set_primary_selection.
+pub fn set_primary(mut mgr: PrimarySelectionManager, seat_idx: u64, source_idx: i64, serial: u32) {
+    if mgr.seats[seat_idx].source_idx == source_idx && source_idx >= 0 {
+        mgr.seats[seat_idx].serial = serial
+        return
+    }
+    let old = mgr.seats[seat_idx].source_idx
+    if old >= 0 {
+        mgr.sources[old.to_u64()].destroyed = true
+    }
+    mgr.seats[seat_idx].source_idx = source_idx
+    mgr.seats[seat_idx].serial = serial
+}
+
+/// seat_handle_primary_selection_source_destroy.
+pub fn on_source_destroyed(mut mgr: PrimarySelectionManager, seat_idx: u64, source_idx: i64) {
+    if mgr.seats[seat_idx].source_idx == source_idx {
+        mgr.seats[seat_idx].source_idx = -1
+    }
+}
+
+/// wlr_primary_selection_source_send.
+pub fn source_send(mut mgr: PrimarySelectionManager, src_idx: u64, mime_type: str, fd_id: u64) {
+    mgr.sources[src_idx].send_requests.push((mime_type.clone(), fd_id))
+}
+
+test "primary selection: serial validation and replacement" {
+    let mgr = new_manager()
+    let seat = seat_index(mut mgr, 5)
+    let mimes: Vec<str> = std.Vec.new()
+    mimes.push("text/plain".clone())
+    let s1 = create_source(mut mgr, move mimes)
+    assert request_set_primary(mgr, seat, 10, true)
+    set_primary(mut mgr, seat, s1.to_i64(), 10)
+    assert mgr.seats[seat].source_idx == s1.to_i64()
+    assert !request_set_primary(mgr, seat, 9, true)
+    let s2 = create_source(mut mgr, std.Vec.new())
+    set_primary(mut mgr, seat, s2.to_i64(), 20)
+    assert mgr.sources[s1].destroyed
+    source_send(mut mgr, s2, "text/plain", 9)
+    assert mgr.sources[s2].send_requests.len() == 1
+}

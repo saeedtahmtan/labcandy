@@ -1,0 +1,894 @@
+/// Converted from wlroots `types/xdg_shell/wlr_xdg_surface.c`
+/// (+ structs in `include/wlr/types/wlr_xdg_shell.h`).
+///
+/// Adaptations (no wl_resource / wl_signal / event loop in Blood):
+/// - Xdg surfaces live in an `XdgSurfaces` manager keyed by id;
+///   the wl_surface is referenced by id and looked up in a caller
+///   supplied `[Surface]` slice for extents/hit-testing.
+/// - The idle configure callback (`surface_send_configure`) becomes
+///   an explicit `send_configure` call: scheduling only allocates
+///   the serial and flags `configure_scheduled` (coalescing repeat
+///   schedules, as the idle source does).
+/// - Signals become `Event` records in `mgr.events`; ack_configure
+///   returns the serials it emitted for (older configures pruned
+///   first, then the acked one, as in C).
+/// - Protocol errors become returned codes (0 = ok). Role dispatch
+///   calls into the toplevel/popup managers passed by the caller.
+/// - `wlr_xdg_surface_for_each_surface` returns a collected
+///   `Vec<PlacedSurface>` (root-to-leaves) instead of an iterator
+///   callback; only the top wl_surface of each xdg surface is
+///   listed (its subsurfaces belong to the compositor layer).
+/// - The per-client ping serial lives on the manager; `ping`
+///   returns the serial to send (0 = already pinging).
+namespace wlood.types.xdg_shell.wlr_xdg_surface
+
+// enum wlr_xdg_surface_role.
+pub const ROLE_NONE: i64 = 0
+pub const ROLE_TOPLEVEL: i64 = 1
+pub const ROLE_POPUP: i64 = 2
+
+// enum wlr_xdg_surface_state_field.
+pub const STATE_WINDOW_GEOMETRY: u64 = 1
+
+// xdg_surface.error.
+pub const ERR_NOT_CONSTRUCTED: u64 = 1
+pub const ERR_ALREADY_CONSTRUCTED: u64 = 2
+pub const ERR_UNCONFIGURED_BUFFER: u64 = 3
+pub const ERR_INVALID_SERIAL: u64 = 4
+pub const ERR_INVALID_SIZE: u64 = 5
+pub const ERR_DEFUNCT_ROLE_OBJECT: u64 = 6
+pub const ERR_OK: u64 = 0
+// xdg_wm_base.error.
+pub const ERR_WM_ROLE: u64 = 0
+pub const ERR_WM_DEFUNCT_SURFACES: u64 = 1
+pub const ERR_WM_NOT_THE_TOPMOST_POPUP: u64 = 2
+pub const ERR_WM_INVALID_POPUP_PARENT: u64 = 3
+pub const ERR_WM_INVALID_SURFACE_STATE: u64 = 4
+pub const ERR_WM_INVALID_POSITIONER: u64 = 5
+pub const ERR_WM_UNRESPONSIVE: u64 = 6
+
+// Event kinds.
+pub const EV_DESTROY: i64 = 0
+pub const EV_PING_TIMEOUT: i64 = 1
+pub const EV_NEW_POPUP: i64 = 2
+pub const EV_CONFIGURE: i64 = 3
+pub const EV_ACK_CONFIGURE: i64 = 4
+pub const EV_NEW_SURFACE: i64 = 5
+pub const EV_PING: i64 = 6
+
+@derive(Copy)
+pub struct XdgSurfaceState {
+    pub committed: u64,
+    pub geometry: wlood.util.box.Box,
+    pub configure_serial: u64,
+}
+
+pub fn new_xdg_state() -> XdgSurfaceState {
+    XdgSurfaceState { committed: 0, geometry: wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 }, configure_serial: 0 }
+}
+
+/// One entry of configure_list (wlr_xdg_surface_configure).
+pub struct SurfaceConfigure {
+    pub serial: u64,
+    pub toplevel: wlood.types.xdg_shell.wlr_xdg_toplevel.ToplevelConfigure,
+    pub popup: wlood.types.xdg_shell.wlr_xdg_popup.PopupConfigure,
+}
+
+pub struct XdgSurface {
+    pub id: u64,
+    pub wl_surface_id: u64,
+    pub role: i64,
+    pub has_role_object: bool,
+    pub destroyed: bool,
+    pub configured: bool,
+    pub initialized: bool,
+    pub initial_commit: bool,
+    pub pending: XdgSurfaceState,
+    pub current: XdgSurfaceState,
+    pub geometry: wlood.util.box.Box,
+    pub scheduled_serial: u64,
+    pub configure_scheduled: bool,
+    pub configures: Vec<SurfaceConfigure>,
+    pub popup_ids: Vec<u64>,
+}
+
+pub fn clone_surface_state(s: XdgSurfaceState) -> XdgSurfaceState {
+    s
+}
+
+@derive(Copy)
+pub struct Event {
+    pub kind: i64,
+    pub surface_id: u64,
+    pub serial: u64,
+}
+
+@derive(Copy)
+pub struct PlacedSurface {
+    pub wl_surface_id: u64,
+    pub x: i64,
+    pub y: i64,
+}
+
+pub struct XdgSurfaces {
+    pub items: Vec<XdgSurface>,
+    pub events: Vec<Event>,
+    pub next_serial: u64,
+    pub client_ping_serial: u64,
+}
+
+pub fn new_manager() -> XdgSurfaces {
+    XdgSurfaces { items: std.Vec.new(), events: std.Vec.new(), next_serial: 1, client_ping_serial: 0 }
+}
+
+pub fn find(mgr: XdgSurfaces, id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].id == id && !mgr.items[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn find_by_wl(mgr: XdgSurfaces, wl_surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].wl_surface_id == wl_surface_id && !mgr.items[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn push_event(mut mgr: XdgSurfaces, kind: i64, surface_id: u64, serial: u64) {
+    mgr.events.push(Event { kind, surface_id, serial })
+}
+
+pub fn drain_events(mut mgr: XdgSurfaces) -> Vec<Event> {
+    let out = mgr.events.clone()
+    mgr.events = std.Vec.new()
+    out
+}
+
+fn empty_toplevel_cfg() -> wlood.types.xdg_shell.wlr_xdg_toplevel.ToplevelConfigure {
+    wlood.types.xdg_shell.wlr_xdg_toplevel.new_configure()
+}
+
+fn empty_popup_cfg() -> wlood.types.xdg_shell.wlr_xdg_popup.PopupConfigure {
+    wlood.types.xdg_shell.wlr_xdg_popup.new_configure()
+}
+
+// -- create / role --
+
+/// create_xdg_surface. Errors if the wl_surface already has a buffer.
+pub fn create_surface(mut mgr: XdgSurfaces, id: u64, wl_surface_id: u64, wl_has_buffer: bool) -> (u64, u64) {
+    if wl_has_buffer {
+        return (ERR_UNCONFIGURED_BUFFER, 0)
+    }
+    let at = mgr.items.len()
+    mgr.items.push(XdgSurface {
+        id, wl_surface_id, role: ROLE_NONE, has_role_object: false, destroyed: false,
+        configured: false, initialized: false, initial_commit: false,
+        pending: new_xdg_state(), current: new_xdg_state(),
+        geometry: wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 },
+        scheduled_serial: 0, configure_scheduled: false,
+        configures: std.Vec.new(), popup_ids: std.Vec.new(),
+    })
+    push_event(mut mgr, EV_NEW_SURFACE, id, 0)
+    (ERR_OK, at)
+}
+
+/// set_xdg_surface_role. Returns (ok, error).
+pub fn set_role(mut mgr: XdgSurfaces, idx: u64, role: i64) -> (bool, u64) {
+    let cur_role = mgr.items[idx].role
+    if cur_role != ROLE_NONE && cur_role != role {
+        return (false, ERR_WM_ROLE)
+    }
+    if mgr.items[idx].has_role_object {
+        return (false, ERR_WM_ROLE)
+    }
+    mgr.items[idx].role = role
+    (true, ERR_OK)
+}
+
+/// set_xdg_surface_role_object.
+pub fn set_role_object(mut mgr: XdgSurfaces, idx: u64, has_resource: bool) {
+    if has_resource {
+        mgr.items[idx].has_role_object = true
+    }
+}
+
+/// xdg_surface_handle_get_toplevel / get_popup role-object creation is
+/// driven by the toplevel/popup modules; on success the shell glue
+/// calls set_role_object here.
+pub fn note_role_object_created(mut mgr: XdgSurfaces, idx: u64) {
+    mgr.items[idx].has_role_object = true
+}
+
+// -- configure scheduling / sending / ack --
+
+/// wlr_xdg_surface_schedule_configure: coalesces until sent.
+pub fn schedule_configure(mut mgr: XdgSurfaces, idx: u64) -> u64 {
+    if !mgr.items[idx].configure_scheduled {
+        mgr.items[idx].scheduled_serial = mgr.next_serial
+        mgr.next_serial = mgr.next_serial + 1
+        mgr.items[idx].configure_scheduled = true
+    }
+    mgr.items[idx].scheduled_serial
+}
+
+/// surface_send_configure (idle callback body): snapshot the role
+/// configure into configure_list, emit EV_CONFIGURE. The role's
+/// scheduled.fields are cleared by its send_* function.
+pub fn send_configure(mut mgr: XdgSurfaces, idx: u64, mut tops: wlood.types.xdg_shell.wlr_xdg_toplevel.Toplevels, mut pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, version: u64) -> u64 {
+    mgr.items[idx].configure_scheduled = false
+    let serial = mgr.items[idx].scheduled_serial
+    let cfg = SurfaceConfigure { serial, toplevel: empty_toplevel_cfg(), popup: empty_popup_cfg() }
+    let role = mgr.items[idx].role
+    if role == ROLE_TOPLEVEL {
+        let ti = wlood.types.xdg_shell.wlr_xdg_toplevel.find(tops, mgr.items[idx].id)
+        if ti >= 0 {
+            cfg.toplevel = tops.items[ti.to_u64()].scheduled
+            let wire = wlood.types.xdg_shell.wlr_xdg_toplevel.send_configure(mut tops, ti.to_u64(), version)
+            cfg.toplevel.width = wire.width
+            cfg.toplevel.height = wire.height
+            // send_configure cleared scheduled.fields; the snapshot
+            // keeps the pre-send fields via the wire bounds/caps flags.
+            if wire.bounds_sent {
+                cfg.toplevel.fields = cfg.toplevel.fields | wlood.types.xdg_shell.wlr_xdg_toplevel.CONFIGURE_BOUNDS
+            }
+            if wire.caps_sent {
+                cfg.toplevel.fields = cfg.toplevel.fields | wlood.types.xdg_shell.wlr_xdg_toplevel.CONFIGURE_WM_CAPABILITIES
+            }
+        }
+    } else if role == ROLE_POPUP {
+        let pi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, mgr.items[idx].id)
+        if pi >= 0 {
+            cfg.popup = wlood.types.xdg_shell.wlr_xdg_popup.clone_configure(pops.items[pi.to_u64()].scheduled)
+            let wire = wlood.types.xdg_shell.wlr_xdg_popup.send_configure(mut pops, pi.to_u64(), version)
+            cfg.popup.geometry = wire.geometry
+            if wire.repositioned_sent {
+                cfg.popup.fields = cfg.popup.fields | wlood.types.xdg_shell.wlr_xdg_popup.CONFIGURE_REPOSITION_TOKEN
+                cfg.popup.reposition_token = wire.reposition_token
+            }
+        }
+    }
+    let sid = mgr.items[idx].id
+    mgr.items[idx].configures.push(cfg)
+    push_event(mut mgr, EV_CONFIGURE, sid, serial)
+    serial
+}
+
+/// xdg_surface_handle_ack_configure. Returns (error, acked serials
+/// in emission order: pruned older configures, then the acked one).
+pub fn ack_configure(mut mgr: XdgSurfaces, idx: u64, mut tops: wlood.types.xdg_shell.wlr_xdg_toplevel.Toplevels, mut pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, serial: u64) -> (u64, Vec<u64>) {
+    let acked: Vec<u64> = std.Vec.new()
+    let sid = mgr.items[idx].id
+    let role = mgr.items[idx].role
+    if role == ROLE_NONE {
+        return (ERR_NOT_CONSTRUCTED, acked)
+    }
+    // Find the ack'ed configure.
+    let found_at = -1i64
+    let target: SurfaceConfigure = SurfaceConfigure { serial: 0, toplevel: empty_toplevel_cfg(), popup: empty_popup_cfg() }
+    let i = 0u64
+    while i < mgr.items[idx].configures.len() {
+        if mgr.items[idx].configures[i].serial == serial {
+            found_at = i.to_i64()
+            target = SurfaceConfigure {
+                serial: serial,
+                toplevel: mgr.items[idx].configures[i].toplevel,
+                popup: wlood.types.xdg_shell.wlr_xdg_popup.clone_configure(mgr.items[idx].configures[i].popup),
+            }
+            break
+        }
+        i = i + 1
+    }
+    if found_at < 0 {
+        return (ERR_WM_INVALID_SURFACE_STATE, acked)
+    }
+    // Emit ack for every older configure, then drop them.
+    let fi = found_at.to_u64()
+    let j = 0u64
+    while j < fi {
+        let old_serial = mgr.items[idx].configures[j].serial
+        acked.push(old_serial)
+        push_event(mut mgr, EV_ACK_CONFIGURE, sid, old_serial)
+        j = j + 1
+    }
+    // Role dispatch.
+    if role == ROLE_TOPLEVEL {
+        let ti = wlood.types.xdg_shell.wlr_xdg_toplevel.find(tops, sid)
+        if ti >= 0 {
+            wlood.types.xdg_shell.wlr_xdg_toplevel.handle_ack_configure(mut tops, ti.to_u64(), target.toplevel)
+        }
+    } else if role == ROLE_POPUP {
+        let pi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, sid)
+        if pi >= 0 {
+            wlood.types.xdg_shell.wlr_xdg_popup.handle_ack_configure(mut pops, pi.to_u64(), target.popup)
+        }
+    }
+    mgr.items[idx].configured = true
+    mgr.items[idx].pending.configure_serial = serial
+    acked.push(serial)
+    push_event(mut mgr, EV_ACK_CONFIGURE, sid, serial)
+    // Keep only configures newer than the acked one.
+    let keep: Vec<SurfaceConfigure> = std.Vec.new()
+    let k = fi + 1
+    while k < mgr.items[idx].configures.len() {
+        keep.push(SurfaceConfigure {
+            serial: mgr.items[idx].configures[k].serial,
+            toplevel: mgr.items[idx].configures[k].toplevel,
+            popup: wlood.types.xdg_shell.wlr_xdg_popup.clone_configure(mgr.items[idx].configures[k].popup),
+        })
+        k = k + 1
+    }
+    mgr.items[idx].configures = keep
+    (ERR_OK, acked)
+}
+
+// -- window geometry --
+
+/// xdg_surface_handle_set_window_geometry.
+pub fn set_window_geometry(mut mgr: XdgSurfaces, idx: u64, x: i64, y: i64, width: i64, height: i64) -> u64 {
+    if mgr.items[idx].role == ROLE_NONE {
+        return ERR_NOT_CONSTRUCTED
+    }
+    if width <= 0 || height <= 0 {
+        return ERR_INVALID_SIZE
+    }
+    mgr.items[idx].pending.committed = mgr.items[idx].pending.committed | STATE_WINDOW_GEOMETRY
+    mgr.items[idx].pending.geometry = wlood.util.box.Box { x, y, width, height }
+    ERR_OK
+}
+
+/// Synced move on commit: current <- pending, src.committed cleared.
+pub fn apply_commit_state(mut mgr: XdgSurfaces, idx: u64) {
+    mgr.items[idx].current = clone_surface_state(mgr.items[idx].pending)
+    mgr.items[idx].pending.committed = 0
+}
+
+/// update_geometry. `extents` is wlr_surface_get_extents output.
+pub fn update_geometry(mut mgr: XdgSurfaces, idx: u64, extents: wlood.util.box.Box) {
+    let cur_geom = mgr.items[idx].current.geometry
+    if !wlood.util.box.is_empty(cur_geom) {
+        if (mgr.items[idx].current.committed & STATE_WINDOW_GEOMETRY) != 0 {
+            let (hit, inter) = wlood.util.box.intersection(extents, cur_geom)
+            if hit {
+                mgr.items[idx].geometry = inter
+            } else {
+                // Invalid effective geometry: fall back to the
+                // explicitly set window geometry (C logs + falls back).
+                mgr.items[idx].geometry = cur_geom
+            }
+        }
+    } else {
+        mgr.items[idx].geometry = extents
+    }
+}
+
+// -- commit paths --
+
+/// xdg_surface_role_client_commit (pre-commit validation).
+pub fn role_client_commit(mgr: XdgSurfaces, idx: u64, tops: wlood.types.xdg_shell.wlr_xdg_toplevel.Toplevels, pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, wl_has_buffer: bool) -> u64 {
+    let item_role = mgr.items[idx].role
+    if wl_has_buffer && !mgr.items[idx].configured {
+        return ERR_UNCONFIGURED_BUFFER
+    }
+    if !mgr.items[idx].has_role_object {
+        return ERR_NOT_CONSTRUCTED
+    }
+    if item_role == ROLE_TOPLEVEL {
+        let ti = wlood.types.xdg_shell.wlr_xdg_toplevel.find(tops, mgr.items[idx].id)
+        if ti >= 0 {
+            return wlood.types.xdg_shell.wlr_xdg_toplevel.handle_client_commit(tops, ti.to_u64())
+        }
+    } else if item_role == ROLE_POPUP {
+        let pi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, mgr.items[idx].id)
+        if pi >= 0 {
+            return wlood.types.xdg_shell.wlr_xdg_popup.handle_client_commit(pops, pi.to_u64())
+        }
+    }
+    ERR_OK
+}
+
+/// reset_xdg_surface_role_object + reset_xdg_surface. Returns the
+/// base ids of popups destroyed (children first) whose popup_done
+/// the caller must send.
+pub fn reset_surface(mut mgr: XdgSurfaces, idx: u64, mut tops: wlood.types.xdg_shell.wlr_xdg_toplevel.Toplevels, mut pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups) -> Vec<u64> {
+    let done: Vec<u64> = std.Vec.new()
+    let sid = mgr.items[idx].id
+    // Role object reset.
+    let role = mgr.items[idx].role
+    if role == ROLE_TOPLEVEL {
+        let ti = wlood.types.xdg_shell.wlr_xdg_toplevel.find(tops, sid)
+        if ti >= 0 {
+            wlood.types.xdg_shell.wlr_xdg_toplevel.reset_toplevel(mut tops, ti.to_u64())
+        }
+    } else if role == ROLE_POPUP {
+        let pi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, sid)
+        if pi >= 0 {
+            wlood.types.xdg_shell.wlr_xdg_popup.reset_popup(mut pops, pi.to_u64())
+        }
+    }
+    let child_done = destroy_child_popups(mut mgr, idx, mut pops)
+    for d in child_done.view_of() {
+        done.push(d)
+    }
+    mgr.items[idx].configures = std.Vec.new()
+    mgr.items[idx].configure_scheduled = false
+    // initialized/configured cleared by reset_xdg_surface; the
+    // caller (role_commit unmap path) expects both false afterwards.
+    mgr.items[idx].configured = false
+    mgr.items[idx].initialized = false
+    done
+}
+
+/// Destroy all child popups of a surface (recursively, children
+/// first — wlr_xdg_popup_destroy order). Returns popup_done ids.
+pub fn destroy_child_popups(mut mgr: XdgSurfaces, idx: u64, mut pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups) -> Vec<u64> {
+    let done: Vec<u64> = std.Vec.new()
+    let children = mgr.items[idx].popup_ids.clone()
+    mgr.items[idx].popup_ids = std.Vec.new()
+    for cid in children.view_of() {
+        let ci = find(mgr, cid)
+        if ci >= 0 {
+            let sub = destroy_child_popups(mut mgr, ci.to_u64(), mut pops)
+            for d in sub.view_of() {
+                done.push(d)
+            }
+            let pi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, cid)
+            if pi >= 0 {
+                wlood.types.xdg_shell.wlr_xdg_popup.destroy_popup(mut pops, pi.to_u64())
+            }
+            done.push(cid)
+        }
+    }
+    done
+}
+
+/// xdg_surface_role_commit. `unmap_commit` = commit with NULL buffer
+/// unmapping the surface; `mapped`/`has_buffer` are the wl_surface's
+/// post-commit state; `extents` its extents. Returns popup_done ids
+/// from the unmap reset (empty otherwise).
+pub fn role_commit(mut mgr: XdgSurfaces, idx: u64, mut tops: wlood.types.xdg_shell.wlr_xdg_toplevel.Toplevels, mut pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, unmap_commit: bool, mapped: bool, has_buffer: bool, extents: wlood.util.box.Box) -> Vec<u64> {
+    let done: Vec<u64> = std.Vec.new()
+    if unmap_commit {
+        let d = reset_surface(mut mgr, idx, mut tops, mut pops)
+        for v in d.view_of() {
+            done.push(v)
+        }
+        mgr.items[idx].initial_commit = false
+    } else {
+        mgr.items[idx].initial_commit = !mgr.items[idx].initialized
+        mgr.items[idx].initialized = true
+    }
+    let role = mgr.items[idx].role
+    if role == ROLE_NONE {
+        return done
+    }
+    if role == ROLE_TOPLEVEL {
+        let ti = wlood.types.xdg_shell.wlr_xdg_toplevel.find(tops, mgr.items[idx].id)
+        if ti < 0 {
+            return done
+        }
+    } else if role == ROLE_POPUP {
+        let pi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, mgr.items[idx].id)
+        if pi < 0 {
+            return done
+        }
+    }
+    // map (C: wlr_surface_map -> role_map -> update_geometry) and
+    // plain commits both end in update_geometry.
+    let _will_map = !mapped && has_buffer
+    update_geometry(mut mgr, idx, extents)
+    done
+}
+
+// -- destroy paths --
+
+/// destroy_xdg_surface_role_object: destroy toplevel/popup object.
+pub fn destroy_role_object(mut mgr: XdgSurfaces, idx: u64, mut tops: wlood.types.xdg_shell.wlr_xdg_toplevel.Toplevels, mut pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups) {
+    if !mgr.items[idx].has_role_object {
+        return
+    }
+    let sid = mgr.items[idx].id
+    let role = mgr.items[idx].role
+    if role == ROLE_TOPLEVEL {
+        let ti = wlood.types.xdg_shell.wlr_xdg_toplevel.find(tops, sid)
+        if ti >= 0 {
+            wlood.types.xdg_shell.wlr_xdg_toplevel.destroy_toplevel(mut tops, ti.to_u64())
+        }
+    } else if role == ROLE_POPUP {
+        let pi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, sid)
+        if pi >= 0 {
+            wlood.types.xdg_shell.wlr_xdg_popup.destroy_popup(mut pops, pi.to_u64())
+        }
+    }
+    mgr.items[idx].has_role_object = false
+}
+
+/// destroy_xdg_surface.
+pub fn destroy_surface(mut mgr: XdgSurfaces, idx: u64, mut tops: wlood.types.xdg_shell.wlr_xdg_toplevel.Toplevels, mut pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups) {
+    destroy_role_object(mut mgr, idx, mut tops, mut pops)
+    let _done = reset_surface(mut mgr, idx, mut tops, mut pops)
+    let sid = mgr.items[idx].id
+    mgr.items[idx].destroyed = true
+    push_event(mut mgr, EV_DESTROY, sid, 0)
+}
+
+/// xdg_surface_handle_destroy gate: role object must be gone first.
+pub fn destroy_request_allowed(mgr: XdgSurfaces, idx: u64) -> u64 {
+    if mgr.items[idx].has_role_object {
+        return ERR_DEFUNCT_ROLE_OBJECT
+    }
+    ERR_OK
+}
+
+// -- popup tree queries --
+
+/// Register a child popup under its parent xdg surface (link step
+/// of create_xdg_popup) and emit EV_NEW_POPUP. `has_parent` false
+/// for parentless popups.
+pub fn link_popup(mut mgr: XdgSurfaces, parent_idx: u64, popup_surface_id: u64, has_parent: bool) {
+    if has_parent {
+        mgr.items[parent_idx].popup_ids.push(popup_surface_id)
+    }
+    push_event(mut mgr, EV_NEW_POPUP, popup_surface_id, 0)
+}
+
+fn wl_surface_by_id(surfs: [wlood.types.wlr_compositor.Surface], id: u64) -> (bool, wlood.types.wlr_compositor.Surface) {
+    for s in surfs {
+        if s.id == id {
+            return (true, wlood.types.wlr_compositor.clone_surface(s))
+        }
+    }
+    (false, wlood.types.wlr_compositor.new_surface(0))
+}
+
+/// wlr_xdg_popup_get_position: popup position in parent surface coords.
+pub fn popup_get_position(mgr: XdgSurfaces, pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, popup_idx: u64) -> (f64, f64) {
+    let pop = mgr_items_popup(pops, popup_idx)
+    let parent_id = pop.parent_id
+    let pi = find(mgr, parent_id)
+    if pi < 0 {
+        return (0.0, 0.0)
+    }
+    let parent_geom = mgr.items[pi.to_u64()].geometry
+    let base_id = pop.surface_id
+    let bi = find(mgr, base_id)
+    let base_geom_x = if bi >= 0 { mgr.items[bi.to_u64()].geometry.x } else { 0 }
+    let base_geom_y = if bi >= 0 { mgr.items[bi.to_u64()].geometry.y } else { 0 }
+    (parent_geom.x.to_f64() + pop.current.geometry.x.to_f64() - base_geom_x.to_f64(),
+        parent_geom.y.to_f64() + pop.current.geometry.y.to_f64() - base_geom_y.to_f64())
+}
+
+fn mgr_items_popup(pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, idx: u64) -> wlood.types.xdg_shell.wlr_xdg_popup.Popup {
+    let p = pops.items[idx]
+    wlood.types.xdg_shell.wlr_xdg_popup.Popup {
+        surface_id: p.surface_id, parent_id: p.parent_id, has_parent: p.has_parent,
+        seat_id: p.seat_id, has_seat: p.has_seat, current: p.current, pending: p.pending,
+        scheduled: wlood.types.xdg_shell.wlr_xdg_popup.clone_configure(p.scheduled),
+        destroyed: p.destroyed,
+    }
+}
+
+/// wlr_xdg_popup_get_toplevel_coords.
+pub fn popup_get_toplevel_coords(mgr: XdgSurfaces, pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, popup_surface_id: u64, sx: i64, sy: i64) -> (i64, i64) {
+    let x = sx
+    let y = sy
+    let pi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, popup_surface_id)
+    if pi < 0 {
+        return (x, y)
+    }
+    let parent_id = pops.items[pi.to_u64()].parent_id
+    let has = pops.items[pi.to_u64()].has_parent
+    while has {
+        let xi = find(mgr, parent_id)
+        if xi < 0 {
+            break
+        }
+        let xitem = mgr.items[xi.to_u64()]
+        if xitem.role == ROLE_POPUP {
+            let ppi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, parent_id)
+            if ppi < 0 {
+                break
+            }
+            let ppop = pops.items[ppi.to_u64()]
+            x = x + ppop.current.geometry.x
+            y = y + ppop.current.geometry.y
+            parent_id = ppop.parent_id
+            has = ppop.has_parent
+        } else {
+            x = x + xitem.geometry.x
+            y = y + xitem.geometry.y
+            break
+        }
+    }
+    (x, y)
+}
+
+/// wlr_xdg_popup_unconstrain_from_box.
+pub fn popup_unconstrain_from_box(mut mgr: XdgSurfaces, mut pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, popup_surface_id: u64, toplevel_box: wlood.util.box.Box) -> bool {
+    let (tx, ty) = popup_get_toplevel_coords(mgr, pops, popup_surface_id, 0, 0)
+    let constraint = wlood.util.box.Box { x: toplevel_box.x - tx, y: toplevel_box.y - ty, width: toplevel_box.width, height: toplevel_box.height }
+    let pi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, popup_surface_id)
+    if pi < 0 {
+        return false
+    }
+    wlood.types.xdg_shell.wlr_xdg_popup.unconstrain_scheduled(mut pops, pi.to_u64(), constraint)
+}
+
+fn popup_surface_at_rec(mgr: XdgSurfaces, pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, surfs: [wlood.types.wlr_compositor.Surface], idx: u64, sx: f64, sy: f64) -> (bool, u64, f64, f64) {
+    for cid in mgr.items[idx].popup_ids.view_of() {
+        let ci = find(mgr, cid)
+        if ci < 0 {
+            continue
+        }
+        let cidx = ci.to_u64()
+        let (has_wl, wl) = wl_surface_by_id(surfs, mgr.items[cidx].wl_surface_id)
+        if !has_wl || !wl.mapped {
+            continue
+        }
+        let pi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, cid)
+        if pi < 0 {
+            continue
+        }
+        let (px, py) = popup_get_position(mgr, pops, pi.to_u64())
+        let (hit, wid, sub_x, sub_y) = surface_at_rec(mgr, pops, surfs, cidx, sx - px, sy - py)
+        if hit {
+            return (true, wid, sub_x, sub_y)
+        }
+    }
+    (false, 0, 0.0, 0.0)
+}
+
+fn surface_at_rec(mgr: XdgSurfaces, pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, surfs: [wlood.types.wlr_compositor.Surface], idx: u64, sx: f64, sy: f64) -> (bool, u64, f64, f64) {
+    let (hit, wid, sub_x, sub_y) = popup_surface_at_rec(mgr, pops, surfs, idx, sx, sy)
+    if hit {
+        return (true, wid, sub_x, sub_y)
+    }
+    let (has_wl, wl) = wl_surface_by_id(surfs, mgr.items[idx].wl_surface_id)
+    if has_wl && wlood.types.wlr_compositor.point_accepts_input(wl, sx, sy) {
+        return (true, mgr.items[idx].wl_surface_id, sx, sy)
+    }
+    (false, 0, 0.0, 0.0)
+}
+
+/// wlr_xdg_surface_surface_at.
+pub fn surface_at(mgr: XdgSurfaces, pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, surfs: [wlood.types.wlr_compositor.Surface], idx: u64, sx: f64, sy: f64) -> (bool, u64, f64, f64) {
+    surface_at_rec(mgr, pops, surfs, idx, sx, sy)
+}
+
+/// wlr_xdg_surface_popup_surface_at.
+pub fn popup_surface_at(mgr: XdgSurfaces, pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, surfs: [wlood.types.wlr_compositor.Surface], idx: u64, sx: f64, sy: f64) -> (bool, u64, f64, f64) {
+    popup_surface_at_rec(mgr, pops, surfs, idx, sx, sy)
+}
+
+fn collect_popup_surfaces(mgr: XdgSurfaces, pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, surfs: [wlood.types.wlr_compositor.Surface], idx: u64, base_x: i64, base_y: i64, mut out: Vec<PlacedSurface>) {
+    for cid in mgr.items[idx].popup_ids.view_of() {
+        let ci = find(mgr, cid)
+        if ci < 0 {
+            continue
+        }
+        let cidx = ci.to_u64()
+        let (has_wl, wl) = wl_surface_by_id(surfs, mgr.items[cidx].wl_surface_id)
+        if !has_wl || !wl.mapped {
+            continue
+        }
+        let pi = wlood.types.xdg_shell.wlr_xdg_popup.find(pops, cid)
+        if pi < 0 {
+            continue
+        }
+        let (px, py) = popup_get_position(mgr, pops, pi.to_u64())
+        let ox = base_x + px.to_i64()
+        let oy = base_y + py.to_i64()
+        out.push(PlacedSurface { wl_surface_id: mgr.items[cidx].wl_surface_id, x: ox, y: oy })
+        collect_popup_surfaces(mgr, pops, surfs, cidx, ox, oy, mut out)
+    }
+}
+
+/// wlr_xdg_surface_for_each_surface (collected, root-to-leaves).
+pub fn for_each_surface(mgr: XdgSurfaces, pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, surfs: [wlood.types.wlr_compositor.Surface], idx: u64) -> Vec<PlacedSurface> {
+    let out: Vec<PlacedSurface> = std.Vec.new()
+    out.push(PlacedSurface { wl_surface_id: mgr.items[idx].wl_surface_id, x: 0, y: 0 })
+    collect_popup_surfaces(mgr, pops, surfs, idx, 0, 0, mut out)
+    out
+}
+
+/// wlr_xdg_surface_for_each_popup_surface (collected).
+pub fn for_each_popup_surface(mgr: XdgSurfaces, pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, surfs: [wlood.types.wlr_compositor.Surface], idx: u64) -> Vec<PlacedSurface> {
+    let out: Vec<PlacedSurface> = std.Vec.new()
+    collect_popup_surfaces(mgr, pops, surfs, idx, 0, 0, mut out)
+    out
+}
+
+// -- ping --
+
+/// wlr_xdg_surface_ping. Returns serial to send, 0 if already pinging.
+pub fn ping(mut mgr: XdgSurfaces, idx: u64) -> u64 {
+    if mgr.client_ping_serial != 0 {
+        return 0
+    }
+    mgr.client_ping_serial = mgr.next_serial
+    mgr.next_serial = mgr.next_serial + 1
+    let sid = mgr.items[idx].id
+    push_event(mut mgr, EV_PING, sid, mgr.client_ping_serial)
+    mgr.client_ping_serial
+}
+
+/// xdg_wm_base pong: clears the ping serial when it matches.
+pub fn handle_pong(mut mgr: XdgSurfaces, serial: u64) {
+    if mgr.client_ping_serial == serial {
+        mgr.client_ping_serial = 0
+    }
+}
+
+test "xdg surface: role, window geometry, configure ack flow" {
+    let mgr = new_manager()
+    let tops = wlood.types.xdg_shell.wlr_xdg_toplevel.new_manager()
+    let pops = wlood.types.xdg_shell.wlr_xdg_popup.new_manager()
+    let (err, s) = create_surface(mut mgr, 10, 100, true)
+    assert err == ERR_UNCONFIGURED_BUFFER
+    let (err2, s) = create_surface(mut mgr, 10, 100, false)
+    assert err2 == ERR_OK && s == 0
+    // ack before role -> not constructed
+    let (aerr, _) = ack_configure(mut mgr, s, mut tops, mut pops, 1)
+    assert aerr == ERR_NOT_CONSTRUCTED
+    // window geometry before role -> not constructed
+    assert set_window_geometry(mut mgr, s, 0, 0, 10, 10) == ERR_NOT_CONSTRUCTED
+    let t = wlood.types.xdg_shell.wlr_xdg_toplevel.create_toplevel(mut tops, 10, 6)
+    let (ok, _) = set_role(mut mgr, s, ROLE_TOPLEVEL)
+    assert ok
+    // cannot switch role while role object exists / different role
+    note_role_object_created(mut mgr, s)
+    let (ok2, rerr) = set_role(mut mgr, s, ROLE_POPUP)
+    assert !ok2 && rerr == ERR_WM_ROLE
+    // client commit with buffer before configure -> unconfigured buffer
+    assert role_client_commit(mgr, s, tops, pops, true) == ERR_UNCONFIGURED_BUFFER
+    assert role_client_commit(mgr, s, tops, pops, false) == ERR_OK
+    // window geometry validation
+    assert set_window_geometry(mut mgr, s, 1, 2, 0, 10) == ERR_INVALID_SIZE
+    assert set_window_geometry(mut mgr, s, 2, 3, 50, 40) == ERR_OK
+    apply_commit_state(mut mgr, s)
+    assert (mgr.items[s].current.committed & STATE_WINDOW_GEOMETRY) != 0
+    assert mgr.items[s].pending.committed == 0
+    // geometry: extents 100x80 intersect window geometry (2,3,50,40)
+    update_geometry(mut mgr, s, wlood.util.box.Box { x: 0, y: 0, width: 100, height: 80 })
+    assert mgr.items[s].geometry.x == 2 && mgr.items[s].geometry.width == 50
+    // schedule coalesces; send snapshots toplevel configure
+    wlood.types.xdg_shell.wlr_xdg_toplevel.set_size(mut tops, t, 640, 480)
+    wlood.types.xdg_shell.wlr_xdg_toplevel.set_activated(mut tops, t, true)
+    let ser1 = schedule_configure(mut mgr, s)
+    let ser1b = schedule_configure(mut mgr, s)
+    assert ser1 == ser1b && ser1 == 1
+    let sent = send_configure(mut mgr, s, mut tops, mut pops, 7)
+    assert sent == 1 && mgr.items[s].configures.len() == 1
+    assert mgr.items[s].configures[0].toplevel.width == 640
+    assert mgr.items[s].configures[0].toplevel.activated
+    // second configure
+    wlood.types.xdg_shell.wlr_xdg_toplevel.set_size(mut tops, t, 800, 600)
+    let ser2 = schedule_configure(mut mgr, s)
+    assert ser2 == 2
+    send_configure(mut mgr, s, mut tops, mut pops, 7)
+    assert mgr.items[s].configures.len() == 2
+    // ack wrong serial -> invalid surface state
+    let (werr, _) = ack_configure(mut mgr, s, mut tops, mut pops, 99)
+    assert werr == ERR_WM_INVALID_SURFACE_STATE
+    // ack newest: older ack emitted first, pending applies newest
+    let (aerr2, acked) = ack_configure(mut mgr, s, mut tops, mut pops, 2)
+    assert aerr2 == ERR_OK && acked.len() == 2 && acked[0] == 1 && acked[1] == 2
+    assert mgr.items[s].configured && mgr.items[s].pending.configure_serial == 2
+    assert mgr.items[s].configures.len() == 0
+    assert tops.items[t].pending.width == 800 && tops.items[t].pending.activated
+    // acking pruned serial again -> error (but role dispatch already applied first time)
+    let (aerr3, _) = ack_configure(mut mgr, s, mut tops, mut pops, 1)
+    assert aerr3 == ERR_WM_INVALID_SURFACE_STATE
+    // first commit flags
+    let done = role_commit(mut mgr, s, mut tops, mut pops, false, false, true, wlood.util.box.Box { x: 0, y: 0, width: 100, height: 80 })
+    assert done.len() == 0 && mgr.items[s].initialized && mgr.items[s].initial_commit
+    let _ignored = role_commit(mut mgr, s, mut tops, mut pops, false, true, true, wlood.util.box.Box { x: 0, y: 0, width: 100, height: 80 })
+    assert !mgr.items[s].initial_commit
+    // unmap commit resets
+    let done2 = role_commit(mut mgr, s, mut tops, mut pops, true, false, false, wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 })
+    assert done2.len() == 0 && !mgr.items[s].initialized && !mgr.items[s].configured
+    // destroy gate while role object exists
+    assert destroy_request_allowed(mgr, s) == ERR_DEFUNCT_ROLE_OBJECT
+    destroy_role_object(mut mgr, s, mut tops, mut pops)
+    assert tops.items[t].destroyed
+    assert destroy_request_allowed(mgr, s) == ERR_OK
+    // ping: one outstanding at a time
+    let p1 = ping(mut mgr, s)
+    assert p1 == 3
+    assert ping(mut mgr, s) == 0
+    handle_pong(mut mgr, 999)
+    assert ping(mut mgr, s) == 0
+    handle_pong(mut mgr, p1)
+    assert ping(mut mgr, s) == 4
+}
+
+fn ack_popup_geo(mut pops: wlood.types.xdg_shell.wlr_xdg_popup.Popups, idx: u64, gx: i64, gy: i64, rules: wlood.types.xdg_shell.wlr_xdg_positioner.Rules) {
+    let cfg = wlood.types.xdg_shell.wlr_xdg_popup.PopupConfigure {
+        fields: 0, geometry: wlood.util.box.Box { x: gx, y: gy, width: 30, height: 30 },
+        rules: wlood.types.xdg_shell.wlr_xdg_positioner.clone_rules(rules), reposition_token: 0,
+    }
+    wlood.types.xdg_shell.wlr_xdg_popup.handle_ack_configure(mut pops, idx, cfg)
+    wlood.types.xdg_shell.wlr_xdg_popup.apply_commit(mut pops, idx)
+}
+
+fn make_wl(id: u64, w: i64, h: i64, mapped: bool) -> wlood.types.wlr_compositor.Surface {
+    let s = wlood.types.wlr_compositor.new_surface(id)
+    s.current.width = w
+    s.current.height = h
+    s.input_region = wlood.util.region.from_rect(wlood.util.region.Rect { x0: 0, y0: 0, x1: w, y1: h })
+    s.mapped = mapped
+    s
+}
+
+test "xdg surface: popup tree position, coords, hit test, destroy order" {
+    let mgr = new_manager()
+    let tops = wlood.types.xdg_shell.wlr_xdg_toplevel.new_manager()
+    let pops = wlood.types.xdg_shell.wlr_xdg_popup.new_manager()
+    let (_, root) = create_surface(mut mgr, 10, 100, false)
+    let (_, p1s) = create_surface(mut mgr, 11, 101, false)
+    let (_, p2s) = create_surface(mut mgr, 12, 102, false)
+    set_role(mut mgr, root, ROLE_TOPLEVEL)
+    note_role_object_created(mut mgr, root)
+    set_role(mut mgr, p1s, ROLE_POPUP)
+    note_role_object_created(mut mgr, p1s)
+    set_role(mut mgr, p2s, ROLE_POPUP)
+    note_role_object_created(mut mgr, p2s)
+    let rules = wlood.types.xdg_shell.wlr_xdg_positioner.new_rules()
+    rules.anchor_rect = wlood.util.box.Box { x: 0, y: 0, width: 10, height: 10 }
+    rules.size_width = 30
+    rules.size_height = 30
+    let pp1 = wlood.types.xdg_shell.wlr_xdg_popup.create_popup(mut pops, 11, 10, true, rules)
+    let pp2 = wlood.types.xdg_shell.wlr_xdg_popup.create_popup(mut pops, 12, 11, true, rules)
+    link_popup(mut mgr, root, 11, true)
+    link_popup(mut mgr, p1s, 12, true)
+    // ack popups with explicit geometries: p1 at (10,20), p2 at (5,5) relative parent
+    ack_popup_geo(mut pops, pp1, 10, 20, rules)
+    ack_popup_geo(mut pops, pp2, 5, 5, rules)
+    mgr.items[root].geometry = wlood.util.box.Box { x: 2, y: 3, width: 100, height: 80 }
+    mgr.items[p1s].geometry = wlood.util.box.Box { x: 0, y: 0, width: 30, height: 30 }
+    mgr.items[p2s].geometry = wlood.util.box.Box { x: 0, y: 0, width: 30, height: 30 }
+    let (px, py) = popup_get_position(mgr, pops, pp1)
+    assert px == 12.0 && py == 23.0
+    // toplevel coords of nested popup origin (C walk adds the parent
+    // popup's current geometry, then the root geometry): (10,20)+(2,3).
+    let (tx, ty) = popup_get_toplevel_coords(mgr, pops, 12, 0, 0)
+    assert tx == 12 && ty == 23
+    // hit testing over wl surfaces: nested popup wins at its location
+    let wls: [wlood.types.wlr_compositor.Surface] = [
+        make_wl(100, 100, 80, true),
+        make_wl(101, 30, 30, true),
+        make_wl(102, 30, 30, true),
+    ]
+    let (hit, wid, subx, suby) = popup_surface_at(mgr, pops, wls, root, 20.0, 30.0)
+    assert hit && wid == 102
+    assert subx == 20.0 - 12.0 - 5.0 && suby == 30.0 - 23.0 - 5.0
+    let (hit2, wid2, _, _) = surface_at(mgr, pops, wls, root, 90.0, 70.0)
+    assert hit2 && wid2 == 100
+    let (hit3, _, _, _) = surface_at(mgr, pops, wls, root, -5.0, -5.0)
+    assert !hit3
+    // for_each: root first, then popups root-to-leaves with offsets
+    let placed = for_each_surface(mgr, pops, wls, root)
+    assert placed.len() == 3
+    assert placed[0].wl_surface_id == 100 && placed[0].x == 0
+    assert placed[1].wl_surface_id == 101 && placed[1].x == 12 && placed[1].y == 23
+    assert placed[2].wl_surface_id == 102 && placed[2].x == 17 && placed[2].y == 28
+    let popplaced = for_each_popup_surface(mgr, pops, wls, root)
+    assert popplaced.len() == 2
+    // unconstrain nested popup against a root box: scheduled geometry
+    // (rules geometry  (-5,-5) anchor center...) clipped into 0..1000 is already inside.
+    let ok = popup_unconstrain_from_box(mut mgr, mut pops, 12, wlood.util.box.Box { x: 0, y: 0, width: 1000, height: 1000 })
+    assert ok
+    // destroying root popups: children first (12 done before 11)
+    let done = destroy_child_popups(mut mgr, root, mut pops)
+    assert done.len() == 2 && done[0] == 12 && done[1] == 11
+    assert pops.items[pp1].destroyed && pops.items[pp2].destroyed
+    assert mgr.items[root].popup_ids.len() == 0
+}

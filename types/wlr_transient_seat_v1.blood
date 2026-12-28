@@ -1,0 +1,224 @@
+/// Converted from wlroots `types/wlr_transient_seat_v1.c`
+/// (ext-transient-seat-v1): a manager global whose clients
+/// request transient seats; the compositor then readies each
+/// request with a real wl_seat global (ready event carrying
+/// the global name) or denies it.
+///
+/// Adaptations: wl_resources -> records in the manager;
+/// the create_seat signal -> a returned CreateSeat event
+/// (the compositor answers with `ready`/`deny`); destroying a
+/// transient seat also destroys its wlr_seat in C — here the
+/// caller destroys the Seat it passed to `ready`, and
+/// `destroy_seat`/`seat_destroyed` mirror the two directions
+/// of that linkage explicitly.
+namespace wlood.types.wlr_transient_seat_v1
+
+pub const MANAGER_VERSION: u64 = 1
+
+@derive(Copy, std.Eq)
+pub enum EventKind {
+    CreateSeat,
+    Ready,
+    Denied,
+    Destroyed,
+    SeatDestroyed,
+}
+
+pub struct Event {
+    pub kind: EventKind,
+    pub seat_id: u64,
+    pub global_name: u32,
+    pub seat_name: str,
+}
+
+pub struct TransientSeat {
+    pub id: u64,
+    pub client_id: u64,
+    pub has_seat: bool,
+    pub seat_name: str,
+    pub seat_global_name: u32,
+    pub ready: bool,
+    pub denied: bool,
+}
+
+pub struct Manager {
+    pub id: u64,
+    pub global_name: u32,
+    pub valid: bool,
+    pub next_seat_id: u64,
+    pub seats: Vec<TransientSeat>,
+}
+
+/// wlr_transient_seat_manager_v1_create (minus wl_global).
+pub fn create_manager(id: u64, global_name: u32) -> Manager {
+    Manager { id, global_name, valid: true, next_seat_id: 1, seats: std.Vec.new() }
+}
+
+fn seat_index(mgr: Manager, seat_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.seats.len() {
+        if mgr.seats[i].id == seat_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+pub fn get_seat(mgr: Manager, seat_id: u64) -> Option<TransientSeat> {
+    let idx = seat_index(mgr, seat_id)
+    if idx < 0 {
+        return Option.None
+    }
+    let s = mgr.seats[idx.to_u64()]
+    Option.Some(TransientSeat {
+        id: s.id, client_id: s.client_id, has_seat: s.has_seat,
+        seat_name: s.seat_name.clone(), seat_global_name: s.seat_global_name,
+        ready: s.ready, denied: s.denied,
+    })
+}
+
+pub fn num_seats(mgr: Manager) -> u64 {
+    mgr.seats.len()
+}
+
+/// manager_create_transient_seat: allocate a pending seat and
+/// emit the CreateSeat record for the compositor to answer.
+pub fn create_transient_seat(mut mgr: Manager, client_id: u64) -> (u64, Vec<Event>) {
+    let events: Vec<Event> = std.Vec.new()
+    if !mgr.valid {
+        return (0, events)
+    }
+    let seat_id = mgr.next_seat_id
+    mgr.next_seat_id = seat_id + 1
+    mgr.seats.push(TransientSeat {
+        id: seat_id, client_id, has_seat: false,
+        seat_name: "".clone(), seat_global_name: 0,
+        ready: false, denied: false,
+    })
+    events.push(Event { kind: EventKind.CreateSeat, seat_id, global_name: 0, seat_name: "".clone() })
+    (seat_id, events)
+}
+
+/// wlr_transient_seat_v1_ready: attach the real seat (its
+/// name + global name, replacing reading them off the
+/// wlr_seat/global) and emit Ready with the global name.
+pub fn ready(mut mgr: Manager, seat_id: u64, seat_name: str, seat_global_name: u32) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    let idx = seat_index(mgr, seat_id)
+    if idx < 0 || seat_global_name == 0 {
+        return events
+    }
+    let sidx = idx.to_u64()
+    mgr.seats[sidx].has_seat = true
+    mgr.seats[sidx].seat_name = seat_name.clone()
+    mgr.seats[sidx].seat_global_name = seat_global_name
+    mgr.seats[sidx].ready = true
+    events.push(Event { kind: EventKind.Ready, seat_id, global_name: seat_global_name, seat_name: seat_name.clone() })
+    events
+}
+
+/// wlr_transient_seat_v1_deny.
+pub fn deny(mut mgr: Manager, seat_id: u64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    let idx = seat_index(mgr, seat_id)
+    if idx < 0 {
+        return events
+    }
+    mgr.seats[idx.to_u64()].denied = true
+    events.push(Event { kind: EventKind.Denied, seat_id, global_name: 0, seat_name: "".clone() })
+    events
+}
+
+fn remove_seat(mut mgr: Manager, seat_id: u64) {
+    let kept: Vec<TransientSeat> = std.Vec.new()
+    for s in mgr.seats.view_of() {
+        if s.id != seat_id {
+            kept.push(TransientSeat {
+                id: s.id, client_id: s.client_id, has_seat: s.has_seat,
+                seat_name: s.seat_name.clone(), seat_global_name: s.seat_global_name,
+                ready: s.ready, denied: s.denied,
+            })
+        }
+    }
+    mgr.seats = kept
+}
+
+/// transient_seat_destroy (client destroy request): drop the
+/// record. If it had been readied, the caller destroys the
+/// underlying Seat (see header note).
+pub fn destroy_seat(mut mgr: Manager, seat_id: u64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if seat_index(mgr, seat_id) < 0 {
+        return events
+    }
+    remove_seat(mut mgr, seat_id)
+    events.push(Event { kind: EventKind.Destroyed, seat_id, global_name: 0, seat_name: "".clone() })
+    events
+}
+
+/// transient_seat_handle_seat_destroy: the underlying wlr_seat
+/// was destroyed first; the transient record goes away too.
+pub fn seat_destroyed(mut mgr: Manager, seat_id: u64) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if seat_index(mgr, seat_id) < 0 {
+        return events
+    }
+    remove_seat(mut mgr, seat_id)
+    events.push(Event { kind: EventKind.SeatDestroyed, seat_id, global_name: 0, seat_name: "".clone() })
+    events
+}
+
+/// handle_display_destroy: invalidate the manager and drop
+/// all pending seats.
+pub fn destroy_manager(mut mgr: Manager) -> Vec<Event> {
+    let events: Vec<Event> = std.Vec.new()
+    if !mgr.valid {
+        return events
+    }
+    mgr.valid = false
+    let i = 0u64
+    while i < mgr.seats.len() {
+        events.push(Event { kind: EventKind.SeatDestroyed, seat_id: mgr.seats[i].id, global_name: 0, seat_name: "".clone() })
+        i = i + 1
+    }
+    mgr.seats = std.Vec.new()
+    events.push(Event { kind: EventKind.Destroyed, seat_id: 0, global_name: 0, seat_name: "".clone() })
+    events
+}
+
+test "transient seat: create, ready with global name, deny, destroy" {
+    let mgr = create_manager(1, 7)
+    assert mgr.valid && mgr.global_name == 7
+    let (s1, evs) = create_transient_seat(mut mgr, 100)
+    assert s1 == 1 && evs.len() == 1 && evs[0].kind == EventKind.CreateSeat
+    assert num_seats(mgr) == 1
+    let (s2, _e) = create_transient_seat(mut mgr, 200)
+    assert s2 == 2 && num_seats(mgr) == 2
+    // ready forwards the seat global name to the client.
+    let evs = ready(mut mgr, s1, "seat0".clone(), 42)
+    assert evs.len() == 1 && evs[0].kind == EventKind.Ready && evs[0].global_name == 42 && evs[0].seat_name == "seat0"
+    let got = get_seat(mgr, s1)
+    assert got.is_some()
+    // ready on unknown seat / zero global is a no-op.
+    assert ready(mut mgr, 999, "x".clone(), 5).len() == 0
+    assert ready(mut mgr, s2, "x".clone(), 0).len() == 0
+    let evs = deny(mut mgr, s2)
+    assert evs.len() == 1 && evs[0].kind == EventKind.Denied
+    // seat destroyed underneath: record removed.
+    let evs = seat_destroyed(mut mgr, s1)
+    assert evs.len() == 1 && evs[0].kind == EventKind.SeatDestroyed
+    assert num_seats(mgr) == 1
+    let evs = destroy_seat(mut mgr, s2)
+    assert evs.len() == 1 && evs[0].kind == EventKind.Destroyed
+    assert num_seats(mgr) == 0
+    assert destroy_seat(mut mgr, s2).len() == 0
+    // manager teardown invalidates and clears.
+    let (s3, _e) = create_transient_seat(mut mgr, 300)
+    assert s3 == 3
+    let evs = destroy_manager(mut mgr)
+    assert !mgr.valid && num_seats(mgr) == 0
+    assert evs.len() == 2
+    let (s4, evs4) = create_transient_seat(mut mgr, 300)
+    assert s4 == 0 && evs4.len() == 0
+}

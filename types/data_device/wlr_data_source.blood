@@ -1,0 +1,124 @@
+/// Converted from wlroots `types/data_device/wlr_data_source.c`:
+/// data source state (mime types, dnd actions init -1 = all,
+/// accepted flag, current dnd action) with send/accept/drop/
+/// finish hooks recorded as events for the wire layer.
+/// Fd ownership: send receives the fd id to write to; the C
+/// client-source closes it after forwarding (modeled by the
+/// send record; wire layer owns the real fd via fdpass).
+namespace wlood.types.data_device.wlr_data_source
+
+pub const ACTION_NONE: u32 = 0
+pub const ACTION_COPY: u32 = 1
+pub const ACTION_MOVE: u32 = 2
+pub const ACTION_LINK: u32 = 4
+
+pub struct SendRequest {
+    pub mime_type: str,
+    pub fd_id: u64,
+}
+
+pub struct DataSource {
+    pub id: u64,
+    pub mime_types: Vec<str>,
+    /// -1 in C (all bits) until set_actions; stored as u32 bits.
+    pub actions: u32,
+    pub current_dnd_action: u32,
+    pub accepted: bool,
+    pub destroyed: bool,
+    pub cancelled: bool,
+    pub send_requests: Vec<SendRequest>,
+    pub accepted_mime: str,
+    pub dnd_actions_log: Vec<u32>,
+    pub dropped: bool,
+    pub finished: bool,
+}
+
+pub fn init_source(id: u64) -> DataSource {
+    DataSource {
+        id, mime_types: std.Vec.new(), actions: 4294967295u32,
+        current_dnd_action: 0, accepted: false, destroyed: false,
+        cancelled: false, send_requests: std.Vec.new(),
+        accepted_mime: "".clone(), dnd_actions_log: std.Vec.new(),
+        dropped: false, finished: false,
+    }
+}
+
+pub fn offer_mime(mut s: DataSource, mime_type: str) {
+    s.mime_types.push(mime_type.clone())
+}
+
+/// wl_data_source.set_actions (dnd_actions bitmask).
+pub fn set_actions(mut s: DataSource, actions: u32) {
+    s.actions = actions
+}
+
+/// wlr_data_source_accept (serial unused: wire layer validates).
+pub fn accept(mut s: DataSource, mime_type: str, has_mime: bool) {
+    s.accepted = has_mime
+    s.accepted_mime = if has_mime { mime_type.clone() } else { "".clone() }
+}
+
+/// wlr_data_source_send.
+pub fn send(mut s: DataSource, mime_type: str, fd_id: u64) {
+    s.send_requests.push(SendRequest { mime_type: mime_type.clone(), fd_id })
+}
+
+/// wlr_data_source_dnd_action.
+pub fn dnd_action(mut s: DataSource, action: u32) {
+    s.current_dnd_action = action
+    s.dnd_actions_log.push(action)
+}
+
+/// wlr_data_source_dnd_drop.
+pub fn dnd_drop(mut s: DataSource) {
+    s.dropped = true
+}
+
+/// wlr_data_source_dnd_finish.
+pub fn dnd_finish(mut s: DataSource) {
+    s.finished = true
+}
+
+/// client_data_source_destroy: cancelled event. Returns true
+/// when a cancelled event should be sent (was live).
+pub fn destroy_source(mut s: DataSource) -> bool {
+    if s.destroyed {
+        return false
+    }
+    s.destroyed = true
+    s.cancelled = true
+    true
+}
+
+/// Protocol dnd action negotiation: preferred if offered by
+/// both, else first of copy/move/link offered by both, else none.
+pub fn negotiate_action(src_actions: u32, dst_actions: u32, preferred: u32) -> u32 {
+    if preferred != 0 && (src_actions & preferred) != 0 && (dst_actions & preferred) != 0 {
+        return preferred
+    }
+    for a in [ACTION_COPY, ACTION_MOVE, ACTION_LINK] {
+        if (src_actions & a) != 0 && (dst_actions & a) != 0 {
+            return a
+        }
+    }
+    ACTION_NONE
+}
+
+test "data source: mime/actions/accept/dnd lifecycle" {
+    let s = init_source(1)
+    assert s.actions == 4294967295u32
+    offer_mime(mut s, "text/plain")
+    offer_mime(mut s, "text/html")
+    assert s.mime_types.len() == 2
+    set_actions(mut s, ACTION_COPY | ACTION_MOVE)
+    accept(mut s, "text/plain", true)
+    assert s.accepted && s.accepted_mime == "text/plain"
+    send(mut s, "text/plain", 42)
+    assert s.send_requests.len() == 1 && s.send_requests[0].fd_id == 42
+    dnd_action(mut s, ACTION_MOVE)
+    assert s.current_dnd_action == ACTION_MOVE
+    assert negotiate_action(ACTION_COPY | ACTION_MOVE, ACTION_MOVE, ACTION_COPY) == ACTION_MOVE
+    assert negotiate_action(ACTION_COPY, ACTION_LINK, 0) == ACTION_NONE
+    assert destroy_source(mut s) && s.cancelled
+    assert !destroy_source(mut s)
+}

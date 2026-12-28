@@ -1,0 +1,388 @@
+/// Converted from wlroots `types/wlr_session_lock_v1.c`:
+/// ext-session-lock lifecycle (manager -> lock -> lock
+/// surfaces), locked/unlock/destroy ordering errors,
+/// per-output lock surfaces with ack_configure serials,
+/// commit-before-first-ack / null-buffer / dimension-mismatch
+/// validation, and output-destroy teardown.
+/// Adaptations: wl_resources become SystemLock/LockSurface
+/// records in the manager (surfaces nested in their lock);
+/// wl_surface roles are surface_id + flags supplied by the
+/// compositor driver; signals become returned Event records;
+/// protocol errors become returned codes (-1 = no error).
+/// The protocol has no popup request on lock surfaces (xdg
+/// popups parent on the wl_surface via the xdg-shell port),
+/// so popup handling is deliberately absent, matching C.
+namespace wlood.types.wlr_session_lock_v1
+
+/// ext_session_lock_v1 errors.
+pub const ERR_INVALID_DESTROY: i64 = 0
+pub const ERR_INVALID_UNLOCK: i64 = 1
+pub const ERR_ROLE: i64 = 2
+pub const ERR_DUPLICATE_OUTPUT: i64 = 3
+pub const ERR_ALREADY_CONSTRUCTED: i64 = 4
+/// ext_session_lock_surface_v1 errors.
+pub const ERR_COMMIT_BEFORE_FIRST_ACK: i64 = 0
+pub const ERR_NULL_BUFFER: i64 = 1
+pub const ERR_DIMENSIONS_MISMATCH: i64 = 2
+pub const ERR_INVALID_SERIAL: i64 = 3
+
+pub const EV_NEW_LOCK: i64 = 1
+pub const EV_NEW_SURFACE: i64 = 2
+pub const EV_LOCKED: i64 = 3
+pub const EV_UNLOCK: i64 = 4
+pub const EV_FINISHED: i64 = 5
+pub const EV_DESTROY: i64 = 6
+pub const EV_SURFACE_DESTROY: i64 = 7
+pub const EV_CONFIGURE: i64 = 8
+
+@derive(Copy)
+pub struct Configure {
+    pub serial: u64,
+    pub width: i64,
+    pub height: i64,
+}
+
+pub struct LockSurface {
+    pub surface_id: u64,
+    pub output_name: str,
+    pub pending_width: i64,
+    pub pending_height: i64,
+    pub pending_serial: u64,
+    pub configured: bool,
+    pub mapped: bool,
+    pub inert: bool,
+    pub destroyed: bool,
+    pub configures: Vec<Configure>,
+}
+
+pub struct SessionLock {
+    pub locked_sent: bool,
+    pub finished_sent: bool,
+    pub destroyed: bool,
+    pub inert: bool,
+    pub surfaces: Vec<LockSurface>,
+}
+
+pub struct Event {
+    pub kind: i64,
+    pub lock_idx: u64,
+    pub surface_idx: u64,
+    pub serial: u64,
+    pub width: i64,
+    pub height: i64,
+}
+
+pub struct LockManager {
+    pub locks: Vec<SessionLock>,
+    pub events: Vec<Event>,
+    pub next_serial: u64,
+    pub destroyed: bool,
+}
+
+pub fn new_manager() -> LockManager {
+    LockManager { locks: std.Vec.new(), events: std.Vec.new(), next_serial: 1, destroyed: false }
+}
+
+fn push_event(mut mgr: LockManager, kind: i64, lock_idx: u64, surface_idx: u64, serial: u64, width: i64, height: i64) {
+    mgr.events.push(Event { kind, lock_idx, surface_idx, serial, width, height })
+}
+
+fn inert_surface(surface_id: u64, output_name: str) -> LockSurface {
+    LockSurface {
+        surface_id, output_name: output_name.clone(),
+        pending_width: 0, pending_height: 0, pending_serial: 0,
+        configured: false, mapped: false, inert: true, destroyed: true,
+        configures: std.Vec.new(),
+    }
+}
+
+/// lock_manager_handle_lock.
+pub fn create_lock(mut mgr: LockManager) -> u64 {
+    let idx = mgr.locks.len()
+    mgr.locks.push(SessionLock { locked_sent: false, finished_sent: false, destroyed: false, inert: false, surfaces: std.Vec.new() })
+    push_event(mut mgr, EV_NEW_LOCK, idx, 0, 0, 0, 0)
+    idx
+}
+
+/// wlr_session_lock_v1_send_locked (asserts !locked_sent in C;
+/// here a repeat is a no-op returning false).
+pub fn send_locked(mut mgr: LockManager, lock_idx: u64) -> bool {
+    if lock_idx >= mgr.locks.len() || mgr.locks[lock_idx].destroyed || mgr.locks[lock_idx].locked_sent {
+        return false
+    }
+    mgr.locks[lock_idx].locked_sent = true
+    push_event(mut mgr, EV_LOCKED, lock_idx, 0, 0, 0, 0)
+    true
+}
+
+fn destroy_lock_surface(mut mgr: LockManager, lock_idx: u64, surface_idx: u64) {
+    if surface_idx >= mgr.locks[lock_idx].surfaces.len() {
+        return
+    }
+    if mgr.locks[lock_idx].surfaces[surface_idx].destroyed {
+        return
+    }
+    mgr.locks[lock_idx].surfaces[surface_idx].mapped = false
+    mgr.locks[lock_idx].surfaces[surface_idx].configures = std.Vec.new()
+    mgr.locks[lock_idx].surfaces[surface_idx].destroyed = true
+    mgr.locks[lock_idx].surfaces[surface_idx].inert = true
+    push_event(mut mgr, EV_SURFACE_DESTROY, lock_idx, surface_idx, 0, 0, 0)
+}
+
+fn destroy_lock_record(mut mgr: LockManager, lock_idx: u64) {
+    let i = 0u64
+    while i < mgr.locks[lock_idx].surfaces.len() {
+        destroy_lock_surface(mut mgr, lock_idx, i)
+        i = i + 1
+    }
+    mgr.locks[lock_idx].destroyed = true
+    mgr.locks[lock_idx].inert = true
+    push_event(mut mgr, EV_DESTROY, lock_idx, 0, 0, 0, 0)
+}
+
+/// lock_handle_get_lock_surface. Inert lock/output still gets an
+/// inert surface record (C keeps the resource in sync). Checks
+/// in C order: duplicate output, surface has buffer, role.
+pub fn get_lock_surface(mut mgr: LockManager, lock_idx: u64, surface_id: u64, output_name: str, output_valid: bool, surface_has_buffer: bool, surface_has_role: bool) -> (i64, i64) {
+    if lock_idx >= mgr.locks.len() {
+        return (-1, -1)
+    }
+    if mgr.locks[lock_idx].inert || mgr.locks[lock_idx].destroyed || !output_valid {
+        let at = mgr.locks[lock_idx].surfaces.len()
+        mgr.locks[lock_idx].surfaces.push(inert_surface(surface_id, output_name))
+        return (at.to_i64(), -1)
+    }
+    let i = 0u64
+    while i < mgr.locks[lock_idx].surfaces.len() {
+        let other = mgr.locks[lock_idx].surfaces[i]
+        if !other.inert && !other.destroyed && other.output_name == output_name {
+            let at = mgr.locks[lock_idx].surfaces.len()
+            mgr.locks[lock_idx].surfaces.push(inert_surface(surface_id, output_name))
+            return (at.to_i64(), ERR_DUPLICATE_OUTPUT)
+        }
+        i = i + 1
+    }
+    if surface_has_buffer {
+        let at = mgr.locks[lock_idx].surfaces.len()
+        mgr.locks[lock_idx].surfaces.push(inert_surface(surface_id, output_name))
+        return (at.to_i64(), ERR_ALREADY_CONSTRUCTED)
+    }
+    if surface_has_role {
+        let at = mgr.locks[lock_idx].surfaces.len()
+        mgr.locks[lock_idx].surfaces.push(inert_surface(surface_id, output_name))
+        return (at.to_i64(), ERR_ROLE)
+    }
+    let idx = mgr.locks[lock_idx].surfaces.len()
+    mgr.locks[lock_idx].surfaces.push(LockSurface {
+        surface_id, output_name: output_name.clone(),
+        pending_width: 0, pending_height: 0, pending_serial: 0,
+        configured: false, mapped: false, inert: false, destroyed: false,
+        configures: std.Vec.new(),
+    })
+    push_event(mut mgr, EV_NEW_SURFACE, lock_idx, idx, 0, 0, 0)
+    (idx.to_i64(), -1)
+}
+
+fn live_surface(mgr: LockManager, lock_idx: u64, surface_idx: u64) -> bool {
+    lock_idx < mgr.locks.len() && surface_idx < mgr.locks[lock_idx].surfaces.len() && !mgr.locks[lock_idx].surfaces[surface_idx].inert && !mgr.locks[lock_idx].surfaces[surface_idx].destroyed
+}
+
+/// wlr_session_lock_surface_v1_configure.
+pub fn configure_surface(mut mgr: LockManager, lock_idx: u64, surface_idx: u64, width: i64, height: i64) -> u64 {
+    if !live_surface(mgr, lock_idx, surface_idx) {
+        return 0
+    }
+    let serial = mgr.next_serial
+    mgr.next_serial = serial + 1
+    mgr.locks[lock_idx].surfaces[surface_idx].configures.push(Configure { serial, width, height })
+    push_event(mut mgr, EV_CONFIGURE, lock_idx, surface_idx, serial, width, height)
+    serial
+}
+
+/// lock_surface_handle_ack_configure.
+pub fn ack_configure(mut mgr: LockManager, lock_idx: u64, surface_idx: u64, serial: u64) -> i64 {
+    if !live_surface(mgr, lock_idx, surface_idx) {
+        return -1
+    }
+    let found_at = mgr.locks[lock_idx].surfaces[surface_idx].configures.len()
+    let i = 0u64
+    while i < mgr.locks[lock_idx].surfaces[surface_idx].configures.len() {
+        if mgr.locks[lock_idx].surfaces[surface_idx].configures[i].serial == serial {
+            found_at = i
+            break
+        }
+        i = i + 1
+    }
+    if found_at >= mgr.locks[lock_idx].surfaces[surface_idx].configures.len() {
+        return ERR_INVALID_SERIAL
+    }
+    let acked = mgr.locks[lock_idx].surfaces[surface_idx].configures[found_at]
+    let kept: Vec<Configure> = std.Vec.new()
+    let j = found_at + 1
+    while j < mgr.locks[lock_idx].surfaces[surface_idx].configures.len() {
+        kept.push(mgr.locks[lock_idx].surfaces[surface_idx].configures[j])
+        j = j + 1
+    }
+    mgr.locks[lock_idx].surfaces[surface_idx].configures = kept
+    mgr.locks[lock_idx].surfaces[surface_idx].pending_serial = acked.serial
+    mgr.locks[lock_idx].surfaces[surface_idx].pending_width = acked.width
+    mgr.locks[lock_idx].surfaces[surface_idx].pending_height = acked.height
+    mgr.locks[lock_idx].surfaces[surface_idx].configured = true
+    -1
+}
+
+/// lock_surface_role_client_commit validation (C order:
+/// null buffer, never configured, dimension mismatch).
+pub fn client_commit(mgr: LockManager, lock_idx: u64, surface_idx: u64, has_buffer: bool, surface_width: i64, surface_height: i64) -> i64 {
+    if !live_surface(mgr, lock_idx, surface_idx) {
+        return -1
+    }
+    let s = mgr.locks[lock_idx].surfaces[surface_idx]
+    if !has_buffer {
+        return ERR_NULL_BUFFER
+    }
+    if !s.configured {
+        return ERR_COMMIT_BEFORE_FIRST_ACK
+    }
+    if surface_width != s.pending_width || surface_height != s.pending_height {
+        return ERR_DIMENSIONS_MISMATCH
+    }
+    -1
+}
+
+/// lock_surface_role_commit: map.
+pub fn commit_surface(mut mgr: LockManager, lock_idx: u64, surface_idx: u64) {
+    if live_surface(mgr, lock_idx, surface_idx) {
+        mgr.locks[lock_idx].surfaces[surface_idx].mapped = true
+    }
+}
+
+/// lock_handle_unlock_and_destroy: error if locked never sent;
+/// else UNLOCK event records and the lock is destroyed.
+pub fn unlock_and_destroy(mut mgr: LockManager, lock_idx: u64) -> i64 {
+    if lock_idx >= mgr.locks.len() || mgr.locks[lock_idx].inert || mgr.locks[lock_idx].destroyed {
+        return -1
+    }
+    if !mgr.locks[lock_idx].locked_sent {
+        return ERR_INVALID_UNLOCK
+    }
+    push_event(mut mgr, EV_UNLOCK, lock_idx, 0, 0, 0, 0)
+    destroy_lock_record(mut mgr, lock_idx)
+    -1
+}
+
+/// lock_handle_destroy (client destroy request): always an
+/// error for a live lock (locked, or finished never sent).
+pub fn client_destroy(mut mgr: LockManager, lock_idx: u64) -> i64 {
+    let _ = mgr
+    if lock_idx < mgr.locks.len() && !mgr.locks[lock_idx].inert && !mgr.locks[lock_idx].destroyed {
+        return ERR_INVALID_DESTROY
+    }
+    -1
+}
+
+/// wlr_session_lock_v1_destroy (compositor): FINISHED + teardown.
+pub fn destroy_lock(mut mgr: LockManager, lock_idx: u64) -> i64 {
+    if lock_idx >= mgr.locks.len() || mgr.locks[lock_idx].destroyed {
+        return -1
+    }
+    mgr.locks[lock_idx].finished_sent = true
+    push_event(mut mgr, EV_FINISHED, lock_idx, 0, 0, 0, 0)
+    destroy_lock_record(mut mgr, lock_idx)
+    -1
+}
+
+/// lock_surface role destroy / output destroy: surface teardown.
+pub fn surface_destroyed(mut mgr: LockManager, lock_idx: u64, surface_idx: u64) {
+    if lock_idx < mgr.locks.len() {
+        destroy_lock_surface(mut mgr, lock_idx, surface_idx)
+    }
+}
+
+pub fn output_removed(mut mgr: LockManager, output_name: str) {
+    let li = 0u64
+    while li < mgr.locks.len() {
+        let si = 0u64
+        while si < mgr.locks[li].surfaces.len() {
+            if mgr.locks[li].surfaces[si].output_name == output_name {
+                destroy_lock_surface(mut mgr, li, si)
+            }
+            si = si + 1
+        }
+        li = li + 1
+    }
+}
+
+/// Is this lock's locked event outstanding (compositor must not
+/// unlock other surfaces etc.)? Convenience query.
+pub fn is_locked(mgr: LockManager, lock_idx: u64) -> bool {
+    lock_idx < mgr.locks.len() && mgr.locks[lock_idx].locked_sent && !mgr.locks[lock_idx].destroyed
+}
+
+fn count_kind(mgr: LockManager, kind: i64) -> u64 {
+    let n = 0u64
+    for e in mgr.events.view_of() {
+        if e.kind == kind {
+            n = n + 1
+        }
+    }
+    n
+}
+
+test "session lock: lifecycle, ordering errors, configure/commit" {
+    let mgr = new_manager()
+    let lock = create_lock(mut mgr)
+    assert count_kind(mgr, EV_NEW_LOCK) == 1
+    // unlock before locked, destroy while never finished
+    assert unlock_and_destroy(mut mgr, lock) == ERR_INVALID_UNLOCK
+    assert client_destroy(mut mgr, lock) == ERR_INVALID_DESTROY
+    let (s1, e1) = get_lock_surface(mut mgr, lock, 100, "HDMI-A-1".clone(), true, false, false)
+    assert e1 == -1 && s1 == 0
+    // duplicate output for same lock
+    let (_, e2) = get_lock_surface(mut mgr, lock, 101, "HDMI-A-1".clone(), true, false, false)
+    assert e2 == ERR_DUPLICATE_OUTPUT
+    // surface with buffer at creation
+    let (_, e3) = get_lock_surface(mut mgr, lock, 102, "DP-1".clone(), true, true, false)
+    assert e3 == ERR_ALREADY_CONSTRUCTED
+    let si = s1.to_u64()
+    // null-buffer commit first (C order), then commit-before-ack
+    assert client_commit(mgr, lock, si, false, 1920, 1080) == ERR_NULL_BUFFER
+    assert client_commit(mgr, lock, si, true, 1920, 1080) == ERR_COMMIT_BEFORE_FIRST_ACK
+    let serial = configure_surface(mut mgr, lock, si, 1920, 1080)
+    assert ack_configure(mut mgr, lock, si, 999) == ERR_INVALID_SERIAL
+    assert ack_configure(mut mgr, lock, si, serial) == -1
+    assert client_commit(mgr, lock, si, true, 800, 600) == ERR_DIMENSIONS_MISMATCH
+    assert client_commit(mgr, lock, si, true, 1920, 1080) == -1
+    commit_surface(mut mgr, lock, si)
+    assert mgr.locks[lock].surfaces[si].mapped
+    // locked, then unlock_and_destroy tears everything down
+    assert send_locked(mut mgr, lock)
+    assert !send_locked(mut mgr, lock)
+    assert is_locked(mgr, lock)
+    assert client_destroy(mut mgr, lock) == ERR_INVALID_DESTROY
+    assert unlock_and_destroy(mut mgr, lock) == -1
+    assert mgr.locks[lock].destroyed && mgr.locks[lock].surfaces[si].destroyed
+    assert count_kind(mgr, EV_UNLOCK) == 1 && count_kind(mgr, EV_SURFACE_DESTROY) >= 1
+    // second unlock_and_destroy on inert lock: silent no-op
+    assert unlock_and_destroy(mut mgr, lock) == -1
+}
+
+test "session lock: compositor destroy sends finished; output removal drops only its surface" {
+    let mgr = new_manager()
+    let lock = create_lock(mut mgr)
+    let (a, _) = get_lock_surface(mut mgr, lock, 200, "HDMI-A-1".clone(), true, false, false)
+    let (b, _) = get_lock_surface(mut mgr, lock, 201, "DP-1".clone(), true, false, false)
+    output_removed(mut mgr, "HDMI-A-1".clone())
+    assert mgr.locks[lock].surfaces[a.to_u64()].destroyed
+    assert !mgr.locks[lock].surfaces[b.to_u64()].destroyed
+    // duplicate check ignores destroyed surfaces: HDMI can re-lock
+    let (_, e) = get_lock_surface(mut mgr, lock, 202, "HDMI-A-1".clone(), true, false, false)
+    assert e == -1
+    // compositor-side destroy (deny lock): FINISHED, no UNLOCK
+    assert destroy_lock(mut mgr, lock) == -1
+    assert mgr.locks[lock].finished_sent && mgr.locks[lock].destroyed
+    assert count_kind(mgr, EV_FINISHED) == 1 && count_kind(mgr, EV_UNLOCK) == 0
+    // get_lock_surface on inert lock yields an inert record
+    let (s, e2) = get_lock_surface(mut mgr, lock, 203, "HDMI-A-1".clone(), true, false, false)
+    assert e2 == -1 && mgr.locks[lock].surfaces[s.to_u64()].inert
+}

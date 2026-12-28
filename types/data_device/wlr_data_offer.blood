@@ -1,0 +1,85 @@
+/// Converted from wlroots `types/data_device/wlr_data_offer.c`:
+/// data offers presented to a seat client: source actions
+/// snapshot, mime list, receive (forwards fd to source send),
+/// set_actions selection, finish.
+namespace wlood.types.data_device.wlr_data_offer
+
+pub struct DataOffer {
+    pub id: u64,
+    pub source_id: u64,
+    pub seat_client_id: u64,
+    pub mime_types: Vec<str>,
+    pub source_actions: u32,
+    pub offered_action: u32,
+    pub selected_action: u32,
+    pub accepted_mime: str,
+    pub accepted: bool,
+    pub destroyed: bool,
+}
+
+/// create offer from a source snapshot (C: offer created by
+/// seat on focus enter / selection change).
+pub fn create_offer(id: u64, source: wlood.types.data_device.wlr_data_source.DataSource, seat_client_id: u64) -> DataOffer {
+    DataOffer {
+        id, source_id: source.id, seat_client_id,
+        mime_types: source.mime_types.clone(),
+        source_actions: source.actions, offered_action: source.actions,
+        selected_action: 0, accepted_mime: "".clone(), accepted: false,
+        destroyed: false,
+    }
+}
+
+/// wl_data_offer.receive: record accepted mime (wire layer
+/// sends accept event), source send happens on data request.
+pub fn receive(mut o: DataOffer, mime_type: str) -> bool {
+    if o.destroyed {
+        return false
+    }
+    for m in o.mime_types.view_of() {
+        if m == mime_type {
+            o.accepted = true
+            o.accepted_mime = mime_type.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// wl_data_offer.set_actions(dnd_action, source_actions):
+/// client-selected action within offered set wins endorsement
+/// only when the offered set contains it.
+pub fn set_actions(mut o: DataOffer, dnd_action: u32, source_actions: u32) {
+    o.source_actions = source_actions
+    o.selected_action = if (o.offered_action & dnd_action) != 0 { dnd_action } else { 0 }
+}
+
+/// wl_data_offer.finish.
+pub fn finish(mut o: DataOffer) {
+    o.destroyed = true
+    o.accepted = false
+}
+
+pub fn has_mime(o: DataOffer, mime_type: str) -> bool {
+    for m in o.mime_types.view_of() {
+        if m == mime_type {
+            return true
+        }
+    }
+    false
+}
+
+test "data offer: create from source, receive gating, set_actions" {
+    let src = wlood.types.data_device.wlr_data_source.init_source(1)
+    wlood.types.data_device.wlr_data_source.offer_mime(mut src, "text/plain")
+    wlood.types.data_device.wlr_data_source.set_actions(mut src, 3)
+    let o = create_offer(10, src, 77)
+    assert o.source_actions == 3 && o.seat_client_id == 77
+    assert receive(mut o, "text/plain")
+    assert !receive(mut o, "application/x-bogus")
+    set_actions(mut o, 2, 3)
+    assert o.selected_action == 2
+    set_actions(mut o, 4, 3)
+    assert o.selected_action == 0
+    finish(mut o)
+    assert o.destroyed && !o.accepted
+}

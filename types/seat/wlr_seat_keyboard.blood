@@ -1,0 +1,423 @@
+/// Converted from wlroots `types/seat/wlr_seat_keyboard.c`:
+/// the seat's active keyboard (keymap/repeat forwarding on
+/// set, only when the keymap actually changed), keyboard
+/// focus enter/leave with trailing modifier sync and
+/// selection hand-off, key forwarding, and the default grab.
+///
+/// Adaptations: `wlr_keyboard*` -> keyboard id plus the
+/// forwarded fields (keymap handle/fd/size, repeat rate/delay,
+/// modifiers, pressed keycodes) stored on
+/// Seat.keyboard_state; the wlr_keyboard object itself stays
+/// caller-owned (wlood.types.wlr_keyboard). wl_keyboard
+/// resources -> SeatEvent records (Keymap carries format 1 =
+/// XKB_V1, 0 = NO_KEYMAP as in C when no keymap is set).
+/// Custom grabs (impl id != 0) receive GrabDispatchKeyboard
+/// records instead of the default send behaviour.
+namespace wlood.types.seat.wlr_seat_keyboard
+
+pub const KEYMAP_FORMAT_NO_KEYMAP: u32 = 0
+pub const KEYMAP_FORMAT_XKB_V1: u32 = 1
+
+pub const KEY_STATE_RELEASED: u32 = 0
+pub const KEY_STATE_PRESSED: u32 = 1
+
+fn zero_mods() -> wlood.types.wlr_keyboard.Modifiers {
+    wlood.types.wlr_keyboard.Modifiers { depressed: 0, latched: 0, locked: 0, group: 0 }
+}
+
+fn mods_event(kind: wlood.types.seat.wlr_seat.EventKind, client_id: u64, surface_id: u64, serial: u32, m: wlood.types.wlr_keyboard.Modifiers) -> wlood.types.seat.wlr_seat.SeatEvent {
+    let ev = wlood.types.seat.wlr_seat.new_event(kind, client_id, surface_id, serial)
+    ev.depressed = m.depressed
+    ev.latched = m.latched
+    ev.locked = m.locked
+    ev.group = m.group
+    ev
+}
+
+/// wlr_seat_keyboard_send_modifiers (direct, grab-ignoring).
+/// A None modifier set sends all-zero modifiers, as C does for
+/// a NULL modifiers pointer.
+pub fn send_modifiers(mut seat: wlood.types.seat.wlr_seat.Seat, mods: Option<wlood.types.wlr_keyboard.Modifiers>) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let client_id = seat.keyboard_state.focused_client_id
+    if client_id == 0 {
+        return events
+    }
+    let serial = wlood.types.seat.wlr_seat.next_serial(mut seat, client_id)
+    let m = mods.unwrap_or(zero_mods())
+    events.push(mods_event(wlood.types.seat.wlr_seat.EventKind.KeyboardModifiers, client_id, seat.keyboard_state.focused_surface_id, serial, m))
+    events
+}
+
+/// wlr_seat_keyboard_send_key (direct, grab-ignoring).
+pub fn send_key(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, key: u32, state: u32) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let client_id = seat.keyboard_state.focused_client_id
+    if client_id == 0 {
+        return events
+    }
+    let serial = wlood.types.seat.wlr_seat.next_serial(mut seat, client_id)
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.KeyboardKey, client_id, seat.keyboard_state.focused_surface_id, serial)
+    ev.time_msec = time_msec
+    ev.keycode = key
+    ev.state = state
+    events.push(move ev)
+    events
+}
+
+fn keymap_event(seat: wlood.types.seat.wlr_seat.Seat, client_id: u64) -> wlood.types.seat.wlr_seat.SeatEvent {
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.KeyboardKeymap, client_id, 0, 0)
+    if seat.keyboard_state.keymap_handle != 0 {
+        ev.keymap_format = KEYMAP_FORMAT_XKB_V1
+        ev.keymap_fd = seat.keyboard_state.keymap_fd
+        ev.keymap_size = seat.keyboard_state.keymap_size
+    } else {
+        ev.keymap_format = KEYMAP_FORMAT_NO_KEYMAP
+        ev.keymap_fd = -1
+        ev.keymap_size = 0
+    }
+    ev
+}
+
+fn repeat_event(seat: wlood.types.seat.wlr_seat.Seat, client_id: u64) -> wlood.types.seat.wlr_seat.SeatEvent {
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.KeyboardRepeatInfo, client_id, 0, 0)
+    ev.rate = seat.keyboard_state.repeat_rate
+    ev.delay = seat.keyboard_state.repeat_delay
+    ev
+}
+
+/// wlr_seat_set_keyboard: swap the active keyboard. Same id is
+/// a no-op. Keymap records go to every client only when the
+/// keymap changed (either side missing, or handle differs);
+/// repeat info always; modifiers sync to the focused client
+/// last. `keycodes` is the new keyboard's pressed set.
+pub fn set_keyboard(mut seat: wlood.types.seat.wlr_seat.Seat, keyboard_id: u64, keymap_handle: u64, keymap_fd: i64, keymap_size: u64, repeat_rate: i64, repeat_delay: i64, modifiers: wlood.types.wlr_keyboard.Modifiers, move keycodes: Vec<u32>) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    if seat.keyboard_state.keyboard_id == keyboard_id {
+        return events
+    }
+    let needs_keymap = seat.keyboard_state.keyboard_id == 0 || keyboard_id == 0 || seat.keyboard_state.keymap_handle != keymap_handle
+    seat.keyboard_state.keyboard_id = keyboard_id
+    seat.keyboard_state.keymap_handle = keymap_handle
+    seat.keyboard_state.keymap_fd = keymap_fd
+    seat.keyboard_state.keymap_size = keymap_size
+    seat.keyboard_state.repeat_rate = repeat_rate
+    seat.keyboard_state.repeat_delay = repeat_delay
+    seat.keyboard_state.modifiers = modifiers
+    seat.keyboard_state.keycodes = keycodes
+    if keyboard_id == 0 {
+        return events
+    }
+    let i = 0u64
+    while i < seat.clients.len() {
+        let cid = seat.clients[i].client_id
+        if needs_keymap {
+            events.push(keymap_event(seat, cid))
+        }
+        events.push(repeat_event(seat, cid))
+        i = i + 1
+    }
+    for e in send_modifiers(mut seat, Option.Some(modifiers)) {
+        events.push(wlood.types.seat.wlr_seat.clone_event(e))
+    }
+    events
+}
+
+/// Modifier-sync helper for the case where the keyboard
+/// object's own keymap/repeat signals fire (C listeners):
+/// re-send keymap (and repeat) records to every client.
+pub fn notify_keymap_changed(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    if seat.keyboard_state.keyboard_id == 0 {
+        return events
+    }
+    for c in seat.clients.view_of() {
+        events.push(keymap_event(seat, c.client_id))
+    }
+    events
+}
+
+pub fn notify_repeat_info_changed(mut seat: wlood.types.seat.wlr_seat.Seat, rate: i64, delay: i64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    seat.keyboard_state.repeat_rate = rate
+    seat.keyboard_state.repeat_delay = delay
+    if seat.keyboard_state.keyboard_id == 0 {
+        return events
+    }
+    for c in seat.clients.view_of() {
+        events.push(repeat_event(seat, c.client_id))
+    }
+    events
+}
+
+/// wlr_seat_get_keyboard: active keyboard id, 0 if none.
+pub fn get_keyboard(seat: wlood.types.seat.wlr_seat.Seat) -> u64 {
+    seat.keyboard_state.keyboard_id
+}
+
+/// seat_client_send_keyboard_leave_raw.
+fn send_leave_raw(mut seat: wlood.types.seat.wlr_seat.Seat, client_id: u64, surface_id: u64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let serial = wlood.types.seat.wlr_seat.next_serial(mut seat, client_id)
+    events.push(wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.KeyboardLeave, client_id, surface_id, serial))
+    events
+}
+
+/// wlr_seat_keyboard_enter (direct, grab-ignoring): leave old,
+/// enter new with the pressed keycodes, then modifiers for the
+/// new focused client, then selection, then focus_change.
+/// Surface 0 = NULL clear. Same-surface is a no-op.
+pub fn enter(mut seat: wlood.types.seat.wlr_seat.Seat, surface_id: u64, move keycodes: Vec<u32>, modifiers: wlood.types.wlr_keyboard.Modifiers) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    if seat.keyboard_state.focused_surface_id == surface_id {
+        return events
+    }
+    let old_surface = seat.keyboard_state.focused_surface_id
+    let client_id = wlood.types.seat.wlr_seat.surface_client(seat, surface_id)
+    if seat.keyboard_state.focused_client_id != 0 && seat.keyboard_state.focused_surface_id != 0 {
+        let fc = seat.keyboard_state.focused_client_id
+        let fs = seat.keyboard_state.focused_surface_id
+        for e in send_leave_raw(mut seat, fc, fs) {
+            events.push(wlood.types.seat.wlr_seat.clone_event(e))
+        }
+    }
+    if client_id != 0 && surface_id != 0 {
+        let serial = wlood.types.seat.wlr_seat.next_serial(mut seat, client_id)
+        let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.KeyboardEnter, client_id, surface_id, serial)
+        ev.keycodes = keycodes.clone()
+        events.push(move ev)
+        seat.keyboard_state.focused_client_id = client_id
+    } else {
+        seat.keyboard_state.focused_client_id = 0
+    }
+    seat.keyboard_state.focused_surface_id = surface_id
+    seat.keyboard_state.modifiers = modifiers
+    if client_id != 0 && surface_id != 0 {
+        for e in send_modifiers(mut seat, Option.Some(modifiers)) {
+            events.push(wlood.types.seat.wlr_seat.clone_event(e))
+        }
+        let sel = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.Selection, client_id, surface_id, 0)
+        events.push(move sel)
+    }
+    let fc_ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.FocusChangeKeyboard, seat.keyboard_state.focused_client_id, surface_id, 0)
+    fc_ev.old_surface_id = old_surface
+    events.push(move fc_ev)
+    events
+}
+
+/// wlr_seat_keyboard_clear_focus.
+pub fn clear_focus(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    enter(mut seat, 0, std.Vec.new(), zero_mods())
+}
+
+/// wlr_seat_keyboard_start_grab.
+pub fn start_grab(mut seat: wlood.types.seat.wlr_seat.Seat, grab_impl: u64, grab_data: u64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    seat.keyboard_state.grab_impl = grab_impl
+    seat.keyboard_state.grab_data = grab_data
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabBeginKeyboard, 0, 0, 0)
+    ev.grab_impl = grab_impl
+    events.push(move ev)
+    events
+}
+
+/// wlr_seat_keyboard_end_grab.
+pub fn end_grab(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    if seat.keyboard_state.grab_impl == 0 {
+        return events
+    }
+    let old = seat.keyboard_state.grab_impl
+    seat.keyboard_state.grab_impl = 0
+    seat.keyboard_state.grab_data = 0
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabEndKeyboard, 0, 0, 0)
+    ev.grab_impl = old
+    events.push(move ev)
+    let cancel = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabDispatchKeyboard, 0, 0, 0)
+    cancel.grab_impl = old
+    cancel.state = 255
+    events.push(move cancel)
+    events
+}
+
+pub fn has_grab(seat: wlood.types.seat.wlr_seat.Seat) -> bool {
+    seat.keyboard_state.grab_impl != 0
+}
+
+fn grab_dispatch(seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, key: u32, state: u32, m: wlood.types.wlr_keyboard.Modifiers, surface_id: u64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabDispatchKeyboard, seat.keyboard_state.focused_client_id, if surface_id == 0 { seat.keyboard_state.focused_surface_id } else { surface_id }, 0)
+    ev.grab_impl = seat.keyboard_state.grab_impl
+    ev.time_msec = time_msec
+    ev.keycode = key
+    ev.state = state
+    ev.depressed = m.depressed
+    ev.latched = m.latched
+    ev.locked = m.locked
+    ev.group = m.group
+    events.push(move ev)
+    events
+}
+
+/// wlr_seat_keyboard_notify_enter (grab-aware; surface must be
+/// non-zero, use notify_clear_focus for NULL as in C).
+pub fn notify_enter(mut seat: wlood.types.seat.wlr_seat.Seat, surface_id: u64, move keycodes: Vec<u32>, modifiers: wlood.types.wlr_keyboard.Modifiers) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    if seat.keyboard_state.grab_impl == 0 {
+        enter(mut seat, surface_id, move keycodes, modifiers)
+    } else {
+        grab_dispatch(seat, 0, 0, 0, modifiers, surface_id)
+    }
+}
+
+/// wlr_seat_keyboard_notify_clear_focus (grab-aware).
+pub fn notify_clear_focus(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    if seat.keyboard_state.grab_impl == 0 {
+        clear_focus(mut seat)
+    } else {
+        grab_dispatch(seat, 0, 0, 0, zero_mods(), 0)
+    }
+}
+
+/// wlr_seat_keyboard_notify_key (grab-aware).
+pub fn notify_key(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, key: u32, state: u32) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    if seat.keyboard_state.grab_impl == 0 {
+        send_key(mut seat, time_msec, key, state)
+    } else {
+        grab_dispatch(seat, time_msec, key, state, seat.keyboard_state.modifiers, 0)
+    }
+}
+
+/// wlr_seat_keyboard_notify_modifiers (grab-aware).
+pub fn notify_modifiers(mut seat: wlood.types.seat.wlr_seat.Seat, modifiers: wlood.types.wlr_keyboard.Modifiers) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    if seat.keyboard_state.grab_impl == 0 {
+        seat.keyboard_state.modifiers = modifiers
+        send_modifiers(mut seat, Option.Some(modifiers))
+    } else {
+        grab_dispatch(seat, 0, 0, 0, modifiers, 0)
+    }
+}
+
+/// seat_client_create_keyboard: count the resource; inert if
+/// the keyboard capability is currently absent. Otherwise send
+/// keymap + repeat info, and if this client holds keyboard
+/// focus replay enter (with the keyboard's pressed keys) and
+/// a modifier sync, exactly as C.
+pub fn create_keyboard(mut seat: wlood.types.seat.wlr_seat.Seat, client_id: u64, version: u32) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, client_id)
+    if idx < 0 {
+        return events
+    }
+    let cidx = idx.to_u64()
+    seat.clients[cidx].n_keyboards = seat.clients[cidx].n_keyboards + 1
+    seat.clients[cidx].keyboard_version = version
+    if (seat.capabilities & wlood.types.seat.wlr_seat.CAP_KEYBOARD) == 0 {
+        seat.clients[cidx].n_keyboards = seat.clients[cidx].n_keyboards - 1
+        return events
+    }
+    if seat.keyboard_state.keyboard_id == 0 {
+        return events
+    }
+    events.push(keymap_event(seat, client_id))
+    events.push(repeat_event(seat, client_id))
+    if seat.keyboard_state.focused_client_id == client_id && seat.keyboard_state.focused_surface_id != 0 {
+        let serial = wlood.types.seat.wlr_seat.next_serial(mut seat, client_id)
+        let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.KeyboardEnter, client_id, seat.keyboard_state.focused_surface_id, serial)
+        ev.keycodes = seat.keyboard_state.keycodes.clone()
+        events.push(move ev)
+        let m = seat.keyboard_state.modifiers
+        events.push(mods_event(wlood.types.seat.wlr_seat.EventKind.KeyboardModifiers, client_id, seat.keyboard_state.focused_surface_id, serial, m))
+    }
+    events
+}
+
+/// seat_client_destroy_keyboard.
+pub fn destroy_keyboard(mut seat: wlood.types.seat.wlr_seat.Seat, client_id: u64) {
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, client_id)
+    if idx >= 0 {
+        let cidx = idx.to_u64()
+        if seat.clients[cidx].n_keyboards > 0 {
+            seat.clients[cidx].n_keyboards = seat.clients[cidx].n_keyboards - 1
+        }
+    }
+}
+
+test "keyboard: set_keyboard forwarding, focus enter mods sync, keys" {
+    let seat = wlood.types.seat.wlr_seat.create_seat(1, "seat0")
+    wlood.types.seat.wlr_seat.set_capabilities(mut seat, wlood.types.seat.wlr_seat.CAP_KEYBOARD)
+    wlood.types.seat.wlr_seat.bind_client(mut seat, 100)
+    wlood.types.seat.wlr_seat.bind_client(mut seat, 200)
+    wlood.types.seat.wlr_seat.register_surface(mut seat, 42, 100)
+    wlood.types.seat.wlr_seat.register_surface(mut seat, 43, 200)
+    let mods = wlood.types.wlr_keyboard.Modifiers { depressed: 1, latched: 0, locked: 0, group: 0 }
+    // first keyboard: keymap (XKB_V1) + repeat to both clients.
+    let evs = set_keyboard(mut seat, 7, 900, 5, 1234, 25, 600, mods, std.Vec.new())
+    assert evs.len() == 4
+    assert evs[0].kind == wlood.types.seat.wlr_seat.EventKind.KeyboardKeymap && evs[0].keymap_format == KEYMAP_FORMAT_XKB_V1
+    assert evs[0].keymap_fd == 5 && evs[0].keymap_size == 1234
+    assert evs[1].kind == wlood.types.seat.wlr_seat.EventKind.KeyboardRepeatInfo && evs[1].rate == 25
+    // same keyboard id: no-op.
+    let evs = set_keyboard(mut seat, 7, 900, 5, 1234, 25, 600, mods, std.Vec.new())
+    assert evs.len() == 0
+    // different keyboard, same keymap handle: repeat only.
+    let evs = set_keyboard(mut seat, 8, 900, 5, 1234, 30, 500, mods, std.Vec.new())
+    assert evs.len() == 2 && evs[0].kind == wlood.types.seat.wlr_seat.EventKind.KeyboardRepeatInfo && evs[0].rate == 30
+    assert get_keyboard(seat) == 8
+    // focus 42 with keycodes [30]: enter, modifiers, selection, focus_change.
+    let keys: Vec<u32> = std.Vec.new()
+    keys.push(30)
+    let evs = notify_enter(mut seat, 42, move keys, mods)
+    assert evs.len() == 4
+    assert evs[0].kind == wlood.types.seat.wlr_seat.EventKind.KeyboardEnter && evs[0].keycodes.len() == 1 && evs[0].keycodes[0] == 30
+    assert evs[1].kind == wlood.types.seat.wlr_seat.EventKind.KeyboardModifiers && evs[1].depressed == 1
+    assert evs[2].kind == wlood.types.seat.wlr_seat.EventKind.Selection
+    assert evs[3].kind == wlood.types.seat.wlr_seat.EventKind.FocusChangeKeyboard && evs[3].old_surface_id == 0
+    // same surface again: no-op. key goes to focused client only.
+    let evs = notify_enter(mut seat, 42, std.Vec.new(), mods)
+    assert evs.len() == 0
+    let evs = notify_key(mut seat, 100, 30, KEY_STATE_PRESSED)
+    assert evs.len() == 1 && evs[0].client_id == 100 && evs[0].keycode == 30
+    let evs = notify_modifiers(mut seat, wlood.types.wlr_keyboard.Modifiers { depressed: 3, latched: 0, locked: 0, group: 1 })
+    assert evs.len() == 1 && evs[0].group == 1
+    // move focus across clients: leave to 100, enter to 200.
+    let evs = notify_enter(mut seat, 43, std.Vec.new(), mods)
+    assert evs.len() == 5
+    assert evs[0].kind == wlood.types.seat.wlr_seat.EventKind.KeyboardLeave && evs[0].client_id == 100 && evs[0].surface_id == 42
+    assert evs[1].kind == wlood.types.seat.wlr_seat.EventKind.KeyboardEnter && evs[1].client_id == 200
+    // clear focus, then keys go nowhere.
+    let evs = notify_clear_focus(mut seat)
+    assert evs.len() == 2 && evs[0].kind == wlood.types.seat.wlr_seat.EventKind.KeyboardLeave
+    let evs = notify_key(mut seat, 200, 30, KEY_STATE_PRESSED)
+    assert evs.len() == 0
+    // removing the keyboard: keymap-needed logic, no records.
+    let evs = set_keyboard(mut seat, 0, 0, -1, 0, 25, 600, zero_mods(), std.Vec.new())
+    assert evs.len() == 0 && get_keyboard(seat) == 0
+}
+
+test "keyboard: create_keyboard replays, inert without capability, grab" {
+    let seat = wlood.types.seat.wlr_seat.create_seat(1, "seat0")
+    wlood.types.seat.wlr_seat.bind_client(mut seat, 100)
+    wlood.types.seat.wlr_seat.register_surface(mut seat, 42, 100)
+    // no capability yet: resource destroyed immediately.
+    let evs = create_keyboard(mut seat, 100, 4)
+    assert evs.len() == 0
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, 100)
+    assert seat.clients[idx.to_u64()].n_keyboards == 0
+    wlood.types.seat.wlr_seat.set_capabilities(mut seat, wlood.types.seat.wlr_seat.CAP_KEYBOARD)
+    let mods = wlood.types.wlr_keyboard.Modifiers { depressed: 0, latched: 0, locked: 0, group: 0 }
+    let _e = set_keyboard(mut seat, 7, 0, -1, 0, 25, 600, mods, std.Vec.new())
+    let evs = create_keyboard(mut seat, 100, 4)
+    // no keymap handle: NO_KEYMAP format, then repeat info.
+    assert evs.len() == 2 && evs[0].keymap_format == KEYMAP_FORMAT_NO_KEYMAP
+    let _e = notify_enter(mut seat, 42, std.Vec.new(), mods)
+    let evs = create_keyboard(mut seat, 100, 4)
+    assert evs.len() == 4
+    assert evs[2].kind == wlood.types.seat.wlr_seat.EventKind.KeyboardEnter
+    // custom grab intercepts keys.
+    let evs = start_grab(mut seat, 55, 0)
+    assert evs.len() == 1 && has_grab(seat)
+    let evs = notify_key(mut seat, 1, 30, KEY_STATE_PRESSED)
+    assert evs.len() == 1 && evs[0].kind == wlood.types.seat.wlr_seat.EventKind.GrabDispatchKeyboard && evs[0].grab_impl == 55
+    let evs = end_grab(mut seat)
+    assert evs.len() == 2 && !has_grab(seat)
+}

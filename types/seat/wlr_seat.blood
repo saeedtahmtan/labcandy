@@ -1,0 +1,744 @@
+/// Converted from wlroots `types/seat/wlr_seat.c` (+ the
+/// `wlr_seat.h` state layout): the seat object owning pointer/
+/// keyboard/touch sub-state, per-client seat_client records,
+/// capability masks, name, and the display-serial ringset used
+/// to validate client-supplied event serials.
+///
+/// Adaptations (no libwayland resources in Blood):
+/// - `wl_client*` -> u64 client ids; `wlr_surface*` -> u64
+///   surface ids. Surface ownership is an explicit registry
+///   owned by Seat (`register_surface`), replacing
+///   `wl_resource_get_client(surface->resource)`.
+/// - wl_resource lists per client -> counters (pointers/
+///   keyboards/touches/seat resources) plus the last bound
+///   protocol version per device kind. "Inert" resources are
+///   records (`GetResult.inert`), not dummy resources.
+/// - wl_signal emissions (grab begin/end, focus_change,
+///   capabilities, name) -> returned `Vec<SeatEvent>` records;
+///   submodule files append their own events to the same list.
+/// - Protocol errors (`wl_resource_post_error` with
+///   WL_SEAT_ERROR_MISSING_CAPABILITY) -> error codes in
+///   returned results.
+/// - The wl_seat global / display-destroy listener are the
+///   caller's: `destroy` flips `valid` and clears state.
+/// - Grab interface vtables (`wlr_*_grab_interface`) have no
+///   Blood equivalent: a grab is an impl id (0 = the default
+///   grab, matching wlroots' `default_*_grab_impl` checks).
+///   Custom grabs receive GrabDispatch events instead of
+///   editing client state directly (see submodule files).
+/// - Minimal `InputDevice` stands in for the not-yet-ported
+///   `wlr_input_device` (integration point, see PORTING notes).
+namespace wlood.types.seat.wlr_seat
+
+pub const SEAT_VERSION: u64 = 9
+pub const SERIAL_RINGSET_SIZE: i64 = 128
+
+pub const CAP_POINTER: u32 = 1
+pub const CAP_KEYBOARD: u32 = 2
+pub const CAP_TOUCH: u32 = 4
+
+/// wl_seat.error missing_capability.
+pub const ERR_MISSING_CAPABILITY: u32 = 0
+/// Returned by get_* handlers when the seat was destroyed.
+pub const ERR_SEAT_DESTROYED: u32 = 1
+
+pub const POINTER_BUTTONS_CAP: u64 = 16
+pub const AXIS_DISCRETE_STEP: i32 = 120
+
+@derive(Copy)
+pub enum InputDeviceKind {
+    Keyboard,
+    Pointer,
+    Touch,
+    Tablet,
+    Switch,
+}
+
+pub struct InputDevice {
+    pub id: u64,
+    pub kind: InputDeviceKind,
+    pub name: str,
+    pub vendor: u32,
+    pub product: u32,
+}
+
+@derive(Copy)
+pub struct SerialRange {
+    pub min_incl: u32,
+    pub max_incl: u32,
+}
+
+@derive(Copy)
+pub struct PointerButton {
+    pub button: u32,
+    pub n_pressed: u32,
+}
+
+@derive(Copy)
+pub struct SurfaceOwner {
+    pub surface_id: u64,
+    pub client_id: u64,
+}
+
+pub struct SeatClient {
+    pub id: u64,
+    pub client_id: u64,
+    pub n_seat_resources: u64,
+    pub n_pointers: u64,
+    pub n_keyboards: u64,
+    pub n_touches: u64,
+    pub n_data_devices: u64,
+    pub pointer_version: u32,
+    pub keyboard_version: u32,
+    pub touch_version: u32,
+    pub needs_touch_frame: bool,
+    pub serial_ranges: Vec<SerialRange>,
+    pub serial_end: i64,
+    pub serial_count: i64,
+    // value120 accumulators, indexed by axis orientation 0/1.
+    pub acc_discrete: Vec<i32>,
+    pub acc_axis: Vec<f64>,
+    pub last_discrete: Vec<i32>,
+}
+
+pub struct PointerState {
+    pub focused_client_id: u64,
+    pub focused_surface_id: u64,
+    pub sx: f64,
+    pub sy: f64,
+    pub grab_impl: u64,
+    pub grab_data: u64,
+    pub sent_axis_source: bool,
+    pub cached_axis_source: u32,
+    pub buttons: Vec<PointerButton>,
+    pub grab_button: u32,
+    pub grab_serial: u32,
+    pub grab_time: u32,
+    pub cursor_surface_id: u64,
+    pub cursor_hotspot_x: i64,
+    pub cursor_hotspot_y: i64,
+    pub cursor_serial: u32,
+    pub has_cursor_request: bool,
+}
+
+pub struct KeyboardState {
+    pub focused_client_id: u64,
+    pub focused_surface_id: u64,
+    pub keyboard_id: u64,
+    pub keymap_handle: u64,
+    pub keymap_fd: i64,
+    pub keymap_size: u64,
+    pub repeat_rate: i64,
+    pub repeat_delay: i64,
+    pub modifiers: wlood.types.wlr_keyboard.Modifiers,
+    pub keycodes: Vec<u32>,
+    pub grab_impl: u64,
+    pub grab_data: u64,
+}
+
+@derive(Copy)
+pub struct TouchPoint {
+    pub touch_id: i32,
+    pub surface_id: u64,
+    pub client_id: u64,
+    pub focus_surface_id: u64,
+    pub focus_client_id: u64,
+    pub sx: f64,
+    pub sy: f64,
+}
+
+pub struct TouchState {
+    pub points: Vec<TouchPoint>,
+    pub grab_serial: u32,
+    pub grab_id: i32,
+    pub grab_impl: u64,
+    pub grab_data: u64,
+}
+
+@derive(Copy, std.Eq)
+pub enum EventKind {
+    Capabilities,
+    Name,
+    PointerEnter,
+    PointerLeave,
+    PointerMotion,
+    PointerButton,
+    PointerFrame,
+    PointerAxis,
+    KeyboardEnter,
+    KeyboardLeave,
+    KeyboardKey,
+    KeyboardModifiers,
+    KeyboardKeymap,
+    KeyboardRepeatInfo,
+    TouchDown,
+    TouchUp,
+    TouchMotion,
+    TouchFrame,
+    TouchCancel,
+    TouchEnter,
+    FocusChangePointer,
+    FocusChangeKeyboard,
+    GrabBeginPointer,
+    GrabEndPointer,
+    GrabBeginKeyboard,
+    GrabEndKeyboard,
+    GrabBeginTouch,
+    GrabEndTouch,
+    GrabDispatchPointer,
+    GrabDispatchKeyboard,
+    GrabDispatchTouch,
+    RequestSetCursor,
+    Selection,
+    ClientDestroyed,
+    SeatDestroyed,
+}
+
+/// One returned event record. C sends a wl_pointer/wl_keyboard/
+/// wl_touch event to every bound resource of the focused
+/// client; here a single record per logical send (with
+/// `client_id` naming the recipient) replaces the fan-out.
+/// `surface_id` 0 means "no surface" (NULL in C), keycodes
+/// carries the pressed-key list for keyboard enter, and
+/// `name` carries the seat name for Name events.
+pub struct SeatEvent {
+    pub kind: EventKind,
+    pub client_id: u64,
+    pub surface_id: u64,
+    pub serial: u32,
+    pub time_msec: u32,
+    pub sx: f64,
+    pub sy: f64,
+    pub button: u32,
+    pub state: u32,
+    pub keycode: u32,
+    pub touch_id: i32,
+    pub orientation: u32,
+    pub value: f64,
+    pub discrete: i32,
+    pub low_res_discrete: i32,
+    pub low_res_value: f64,
+    pub source: u32,
+    pub rel_dir: u32,
+    pub depressed: u32,
+    pub latched: u32,
+    pub locked: u32,
+    pub group: u32,
+    pub rate: i64,
+    pub delay: i64,
+    pub keymap_format: u32,
+    pub keymap_fd: i64,
+    pub keymap_size: u64,
+    pub grab_impl: u64,
+    pub hotspot_x: i64,
+    pub hotspot_y: i64,
+    pub old_surface_id: u64,
+    pub keycodes: Vec<u32>,
+    pub name: str,
+}
+
+pub fn new_event(kind: EventKind, client_id: u64, surface_id: u64, serial: u32) -> SeatEvent {
+    SeatEvent {
+        kind, client_id, surface_id, serial, time_msec: 0,
+        sx: 0.0, sy: 0.0, button: 0, state: 0, keycode: 0, touch_id: 0,
+        orientation: 0, value: 0.0, discrete: 0, low_res_discrete: 0,
+        low_res_value: 0.0, source: 0, rel_dir: 0,
+        depressed: 0, latched: 0, locked: 0, group: 0,
+        rate: 0, delay: 0, keymap_format: 0, keymap_fd: -1, keymap_size: 0,
+        grab_impl: 0, hotspot_x: 0, hotspot_y: 0, old_surface_id: 0,
+        keycodes: std.Vec.new(), name: "".clone(),
+    }
+}
+
+pub fn clone_event(e: SeatEvent) -> SeatEvent {
+    SeatEvent {
+        kind: e.kind, client_id: e.client_id, surface_id: e.surface_id,
+        serial: e.serial, time_msec: e.time_msec, sx: e.sx, sy: e.sy,
+        button: e.button, state: e.state, keycode: e.keycode,
+        touch_id: e.touch_id, orientation: e.orientation, value: e.value,
+        discrete: e.discrete, low_res_discrete: e.low_res_discrete,
+        low_res_value: e.low_res_value, source: e.source, rel_dir: e.rel_dir,
+        depressed: e.depressed, latched: e.latched, locked: e.locked,
+        group: e.group, rate: e.rate, delay: e.delay,
+        keymap_format: e.keymap_format, keymap_fd: e.keymap_fd,
+        keymap_size: e.keymap_size, grab_impl: e.grab_impl,
+        hotspot_x: e.hotspot_x, hotspot_y: e.hotspot_y,
+        old_surface_id: e.old_surface_id, keycodes: e.keycodes.clone(),
+        name: e.name.clone(),
+    }
+}
+
+pub struct Seat {
+    pub id: u64,
+    pub name: str,
+    pub capabilities: u32,
+    pub accumulated_capabilities: u32,
+    pub clients: Vec<SeatClient>,
+    pub surface_owners: Vec<SurfaceOwner>,
+    pub devices: Vec<InputDevice>,
+    pub next_display_serial: u32,
+    pub next_client_seq: u64,
+    pub selection_source_id: u64,
+    pub selection_serial: u32,
+    pub primary_selection_source_id: u32,
+    pub primary_selection_serial: u32,
+    pub drag_client_id: u64,
+    pub drag_source_id: u64,
+    pub drag_serial: u32,
+    pub has_drag: bool,
+    pub pointer_state: PointerState,
+    pub keyboard_state: KeyboardState,
+    pub touch_state: TouchState,
+    pub valid: bool,
+}
+
+fn new_client(id: u64, client_id: u64) -> SeatClient {
+    SeatClient {
+        id, client_id,
+        n_seat_resources: 0, n_pointers: 0, n_keyboards: 0, n_touches: 0,
+        n_data_devices: 0, pointer_version: 1, keyboard_version: 1,
+        touch_version: 1, needs_touch_frame: false,
+        serial_ranges: std.Vec.filled(SERIAL_RINGSET_SIZE.to_u64(), SerialRange { min_incl: 0, max_incl: 0 }),
+        serial_end: 0, serial_count: 0,
+        acc_discrete: std.Vec.filled(2, 0i32),
+        acc_axis: std.Vec.filled(2, 0.0f64),
+        last_discrete: std.Vec.filled(2, 0i32),
+    }
+}
+
+/// wlr_seat_create (minus the wl_global; the caller owns the
+/// protocol global and binds clients via `bind_client`).
+pub fn create_seat(id: u64, name: str) -> Seat {
+    Seat {
+        id, name: name.clone(), capabilities: 0, accumulated_capabilities: 0,
+        clients: std.Vec.new(), surface_owners: std.Vec.new(),
+        devices: std.Vec.new(), next_display_serial: 1, next_client_seq: 1,
+        selection_source_id: 0, selection_serial: 0,
+        primary_selection_source_id: 0, primary_selection_serial: 0,
+        drag_client_id: 0, drag_source_id: 0, drag_serial: 0, has_drag: false,
+        pointer_state: PointerState {
+            focused_client_id: 0, focused_surface_id: 0, sx: 0.0, sy: 0.0,
+            grab_impl: 0, grab_data: 0, sent_axis_source: false,
+            cached_axis_source: 0, buttons: std.Vec.new(),
+            grab_button: 0, grab_serial: 0, grab_time: 0,
+            cursor_surface_id: 0, cursor_hotspot_x: 0, cursor_hotspot_y: 0,
+            cursor_serial: 0, has_cursor_request: false,
+        },
+        keyboard_state: KeyboardState {
+            focused_client_id: 0, focused_surface_id: 0, keyboard_id: 0,
+            keymap_handle: 0, keymap_fd: -1, keymap_size: 0,
+            repeat_rate: 25, repeat_delay: 600,
+            modifiers: wlood.types.wlr_keyboard.Modifiers { depressed: 0, latched: 0, locked: 0, group: 0 },
+            keycodes: std.Vec.new(), grab_impl: 0, grab_data: 0,
+        },
+        touch_state: TouchState {
+            points: std.Vec.new(), grab_serial: 0, grab_id: 0,
+            grab_impl: 0, grab_data: 0,
+        },
+        valid: true,
+    }
+}
+
+/// Index of the seat client for `client_id`, or -1.
+pub fn client_index(seat: Seat, client_id: u64) -> i64 {
+    let i = 0u64
+    while i < seat.clients.len() {
+        if seat.clients[i].client_id == client_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+/// wlr_seat_client_for_wl_client: seat_client id, 0 if none.
+pub fn client_for_wl_client(seat: Seat, client_id: u64) -> u64 {
+    let idx = client_index(seat, client_id)
+    if idx < 0 {
+        return 0
+    }
+    seat.clients[idx.to_u64()].id
+}
+
+/// Record which client owns a surface (replaces reading the
+/// client back out of the surface's wl_resource).
+pub fn register_surface(mut seat: Seat, surface_id: u64, client_id: u64) {
+    let i = 0u64
+    while i < seat.surface_owners.len() {
+        if seat.surface_owners[i].surface_id == surface_id {
+            seat.surface_owners[i].client_id = client_id
+            return
+        }
+        i = i + 1
+    }
+    seat.surface_owners.push(SurfaceOwner { surface_id, client_id })
+}
+
+pub fn unregister_surface(mut seat: Seat, surface_id: u64) {
+    let kept: Vec<SurfaceOwner> = std.Vec.new()
+    for o in seat.surface_owners.view_of() {
+        if o.surface_id != surface_id {
+            kept.push(o)
+        }
+    }
+    seat.surface_owners = kept
+}
+
+/// Owning client id for a surface, 0 if unknown.
+pub fn surface_client(seat: Seat, surface_id: u64) -> u64 {
+    if surface_id == 0 {
+        return 0
+    }
+    for o in seat.surface_owners.view_of() {
+        if o.surface_id == surface_id {
+            return o.client_id
+        }
+    }
+    0
+}
+
+/// seat_client_create + seat_handle_bind bookkeeping: find or
+/// create the seat client for `client_id`, count one more seat
+/// resource, and (as in C) adopt pointer/keyboard focus if the
+/// currently focused surface belongs to this client. Returns
+/// the seat_client id (0 on a destroyed seat).
+pub fn bind_client(mut seat: Seat, client_id: u64) -> u64 {
+    if !seat.valid {
+        return 0
+    }
+    let idx = client_index(seat, client_id)
+    let cidx = if idx < 0 {
+        let cid = seat.next_client_seq
+        seat.next_client_seq = cid + 1
+        seat.clients.push(new_client(cid, client_id))
+        seat.clients.len() - 1
+    } else {
+        idx.to_u64()
+    }
+    seat.clients[cidx].n_seat_resources = seat.clients[cidx].n_seat_resources + 1
+    let ps = seat.pointer_state.focused_surface_id
+    if ps != 0 && surface_client(seat, ps) == client_id {
+        seat.pointer_state.focused_client_id = client_id
+    }
+    let ks = seat.keyboard_state.focused_surface_id
+    if ks != 0 && surface_client(seat, ks) == client_id {
+        seat.keyboard_state.focused_client_id = client_id
+    }
+    seat.clients[cidx].id
+}
+
+/// seat_client_handle_resource_destroy: drop one seat resource;
+/// when the last goes away the seat client is destroyed (focus
+/// references cleared, drag detached) and a ClientDestroyed
+/// record is returned. Destroying all device resources happens
+/// implicitly with the client record.
+pub fn release_seat_resource(mut seat: Seat, client_id: u64) -> Vec<SeatEvent> {
+    let events: Vec<SeatEvent> = std.Vec.new()
+    let idx = client_index(seat, client_id)
+    if idx < 0 {
+        return events
+    }
+    let cidx = idx.to_u64()
+    if seat.clients[cidx].n_seat_resources > 0 {
+        seat.clients[cidx].n_seat_resources = seat.clients[cidx].n_seat_resources - 1
+    }
+    if seat.clients[cidx].n_seat_resources > 0 {
+        return events
+    }
+    if seat.pointer_state.focused_client_id == client_id {
+        seat.pointer_state.focused_client_id = 0
+    }
+    if seat.keyboard_state.focused_client_id == client_id {
+        seat.keyboard_state.focused_client_id = 0
+    }
+    if seat.has_drag && seat.drag_client_id == client_id {
+        seat.drag_client_id = 0
+    }
+    let kept: Vec<SeatClient> = std.Vec.new()
+    for c in seat.clients.view_of() {
+        if c.client_id != client_id {
+            kept.push(clone_client(c))
+        }
+    }
+    seat.clients = kept
+    events.push(new_event(EventKind.ClientDestroyed, client_id, 0, 0))
+    events
+}
+
+fn modular_diff(cur: u32, x: u32) -> u64 {
+    let c = cur.to_u64()
+    let v = x.to_u64()
+    if c >= v {
+        c - v
+    } else {
+        c + 4294967296u64 - v
+    }
+}
+
+/// wlr_seat_client_validate_event_serial (pure form; `cur` is
+/// the current display serial). Faithful port of the ringset
+/// walk including the "full set may have recycled" rule.
+pub fn validate_event_serial(ranges: Vec<SerialRange>, end: i64, count: i64, cur: u32, serial: u32) -> bool {
+    let rev_dist = modular_diff(cur, serial)
+    if rev_dist >= 2147483648u64 {
+        return false
+    }
+    let i = 0i64
+    while i < count {
+        let j = ((end - i) % SERIAL_RINGSET_SIZE + SERIAL_RINGSET_SIZE) % SERIAL_RINGSET_SIZE
+        let r = ranges[j.to_u64()]
+        if rev_dist < modular_diff(cur, r.max_incl) {
+            return false
+        }
+        if rev_dist <= modular_diff(cur, r.min_incl) {
+            return true
+        }
+        i = i + 1
+    }
+    count >= SERIAL_RINGSET_SIZE
+}
+
+/// wlr_seat_client_next_serial for a client of this seat:
+/// takes the next display serial (skipping 0, as C does) and
+/// folds it into the client's serial ringset.
+pub fn next_serial(mut seat: Seat, client_id: u64) -> u32 {
+    let serial = seat.next_display_serial
+    seat.next_display_serial = if seat.next_display_serial == std.u32.MAX {
+        0u32
+    } else {
+        seat.next_display_serial + 1u32
+    }
+    let idx = client_index(seat, client_id)
+    if idx < 0 {
+        return serial
+    }
+    let cidx = idx.to_u64()
+    if seat.clients[cidx].serial_count == 0 {
+        seat.clients[cidx].serial_ranges[0] = SerialRange { min_incl: serial, max_incl: serial }
+        seat.clients[cidx].serial_count = 1
+        seat.clients[cidx].serial_end = 0
+        return serial
+    }
+    let end = seat.clients[cidx].serial_end.to_u64()
+    let prev_max = seat.clients[cidx].serial_ranges[end].max_incl
+    if prev_max + 1u32 != serial {
+        if seat.clients[cidx].serial_count < SERIAL_RINGSET_SIZE {
+            seat.clients[cidx].serial_count = seat.clients[cidx].serial_count + 1
+        }
+        let nend = (seat.clients[cidx].serial_end + 1) % SERIAL_RINGSET_SIZE
+        seat.clients[cidx].serial_end = nend
+        seat.clients[cidx].serial_ranges[nend.to_u64()] = SerialRange { min_incl: serial, max_incl: serial }
+    } else {
+        seat.clients[cidx].serial_ranges[end] = SerialRange { min_incl: seat.clients[cidx].serial_ranges[end].min_incl, max_incl: serial }
+    }
+    serial
+}
+
+/// Convenience: validate a serial against a client's ringset
+/// using the seat's current display serial.
+pub fn client_validate_serial(seat: Seat, client_id: u64, serial: u32) -> bool {
+    let idx = client_index(seat, client_id)
+    if idx < 0 {
+        return false
+    }
+    let c = seat.clients[idx.to_u64()]
+    validate_event_serial(c.serial_ranges, c.serial_end, c.serial_count, seat.next_display_serial, serial)
+}
+
+pub struct GetResult {
+    pub ok: bool,
+    pub inert: bool,
+    pub error: u32,
+}
+
+/// Shared gate of seat_handle_get_{pointer,keyboard,touch}:
+/// no seat client -> inert resource; capability never existed
+/// (not in accumulated_capabilities) -> protocol error.
+pub fn check_get_capability(seat: Seat, client_id: u64, cap: u32) -> GetResult {
+    if !seat.valid {
+        return GetResult { ok: false, inert: true, error: ERR_SEAT_DESTROYED }
+    }
+    if client_index(seat, client_id) < 0 {
+        return GetResult { ok: false, inert: true, error: 0 }
+    }
+    if (seat.accumulated_capabilities & cap) == 0 {
+        return GetResult { ok: false, inert: false, error: ERR_MISSING_CAPABILITY }
+    }
+    GetResult { ok: true, inert: false, error: 0 }
+}
+
+/// wlr_seat_set_capabilities: no-op when unchanged; otherwise
+/// accumulate, make device resources inert where the capability
+/// vanished (pointer/keyboard also send a raw leave to the
+/// focused client but keep focus stored so recreation can
+/// re-enter, exactly as C), and notify every client.
+pub fn set_capabilities(mut seat: Seat, capabilities: u32) -> Vec<SeatEvent> {
+    let events: Vec<SeatEvent> = std.Vec.new()
+    if capabilities == seat.capabilities {
+        return events
+    }
+    seat.capabilities = capabilities
+    seat.accumulated_capabilities = seat.accumulated_capabilities | capabilities
+    let i = 0u64
+    while i < seat.clients.len() {
+        let cid = seat.clients[i].client_id
+        if (capabilities & CAP_POINTER) == 0 {
+            if seat.pointer_state.focused_client_id == cid && seat.pointer_state.focused_surface_id != 0 {
+                let serial = seat.clients[i].serial_ranges.len()
+                let _ = serial
+                events.push(new_event(EventKind.PointerLeave, cid, seat.pointer_state.focused_surface_id, 0))
+                events.push(new_event(EventKind.PointerFrame, cid, seat.pointer_state.focused_surface_id, 0))
+            }
+            seat.clients[i].n_pointers = 0
+        }
+        if (capabilities & CAP_KEYBOARD) == 0 {
+            if seat.keyboard_state.focused_client_id == cid && seat.keyboard_state.focused_surface_id != 0 {
+                events.push(new_event(EventKind.KeyboardLeave, cid, seat.keyboard_state.focused_surface_id, 0))
+            }
+            seat.clients[i].n_keyboards = 0
+        }
+        if (capabilities & CAP_TOUCH) == 0 {
+            seat.clients[i].n_touches = 0
+        }
+        let ev = new_event(EventKind.Capabilities, cid, 0, 0)
+        ev.state = capabilities
+        events.push(ev)
+        i = i + 1
+    }
+    events
+}
+
+/// wlr_seat_set_name: store and notify every bound client.
+pub fn set_name(mut seat: Seat, name: str) -> Vec<SeatEvent> {
+    let events: Vec<SeatEvent> = std.Vec.new()
+    seat.name = name.clone()
+    for c in seat.clients.view_of() {
+        let ev = new_event(EventKind.Name, c.client_id, 0, 0)
+        ev.name = name.clone()
+        events.push(ev)
+    }
+    events
+}
+
+/// wlr_seat_destroy (state part): submodule files clear their
+/// own focus first (pointer/keyboard clear_focus, touch point
+/// clears); here clients are dropped and the seat invalidated.
+pub fn destroy_seat(mut seat: Seat) -> Vec<SeatEvent> {
+    let events: Vec<SeatEvent> = std.Vec.new()
+    if !seat.valid {
+        return events
+    }
+    seat.valid = false
+    seat.pointer_state.focused_client_id = 0
+    seat.pointer_state.focused_surface_id = 0
+    seat.keyboard_state.focused_client_id = 0
+    seat.keyboard_state.focused_surface_id = 0
+    seat.pointer_state.buttons = std.Vec.new()
+    seat.touch_state.points = std.Vec.new()
+    seat.clients = std.Vec.new()
+    events.push(new_event(EventKind.SeatDestroyed, 0, 0, 0))
+    events
+}
+
+/// Capability mask implied by the attached input devices
+/// (compositors pass this to `set_capabilities`).
+pub fn capabilities_for_devices(seat: Seat) -> u32 {
+    let caps = 0u32
+    for d in seat.devices.view_of() {
+        match d.kind {
+            InputDeviceKind.Keyboard => { caps = caps | CAP_KEYBOARD }
+            InputDeviceKind.Pointer => { caps = caps | CAP_POINTER }
+            InputDeviceKind.Touch => { caps = caps | CAP_TOUCH }
+            InputDeviceKind.Tablet => { caps = caps | CAP_POINTER }
+            InputDeviceKind.Switch => { caps = caps }
+        }
+    }
+    caps
+}
+
+pub fn add_device(mut seat: Seat, move dev: InputDevice) {
+    seat.devices.push(dev)
+}
+
+pub fn clone_device(d: InputDevice) -> InputDevice {
+    InputDevice { id: d.id, kind: d.kind, name: d.name.clone(), vendor: d.vendor, product: d.product }
+}
+
+pub fn remove_device(mut seat: Seat, device_id: u64) {
+    let kept: Vec<InputDevice> = std.Vec.new()
+    for d in seat.devices.view_of() {
+        if d.id != device_id {
+            kept.push(clone_device(d))
+        }
+    }
+    seat.devices = kept
+}
+
+pub fn clone_client(c: SeatClient) -> SeatClient {
+    SeatClient {
+        id: c.id, client_id: c.client_id,
+        n_seat_resources: c.n_seat_resources, n_pointers: c.n_pointers,
+        n_keyboards: c.n_keyboards, n_touches: c.n_touches,
+        n_data_devices: c.n_data_devices, pointer_version: c.pointer_version,
+        keyboard_version: c.keyboard_version, touch_version: c.touch_version,
+        needs_touch_frame: c.needs_touch_frame,
+        serial_ranges: c.serial_ranges.clone(), serial_end: c.serial_end,
+        serial_count: c.serial_count, acc_discrete: c.acc_discrete.clone(),
+        acc_axis: c.acc_axis.clone(), last_discrete: c.last_discrete.clone(),
+    }
+}
+
+test "seat: client bind/release, serial ringset, capabilities" {
+    let seat = create_seat(1, "seat0")
+    assert seat.valid && seat.name == "seat0"
+    let id1 = bind_client(mut seat, 100)
+    let id2 = bind_client(mut seat, 200)
+    assert id1 == 1 && id2 == 2
+    assert client_for_wl_client(seat, 100) == 1
+    assert client_for_wl_client(seat, 999) == 0
+    // serials 1,2,3 fold into one range; validate accepts them.
+    let s1 = next_serial(mut seat, 100)
+    let s2 = next_serial(mut seat, 100)
+    let s3 = next_serial(mut seat, 200)
+    assert s1 == 1 && s2 == 2 && s3 == 3
+    assert client_validate_serial(seat, 100, 1)
+    assert client_validate_serial(seat, 100, 2)
+    // serial 0 is older than the window / invalid here.
+    assert !client_validate_serial(seat, 100, 0)
+    // a "future" serial (rev_dist huge) is rejected.
+    assert !client_validate_serial(seat, 100, 9999)
+    let evs = set_capabilities(mut seat, CAP_POINTER | CAP_KEYBOARD)
+    assert evs.len() == 2 && evs[0].kind == EventKind.Capabilities
+    assert seat.accumulated_capabilities == (CAP_POINTER | CAP_KEYBOARD)
+    // unchanged capabilities: no events.
+    let evs2 = set_capabilities(mut seat, CAP_POINTER | CAP_KEYBOARD)
+    assert evs2.len() == 0
+    let named = set_name(mut seat, "seat1")
+    assert seat.name == "seat1" && named.len() == 2 && named[0].name == "seat1"
+    let gone = release_seat_resource(mut seat, 100)
+    assert gone.len() == 1 && gone[0].kind == EventKind.ClientDestroyed
+    assert client_for_wl_client(seat, 100) == 0
+    // get gate: accumulated keyboard present for 200, touch never existed.
+    let g = check_get_capability(seat, 200, CAP_KEYBOARD)
+    assert g.ok && !g.inert
+    let g2 = check_get_capability(seat, 200, CAP_TOUCH)
+    assert !g2.ok && g2.error == ERR_MISSING_CAPABILITY
+    let g3 = check_get_capability(seat, 555, CAP_KEYBOARD)
+    assert !g3.ok && g3.inert
+}
+
+test "seat: devices imply capabilities; focus adopts bound client" {
+    let seat = create_seat(1, "s")
+    add_device(mut seat, InputDevice { id: 1, kind: InputDeviceKind.Keyboard, name: "kb".clone(), vendor: 1, product: 2 })
+    add_device(mut seat, InputDevice { id: 2, kind: InputDeviceKind.Pointer, name: "mouse".clone(), vendor: 0, product: 0 })
+    assert capabilities_for_devices(seat) == (CAP_KEYBOARD | CAP_POINTER)
+    remove_device(mut seat, 1)
+    assert capabilities_for_devices(seat) == CAP_POINTER
+    register_surface(mut seat, 42, 100)
+    assert surface_client(seat, 42) == 100
+    seat.pointer_state.focused_surface_id = 42
+    bind_client(mut seat, 100)
+    assert seat.pointer_state.focused_client_id == 100
+    unregister_surface(mut seat, 42)
+    assert surface_client(seat, 42) == 0
+}

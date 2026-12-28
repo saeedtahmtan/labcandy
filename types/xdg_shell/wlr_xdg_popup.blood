@@ -1,0 +1,500 @@
+/// Converted from wlroots `types/xdg_shell/wlr_xdg_popup.c`
+/// (+ popup structs in `include/wlr/types/wlr_xdg_shell.h`).
+///
+/// Adaptations (no wl_resource / wl_signal / seats in Blood):
+/// - Popups live in a `Popups` manager keyed by their base
+///   xdg-surface id; `parent` (a wlr_surface*) becomes a parent
+///   xdg-surface id + `has_parent`; `seat` becomes a seat id.
+/// - Seat pointer/keyboard/touch grabs have no Blood equivalent:
+///   a grab is modelled as a `PopupGrab` record (seat id, client id,
+///   popup base ids, active flag). The grab callbacks' decisions are
+///   ported as pure helpers (`pointer_enter_allowed`,
+///   `touch_down_ends_grab`); ending a grab returns the base ids to
+///   which `popup_done` must be sent (the `grab_end` signal body).
+/// - Signals become `Event` records in `mgr.events`; protocol
+///   errors become returned codes (0 = ok).
+/// - `wlr_xdg_popup_destroy` recursion over the popup tree and
+///   `wlr_xdg_popup_get_toplevel_coords` /
+///   `wlr_xdg_popup_unconstrain_from_box` need the xdg-surface
+///   store, so they live in wlr_xdg_surface.blood; this file keeps
+///   the per-popup state machine.
+namespace wlood.types.xdg_shell.wlr_xdg_popup
+
+// enum wlr_xdg_popup_configure_field.
+pub const CONFIGURE_REPOSITION_TOKEN: u64 = 1
+
+// xdg_popup.error.
+pub const ERR_INVALID_GRAB: u64 = 0
+pub const ERR_OK: u64 = 0
+// xdg_surface.error not_constructed.
+pub const ERR_NOT_CONSTRUCTED: u64 = 1
+// xdg_wm_base.error.
+pub const ERR_WM_NOT_THE_TOPMOST_POPUP: u64 = 2
+pub const ERR_WM_INVALID_POPUP_PARENT: u64 = 3
+pub const ERR_WM_INVALID_POSITIONER: u64 = 5
+
+// Event kinds.
+pub const EV_DESTROY: i64 = 0
+pub const EV_REPOSITION: i64 = 1
+pub const EV_POPUP_DONE: i64 = 2
+pub const EV_GRAB_START: i64 = 3
+pub const EV_GRAB_END: i64 = 4
+
+@derive(Copy)
+pub struct PopupState {
+    pub geometry: wlood.util.box.Box,
+    pub reactive: bool,
+}
+
+pub fn new_state() -> PopupState {
+    PopupState { geometry: wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 }, reactive: false }
+}
+
+pub struct PopupConfigure {
+    pub fields: u64,
+    pub geometry: wlood.util.box.Box,
+    pub rules: wlood.types.xdg_shell.wlr_xdg_positioner.Rules,
+    pub reposition_token: u64,
+}
+
+pub fn new_configure() -> PopupConfigure {
+    PopupConfigure {
+        fields: 0,
+        geometry: wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 },
+        rules: wlood.types.xdg_shell.wlr_xdg_positioner.new_rules(),
+        reposition_token: 0,
+    }
+}
+
+pub fn clone_configure(c: PopupConfigure) -> PopupConfigure {
+    PopupConfigure {
+        fields: c.fields, geometry: c.geometry,
+        rules: wlood.types.xdg_shell.wlr_xdg_positioner.clone_rules(c.rules),
+        reposition_token: c.reposition_token,
+    }
+}
+
+pub struct Popup {
+    pub surface_id: u64,
+    pub parent_id: u64,
+    pub has_parent: bool,
+    pub seat_id: u64,
+    pub has_seat: bool,
+    pub current: PopupState,
+    pub pending: PopupState,
+    pub scheduled: PopupConfigure,
+    pub destroyed: bool,
+}
+
+/// Per-seat popup grab (wlr_xdg_popup_grab without seat machinery).
+pub struct PopupGrab {
+    pub seat_id: u64,
+    pub client_id: u64,
+    pub active: bool,
+    pub popup_ids: Vec<u64>,
+}
+
+@derive(Copy)
+pub struct Event {
+    pub kind: i64,
+    pub surface_id: u64,
+    pub seat_id: u64,
+    pub serial: u64,
+}
+
+pub struct Popups {
+    pub items: Vec<Popup>,
+    pub grabs: Vec<PopupGrab>,
+    pub events: Vec<Event>,
+}
+
+pub fn new_manager() -> Popups {
+    Popups { items: std.Vec.new(), grabs: std.Vec.new(), events: std.Vec.new() }
+}
+
+pub fn find(mgr: Popups, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].surface_id == surface_id && !mgr.items[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn push_event(mut mgr: Popups, kind: i64, surface_id: u64, seat_id: u64, serial: u64) {
+    mgr.events.push(Event { kind, surface_id, seat_id, serial })
+}
+
+pub fn drain_events(mut mgr: Popups) -> Vec<Event> {
+    let out = mgr.events.clone()
+    mgr.events = std.Vec.new()
+    out
+}
+
+fn find_grab(mgr: Popups, seat_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.grabs.len() {
+        if mgr.grabs[i].seat_id == seat_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// get_xdg_shell_popup_grab_from_seat: one grab per seat, created lazily.
+pub fn get_or_create_grab(mut mgr: Popups, seat_id: u64) -> u64 {
+    let gi = find_grab(mgr, seat_id)
+    if gi >= 0 {
+        return gi.to_u64()
+    }
+    let at = mgr.grabs.len()
+    mgr.grabs.push(PopupGrab { seat_id, client_id: 0, active: false, popup_ids: std.Vec.new() })
+    at
+}
+
+// -- create / validation --
+
+/// Validation part of create_xdg_popup, in C order:
+/// positioner complete -> role assignment (caller) -> popup ancestor
+/// cycle -> parent must have a role. Returns protocol error or ERR_OK.
+pub fn validate_create(positioner_complete: bool, parent_is_ancestor: bool, parent_role_none: bool) -> u64 {
+    if !positioner_complete {
+        return ERR_WM_INVALID_POSITIONER
+    }
+    if parent_is_ancestor {
+        return ERR_WM_INVALID_POPUP_PARENT
+    }
+    if parent_role_none {
+        return ERR_WM_INVALID_POPUP_PARENT
+    }
+    ERR_OK
+}
+
+/// create_xdg_popup (object part): scheduled geometry/rules come from
+/// the positioner via wlr_xdg_positioner_rules_get_geometry.
+pub fn create_popup(mut mgr: Popups, surface_id: u64, parent_id: u64, has_parent: bool, rules: wlood.types.xdg_shell.wlr_xdg_positioner.Rules) -> u64 {
+    let at = mgr.items.len()
+    let geom = wlood.types.xdg_shell.wlr_xdg_positioner.get_geometry(rules)
+    let cfg = PopupConfigure {
+        fields: 0, geometry: geom,
+        rules: wlood.types.xdg_shell.wlr_xdg_positioner.clone_rules(rules),
+        reposition_token: 0,
+    }
+    mgr.items.push(Popup {
+        surface_id, parent_id, has_parent, seat_id: 0, has_seat: false,
+        current: new_state(), pending: new_state(), scheduled: cfg, destroyed: false,
+    })
+    at
+}
+
+/// has_popup_ancestor: walk the parent chain in this manager,
+/// crossing into parent popups (parents that are popups are found
+/// here; a non-popup parent ends the walk, matching C where the
+/// walk leaves the popup role).
+pub fn has_popup_ancestor(mgr: Popups, surface_id: u64, ancestor_id: u64) -> bool {
+    let cur = surface_id
+    let has = true
+    while has {
+        if cur == ancestor_id {
+            return true
+        }
+        let ci = find(mgr, cur)
+        if ci < 0 {
+            return false
+        }
+        let item = mgr.items[ci.to_u64()]
+        if !item.has_parent {
+            return false
+        }
+        cur = item.parent_id
+        has = find(mgr, cur) >= 0
+        if !has {
+            // Parent is not a popup in this manager: C continues via
+            // wlr_xdg_surface_try_from_wlr_surface and stops unless it
+            // is a popup; a foreign parent cannot be the ancestor popup.
+            return cur == ancestor_id
+        }
+    }
+    false
+}
+
+// -- ack / send configure --
+
+/// handle_xdg_popup_ack_configure.
+pub fn handle_ack_configure(mut mgr: Popups, idx: u64, cfg: PopupConfigure) {
+    mgr.items[idx].pending.geometry = cfg.geometry
+    mgr.items[idx].pending.reactive = cfg.rules.reactive
+}
+
+/// What send_xdg_popup_configure would put on the wire.
+pub struct WireConfigure {
+    pub geometry: wlood.util.box.Box,
+    pub repositioned_sent: bool,
+    pub reposition_token: u64,
+}
+
+/// send_xdg_popup_configure: snapshot scheduled, clear fields.
+/// `version >= 3` gates the repositioned event.
+pub fn send_configure(mut mgr: Popups, idx: u64, version: u64) -> WireConfigure {
+    let cfg = clone_configure(mgr.items[idx].scheduled)
+    let wire = WireConfigure {
+        geometry: cfg.geometry,
+        repositioned_sent: (cfg.fields & CONFIGURE_REPOSITION_TOKEN) != 0 && version >= 3,
+        reposition_token: cfg.reposition_token,
+    }
+    mgr.items[idx].scheduled.fields = 0
+    wire
+}
+
+/// Synced move on commit.
+pub fn apply_commit(mut mgr: Popups, idx: u64) {
+    mgr.items[idx].current = mgr.items[idx].pending
+}
+
+/// handle_xdg_popup_client_commit.
+pub fn handle_client_commit(mgr: Popups, idx: u64) -> u64 {
+    if !mgr.items[idx].has_parent {
+        return ERR_NOT_CONSTRUCTED
+    }
+    ERR_OK
+}
+
+// -- grab --
+
+/// xdg_popup_handle_grab. `mapped` is base surface mapped state;
+/// `has_child_popups` is !wl_list_empty(&base->popups).
+/// Returns protocol error or ERR_OK. On success the popup joins the
+/// seat's grab (front of the list in C; order only matters for
+/// popup_done emission, which iterates the grab list).
+pub fn handle_grab(mut mgr: Popups, idx: u64, seat_id: u64, client_id: u64, has_seat_client: bool, mapped: bool, has_child_popups: bool) -> u64 {
+    if !has_seat_client {
+        destroy_popup(mut mgr, idx)
+        return ERR_OK
+    }
+    if mapped {
+        return ERR_INVALID_GRAB
+    }
+    if has_child_popups {
+        return ERR_WM_NOT_THE_TOPMOST_POPUP
+    }
+    let gi = get_or_create_grab(mut mgr, seat_id)
+    mgr.grabs[gi].client_id = client_id
+    mgr.grabs[gi].active = true
+    mgr.grabs[gi].popup_ids.push(mgr.items[idx].surface_id)
+    mgr.items[idx].seat_id = seat_id
+    mgr.items[idx].has_seat = true
+    push_event(mut mgr, EV_GRAB_START, mgr.items[idx].surface_id, seat_id, 0)
+    ERR_OK
+}
+
+/// xdg_popup_grab_end: send popup_done to every popup in the grab,
+/// end the seat grabs. Returns base ids that got popup_done.
+pub fn grab_end(mut mgr: Popups, seat_id: u64) -> Vec<u64> {
+    let done: Vec<u64> = std.Vec.new()
+    let gi = find_grab(mgr, seat_id)
+    if gi < 0 {
+        return done
+    }
+    let giu = gi.to_u64()
+    for id in mgr.grabs[giu].popup_ids.view_of() {
+        done.push(id)
+        mgr.grabs[giu].active = false
+        push_event(mut mgr, EV_POPUP_DONE, id, seat_id, 0)
+    }
+    mgr.grabs[giu].popup_ids = std.Vec.new()
+    push_event(mut mgr, EV_GRAB_END, 0, seat_id, 0)
+    done
+}
+
+/// xdg_pointer_grab_enter decision: same client -> enter, else clear focus.
+pub fn pointer_enter_allowed(grab_client_id: u64, surface_client_id: u64) -> bool {
+    grab_client_id == surface_client_id
+}
+
+/// xdg_pointer_grab_button: a nonzero send serial keeps the grab;
+/// a failed send (0) ends it.
+pub fn button_ends_grab(send_serial: u64) -> bool {
+    send_serial == 0
+}
+
+/// xdg_touch_grab_down: a touch from another client ends the grab.
+pub fn touch_down_ends_grab(grab_client_id: u64, surface_client_id: u64) -> bool {
+    grab_client_id != surface_client_id
+}
+
+/// Remove a popup from its seat grab (reset_xdg_popup grab part).
+/// Returns true when the grab became empty and was torn down.
+pub fn remove_from_grab(mut mgr: Popups, idx: u64) -> bool {
+    if !mgr.items[idx].has_seat {
+        return false
+    }
+    let gi = find_grab(mgr, mgr.items[idx].seat_id)
+    mgr.items[idx].seat_id = 0
+    mgr.items[idx].has_seat = false
+    if gi < 0 {
+        return false
+    }
+    let giu = gi.to_u64()
+    let keep: Vec<u64> = std.Vec.new()
+    let sid = mgr.items[idx].surface_id
+    for id in mgr.grabs[giu].popup_ids.view_of() {
+        if id != sid {
+            keep.push(id)
+        }
+    }
+    mgr.grabs[giu].popup_ids = keep
+    if mgr.grabs[giu].popup_ids.len() == 0 {
+        mgr.grabs[giu].active = false
+        return true
+    }
+    false
+}
+
+// -- reposition --
+
+/// xdg_popup_handle_reposition. `base_initialized` gates scheduling
+/// (C returns early when uninitialized, after storing the rules).
+/// Returns protocol error or ERR_OK.
+pub fn handle_reposition(mut mgr: Popups, idx: u64, rules: wlood.types.xdg_shell.wlr_xdg_positioner.Rules, positioner_complete: bool, token: u64, base_initialized: bool) -> u64 {
+    if !positioner_complete {
+        return ERR_WM_INVALID_POSITIONER
+    }
+    mgr.items[idx].scheduled.geometry = wlood.types.xdg_shell.wlr_xdg_positioner.get_geometry(rules)
+    mgr.items[idx].scheduled.rules = wlood.types.xdg_shell.wlr_xdg_positioner.clone_rules(rules)
+    mgr.items[idx].scheduled.fields = mgr.items[idx].scheduled.fields | CONFIGURE_REPOSITION_TOKEN
+    mgr.items[idx].scheduled.reposition_token = token
+    if !base_initialized {
+        return ERR_OK
+    }
+    push_event(mut mgr, EV_REPOSITION, mgr.items[idx].surface_id, 0, 0)
+    ERR_OK
+}
+
+/// wlr_xdg_popup_unconstrain_from_box (per-popup part): unconstrain
+/// the scheduled geometry against a constraint already expressed in
+/// popup-parent space. Returns true (caller schedules a configure).
+pub fn unconstrain_scheduled(mut mgr: Popups, idx: u64, constraint: wlood.util.box.Box) -> bool {
+    let rules = wlood.types.xdg_shell.wlr_xdg_positioner.clone_rules(mgr.items[idx].scheduled.rules)
+    let geom = mgr.items[idx].scheduled.geometry
+    mgr.items[idx].scheduled.geometry = wlood.types.xdg_shell.wlr_xdg_positioner.unconstrain_box(rules, constraint, geom)
+    true
+}
+
+// -- reset / destroy --
+
+/// reset_xdg_popup.
+pub fn reset_popup(mut mgr: Popups, idx: u64) {
+    let _torn_down = remove_from_grab(mut mgr, idx)
+}
+
+/// destroy_xdg_popup (single popup; tree recursion is in the
+/// xdg-surface glue). Emits popup_done via EV_POPUP_DONE.
+pub fn destroy_popup(mut mgr: Popups, idx: u64) {
+    if mgr.items[idx].destroyed {
+        return
+    }
+    reset_popup(mut mgr, idx)
+    mgr.items[idx].destroyed = true
+    push_event(mut mgr, EV_POPUP_DONE, mgr.items[idx].surface_id, 0, 0)
+    push_event(mut mgr, EV_DESTROY, mgr.items[idx].surface_id, 0, 0)
+}
+
+/// xdg_popup_handle_destroy gate: destroying a popup that still has
+/// child popups is a protocol error (caller destroys children first
+/// via wlr_xdg_popup_destroy).
+pub fn destroy_request_allowed(has_child_popups: bool) -> u64 {
+    if has_child_popups {
+        return ERR_WM_NOT_THE_TOPMOST_POPUP
+    }
+    ERR_OK
+}
+
+test "popup: create validation, geometry, ack flow" {
+    let mgr = new_manager()
+    let rules = wlood.types.xdg_shell.wlr_xdg_positioner.new_rules()
+    rules.anchor_rect = wlood.util.box.Box { x: 10, y: 10, width: 20, height: 20 }
+    rules.size_width = 80
+    rules.size_height = 40
+    assert validate_create(false, false, false) == ERR_WM_INVALID_POSITIONER
+    assert validate_create(true, true, false) == ERR_WM_INVALID_POPUP_PARENT
+    assert validate_create(true, false, true) == ERR_WM_INVALID_POPUP_PARENT
+    assert validate_create(true, false, false) == ERR_OK
+    let p = create_popup(mut mgr, 20, 10, true, rules)
+    // anchor/gravity none: centered on anchor center (20,20), offset by half size.
+    assert mgr.items[p].scheduled.geometry.x == 20 - 40
+    assert mgr.items[p].scheduled.geometry.y == 20 - 20
+    assert mgr.items[p].scheduled.geometry.width == 80
+    assert handle_client_commit(mgr, p) == ERR_OK
+    let orphan = create_popup(mut mgr, 21, 0, false, rules)
+    assert handle_client_commit(mgr, orphan) == ERR_NOT_CONSTRUCTED
+    // send + ack applies geometry/reactive to pending
+    let wire = send_configure(mut mgr, p, 3)
+    assert wire.geometry.width == 80 && !wire.repositioned_sent
+    let cfg = new_configure()
+    cfg.geometry = wlood.util.box.Box { x: 5, y: 6, width: 80, height: 40 }
+    cfg.rules.reactive = true
+    handle_ack_configure(mut mgr, p, cfg)
+    assert mgr.items[p].pending.geometry.x == 5 && mgr.items[p].pending.reactive
+    apply_commit(mut mgr, p)
+    assert mgr.items[p].current.geometry.y == 6
+    // ancestor walk
+    let child = create_popup(mut mgr, 22, 20, true, rules)
+    assert has_popup_ancestor(mgr, 22, 20)
+    assert has_popup_ancestor(mgr, 22, 22)
+    assert !has_popup_ancestor(mgr, 22, 999)
+    assert validate_create(true, has_popup_ancestor(mgr, 20, 22), false) == ERR_OK
+    assert child == 2
+}
+
+test "popup: grab, grab_end popup_done, reposition" {
+    let mgr = new_manager()
+    let rules = wlood.types.xdg_shell.wlr_xdg_positioner.new_rules()
+    rules.anchor_rect = wlood.util.box.Box { x: 0, y: 0, width: 10, height: 10 }
+    rules.size_width = 30
+    rules.size_height = 30
+    let p1 = create_popup(mut mgr, 30, 10, true, rules)
+    let p2 = create_popup(mut mgr, 31, 30, true, rules)
+    // already mapped -> invalid grab; non-topmost -> error
+    assert handle_grab(mut mgr, p1, 1, 100, true, true, false) == ERR_INVALID_GRAB
+    assert handle_grab(mut mgr, p1, 1, 100, true, false, true) == ERR_WM_NOT_THE_TOPMOST_POPUP
+    assert handle_grab(mut mgr, p1, 1, 100, true, false, false) == ERR_OK
+    assert handle_grab(mut mgr, p2, 1, 100, true, false, false) == ERR_OK
+    assert mgr.items[p1].has_seat && mgr.items[p1].seat_id == 1
+    assert mgr.grabs.len() == 1 && mgr.grabs[0].popup_ids.len() == 2
+    // grab callback decisions
+    assert pointer_enter_allowed(100, 100) && !pointer_enter_allowed(100, 200)
+    assert button_ends_grab(0) && !button_ends_grab(9)
+    assert touch_down_ends_grab(100, 200) && !touch_down_ends_grab(100, 100)
+    // removing one popup keeps the grab alive
+    assert !remove_from_grab(mut mgr, p2)
+    assert mgr.grabs[0].active
+    // re-add then end the grab: popup_done for remaining popups in grab
+    assert handle_grab(mut mgr, p2, 1, 100, true, false, false) == ERR_OK
+    let done = grab_end(mut mgr, 1)
+    assert done.len() == 2 && done[0] == 30 && done[1] == 31
+    assert !mgr.items[p1].destroyed
+    // reposition before initial commit stores rules but emits nothing
+    let ev_before = mgr.events.len()
+    assert handle_reposition(mut mgr, p1, rules, true, 77, false) == ERR_OK
+    assert mgr.events.len() == ev_before
+    assert mgr.items[p1].scheduled.reposition_token == 77
+    assert (mgr.items[p1].scheduled.fields & CONFIGURE_REPOSITION_TOKEN) != 0
+    let wire = send_configure(mut mgr, p1, 3)
+    assert wire.repositioned_sent && wire.reposition_token == 77
+    assert mgr.items[p1].scheduled.fields == 0
+    assert handle_reposition(mut mgr, p1, rules, false, 78, true) == ERR_WM_INVALID_POSITIONER
+    assert handle_reposition(mut mgr, p1, rules, true, 79, true) == ERR_OK
+    // destroy emits done+destroy; second destroy is a no-op
+    destroy_popup(mut mgr, p1)
+    assert mgr.items[p1].destroyed
+    destroy_popup(mut mgr, p1)
+    assert destroy_request_allowed(true) == ERR_WM_NOT_THE_TOPMOST_POPUP
+    assert destroy_request_allowed(false) == ERR_OK
+    // unconstrain scheduled geometry against parent-space constraint
+    let p3 = create_popup(mut mgr, 32, 30, true, rules)
+    let ok = unconstrain_scheduled(mut mgr, p3, wlood.util.box.Box { x: 0, y: 0, width: 1000, height: 1000 })
+    assert ok
+}

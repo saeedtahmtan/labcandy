@@ -1,0 +1,144 @@
+/// Converted from wlroots `types/data_device/wlr_drag.c`
+/// (core): drag lifecycle (start on icon commit, focus
+/// enter/leave/motion, dnd action negotiation against the
+/// focus client's offered actions, drop vs cancel on button
+/// release, source hooks). Seat/pointer focus is modeled by
+/// explicit ids; wire events are returned as records.
+namespace wlood.types.data_device.wlr_drag
+
+pub const EV_ENTER: i64 = 1
+pub const EV_LEAVE: i64 = 2
+pub const EV_MOTION: i64 = 3
+pub const EV_DROP: i64 = 4
+pub const EV_CANCELLED: i64 = 5
+
+pub struct DragEvent {
+    pub kind: i64,
+    pub surface_id: u64,
+    pub x: i32,
+    pub y: i32,
+    pub action: u32,
+    pub mime_type: str,
+}
+
+pub struct Drag {
+    pub source: wlood.types.data_device.wlr_data_source.DataSource,
+    pub seat_id: u64,
+    pub icon_surface: u64,
+    pub focus_surface: u64,
+    pub focus_client: u64,
+    pub started: bool,
+    pub cancelled: bool,
+    pub finished: bool,
+    pub dnd_action: u32,
+    pub events: Vec<DragEvent>,
+}
+
+/// data_device_start_drag (icon commit starts the drag;
+/// iconless drags start immediately in C via surface commit
+/// of the source surface... modeled by `icon_mapped`).
+pub fn start_drag(move source: wlood.types.data_device.wlr_data_source.DataSource, seat_id: u64, icon_surface: u64) -> Drag {
+    Drag {
+        source, seat_id, icon_surface,
+        focus_surface: 0, focus_client: 0,
+        started: icon_surface == 0, cancelled: false, finished: false,
+        dnd_action: 0, events: std.Vec.new(),
+    }
+}
+
+/// Icon surface commit: drag becomes started.
+pub fn on_icon_commit(mut d: Drag) {
+    d.started = true
+}
+
+fn emit(mut d: Drag, move ev: DragEvent) {
+    d.events.push(ev)
+}
+
+/// Pointer motion over a potential drop target. mime_type/""
+/// and action negotiation mirror drag_update_focus: enter on
+/// focus change, leave previous, motion always (started only).
+pub fn motion(mut d: Drag, surface_id: u64, client_id: u64, x: i32, y: i32, mime_type: str, dst_actions: u32, preferred: u32) {
+    if !d.started || d.finished {
+        return
+    }
+    if surface_id != d.focus_surface {
+        if d.focus_surface != 0 && d.source.current_dnd_action != 0 && d.source.accepted {
+            // C sends leave only (drop/cancel handled at button)
+        }
+        if d.focus_surface != 0 {
+            emit(mut d, DragEvent { kind: EV_LEAVE, surface_id: d.focus_surface, x: 0, y: 0, action: 0, mime_type: "".clone() })
+        }
+        d.focus_surface = surface_id
+        d.focus_client = client_id
+        if surface_id != 0 {
+            emit(mut d, DragEvent { kind: EV_ENTER, surface_id, x, y, action: 0, mime_type: mime_type.clone() })
+        }
+    }
+    let accepted = mime_type.len() > 0
+    wlood.types.data_device.wlr_data_source.accept(mut d.source, mime_type.clone(), accepted)
+    let action = wlood.types.data_device.wlr_data_source.negotiate_action(d.source.actions, dst_actions, preferred)
+    d.dnd_action = action
+    wlood.types.data_device.wlr_data_source.dnd_action(mut d.source, action)
+    if d.focus_surface != 0 {
+        emit(mut d, DragEvent { kind: EV_MOTION, surface_id: d.focus_surface, x, y, action, mime_type: mime_type.clone() })
+    }
+}
+
+/// Pointer button release: drop when focused+accepted+action,
+/// else cancel. Returns true when drag finished.
+pub fn button_release(mut d: Drag) -> bool {
+    if d.finished {
+        return true
+    }
+    if d.focus_surface != 0 && d.source.current_dnd_action != 0 && d.source.accepted {
+        emit(mut d, DragEvent { kind: EV_DROP, surface_id: d.focus_surface, x: 0, y: 0, action: d.source.current_dnd_action, mime_type: d.source.accepted_mime.clone() })
+        wlood.types.data_device.wlr_data_source.dnd_drop(mut d.source)
+        wlood.types.data_device.wlr_data_source.dnd_finish(mut d.source)
+    } else {
+        cancel(mut d)
+        return true
+    }
+    d.finished = true
+    true
+}
+
+/// drag_cancel (source destroyed / seat destroyed etc.).
+pub fn cancel(mut d: Drag) {
+    if d.finished {
+        return
+    }
+    if d.focus_surface != 0 {
+        emit(mut d, DragEvent { kind: EV_LEAVE, surface_id: d.focus_surface, x: 0, y: 0, action: 0, mime_type: "".clone() })
+        d.focus_surface = 0
+    }
+    if d.started {
+        emit(mut d, DragEvent { kind: EV_CANCELLED, surface_id: 0, x: 0, y: 0, action: 0, mime_type: "".clone() })
+    }
+    wlood.types.data_device.wlr_data_source.destroy_source(mut d.source)
+    d.cancelled = true
+    d.finished = true
+}
+
+test "drag: enter/motion/drop negotiation and cancel paths" {
+    let src = wlood.types.data_device.wlr_data_source.init_source(1)
+    wlood.types.data_device.wlr_data_source.offer_mime(mut src, "text/plain")
+    wlood.types.data_device.wlr_data_source.set_actions(mut src, 3)
+    let d = start_drag(move src, 5, 0)
+    assert d.started
+    motion(mut d, 10, 100, 5, 6, "text/plain", 2, 1)
+    // preferred copy(1) not in dst(2) -> negotiated move(2)
+    assert d.dnd_action == 2 && d.source.accepted
+    assert d.events.len() == 2 && d.events[0].kind == EV_ENTER && d.events[1].kind == EV_MOTION
+    assert button_release(mut d)
+    assert d.finished && d.source.dropped && d.source.finished
+    assert d.events[d.events.len() - 1].kind == EV_DROP
+    // cancel path: no focus
+    let src2 = wlood.types.data_device.wlr_data_source.init_source(2)
+    let d2 = start_drag(move src2, 5, 9)
+    assert !d2.started
+    on_icon_commit(mut d2)
+    assert d2.started
+    cancel(mut d2)
+    assert d2.cancelled && d2.finished
+}

@@ -1,0 +1,143 @@
+/// Converted from wlroots `types/data_device/wlr_data_device.c`
+/// (manager + seat selection core): data sources registry,
+/// per-seat selection source with serial validation
+/// (never-given and superseded serials rejected), selection
+/// application destroying the old source and sending offers
+/// to the keyboard-focused client, source-destroy clearing.
+namespace wlood.types.data_device.wlr_data_device
+
+pub struct SeatSelection {
+    pub seat_id: u64,
+    pub source_idx: i64,
+    pub serial: u32,
+    pub focused_client: u64,
+    pub offers: Vec<wlood.types.data_device.wlr_data_offer.DataOffer>,
+}
+
+pub struct DataDeviceManager {
+    pub sources: Vec<wlood.types.data_device.wlr_data_source.DataSource>,
+    pub seats: Vec<SeatSelection>,
+    pub next_source_id: u64,
+    pub next_offer_id: u64,
+}
+
+pub fn new_manager() -> DataDeviceManager {
+    DataDeviceManager { sources: std.Vec.new(), seats: std.Vec.new(), next_source_id: 1, next_offer_id: 1 }
+}
+
+pub fn seat_index(mut mgr: DataDeviceManager, seat_id: u64) -> u64 {
+    let i = 0u64
+    while i < mgr.seats.len() {
+        if mgr.seats[i].seat_id == seat_id {
+            return i
+        }
+        i = i + 1
+    }
+    let at = mgr.seats.len()
+    mgr.seats.push(SeatSelection { seat_id, source_idx: -1, serial: 0, focused_client: 0, offers: std.Vec.new() })
+    at
+}
+
+/// manager_handle_create_data_source.
+pub fn create_data_source(mut mgr: DataDeviceManager) -> u64 {
+    let id = mgr.next_source_id
+    mgr.next_source_id = id + 1
+    let at = mgr.sources.len()
+    mgr.sources.push(wlood.types.data_device.wlr_data_source.init_source(id))
+    at
+}
+
+pub fn set_focused_client(mut mgr: DataDeviceManager, seat_idx: u64, client_id: u64) {
+    mgr.seats[seat_idx].focused_client = client_id
+}
+
+/// wlr_seat_request_set_selection validation (serial given
+/// to client + not superseded). drag sources (actions != -1
+/// after set_actions called) are rejected by the device
+/// handler before this point in C; modeled by `is_drag_source`.
+pub fn request_set_selection(mgr: DataDeviceManager, seat_idx: u64, source_idx: i64, serial: u32, serial_valid: bool, is_drag_source: bool) -> bool {
+    if is_drag_source {
+        return false
+    }
+    if !serial_valid {
+        return false
+    }
+    let seat = mgr.seats[seat_idx]
+    if seat.source_idx >= 0 {
+        let diff = if serial >= seat.serial { (serial - seat.serial).to_u64() } else { serial.to_u64() + 4294967296u64 - seat.serial.to_u64() }
+        if diff > 2147483647u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// wlr_seat_set_selection: destroy old source, install new,
+/// clear offers, send offer to focused client when present.
+/// Returns the new offer count sent (0 or 1) for event wiring.
+pub fn apply_selection(mut mgr: DataDeviceManager, seat_idx: u64, source_idx: i64, serial: u32) -> u64 {
+    let same = mgr.seats[seat_idx].source_idx == source_idx && source_idx >= 0
+    mgr.seats[seat_idx].serial = serial
+    if same {
+        return 0
+    }
+    let old_idx = mgr.seats[seat_idx].source_idx
+    if old_idx >= 0 {
+        let oi = old_idx.to_u64()
+        let was_drag = mgr.sources[oi].actions != 4294967295u32
+        let _ = was_drag
+        wlood.types.data_device.wlr_data_source.destroy_source(mut mgr.sources[oi])
+    }
+    // all current offers become inert (destroyed)
+    for o in mgr.seats[seat_idx].offers.view_of() {
+        let _ = o
+    }
+    mgr.seats[seat_idx].offers = std.Vec.new()
+    mgr.seats[seat_idx].source_idx = source_idx
+    if source_idx < 0 {
+        return 0
+    }
+    let focused = mgr.seats[seat_idx].focused_client
+    if focused == 0 {
+        return 0
+    }
+    // seat_client_send_selection: mark source not accepted, new offer
+    let si = source_idx.to_u64()
+    mgr.sources[si].accepted = false
+    let offer_id = mgr.next_offer_id
+    mgr.next_offer_id = offer_id + 1
+    let offer = wlood.types.data_device.wlr_data_offer.create_offer(offer_id, mgr.sources[si], focused)
+    mgr.seats[seat_idx].offers.push(offer)
+    1
+}
+
+/// seat_handle_selection_source_destroy: clear + notify focus.
+pub fn on_source_destroyed(mut mgr: DataDeviceManager, seat_idx: u64, source_idx: i64) {
+    if mgr.seats[seat_idx].source_idx == source_idx {
+        mgr.seats[seat_idx].source_idx = -1
+        mgr.seats[seat_idx].offers = std.Vec.new()
+    }
+}
+
+test "data device: selection serial validation and lifecycle" {
+    let mgr = new_manager()
+    let seat = seat_index(mut mgr, 5)
+    set_focused_client(mut mgr, seat, 77)
+    let s1 = create_data_source(mut mgr)
+    assert request_set_selection(mgr, seat, s1.to_i64(), 10, true, false)
+    assert apply_selection(mut mgr, seat, s1.to_i64(), 10) == 1
+    assert mgr.seats[seat].offers.len() == 1
+    // superseded serial rejected (older by wrap distance)
+    assert !request_set_selection(mgr, seat, s1.to_i64(), 9, true, false)
+    // never-given serial rejected
+    assert !request_set_selection(mgr, seat, s1.to_i64(), 11, false, false)
+    // drag source rejected as selection
+    assert !request_set_selection(mgr, seat, s1.to_i64(), 11, true, true)
+    // newer serial accepted, old source destroyed
+    let s2 = create_data_source(mut mgr)
+    assert request_set_selection(mgr, seat, s2.to_i64(), 20, true, false)
+    assert apply_selection(mut mgr, seat, s2.to_i64(), 20) == 1
+    assert mgr.sources[s1].destroyed
+    on_source_destroyed(mut mgr, seat, s2.to_i64())
+    assert mgr.seats[seat].source_idx == -1 && mgr.seats[seat].offers.len() == 0
+}

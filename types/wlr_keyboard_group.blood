@@ -1,0 +1,254 @@
+/// Converted from wlroots `types/wlr_keyboard_group.c`:
+/// groups multiple wlr_keyboards into one virtual keyboard:
+/// key presses deduplicated by refcount across devices,
+/// modifiers/keymap/repeat-info synced from any device to
+/// the group (and group layout back to devices), enter/
+/// leave key lists emitted when the device set changes.
+/// Devices are owned Keyboard values moved into the group.
+namespace wlood.types.wlr_keyboard_group
+
+@derive(Copy)
+pub struct GroupKey {
+    pub keycode: u32,
+    pub count: i64,
+}
+
+pub struct KeyboardGroup {
+    pub keyboard: wlood.types.wlr_keyboard.Keyboard,
+    pub devices: Vec<wlood.types.wlr_keyboard.Keyboard>,
+    pub keys: Vec<GroupKey>,
+}
+
+pub fn create_group(id: u64) -> KeyboardGroup {
+    KeyboardGroup {
+        keyboard: wlood.types.wlr_keyboard.init_keyboard(id, "wlr_keyboard_group"),
+        devices: std.Vec.new(),
+        keys: std.Vec.new(),
+    }
+}
+
+/// process_key: returns true when the event is unique and
+/// should be forwarded to the group keyboard.
+pub fn process_key(mut g: KeyboardGroup, ev: wlood.types.wlr_keyboard.KeyEvent) -> bool {
+    let i = 0u64
+    while i < g.keys.len() {
+        if g.keys[i].keycode != ev.keycode {
+            i = i + 1
+            continue
+        }
+        let key = g.keys[i]
+        if ev.state == wlood.types.wlr_keyboard.KEY_STATE_PRESSED {
+            key.count = key.count + 1
+            g.keys[i] = key
+            return false
+        }
+        if ev.state == wlood.types.wlr_keyboard.KEY_STATE_RELEASED {
+            key.count = key.count - 1
+            if key.count > 0 {
+                g.keys[i] = key
+                return false
+            }
+            // remove entry
+            let kept: Vec<GroupKey> = std.Vec.new()
+            for k in g.keys.view_of() {
+                if k.keycode != ev.keycode {
+                    kept.push(k)
+                }
+            }
+            g.keys = kept
+            return true
+        }
+        return true
+    }
+    if ev.state == wlood.types.wlr_keyboard.KEY_STATE_PRESSED {
+        g.keys.push(GroupKey { keycode: ev.keycode, count: 1 })
+    }
+    true
+}
+
+/// handle_keyboard_key: forward unique keys to group keyboard.
+pub fn handle_key(mut g: KeyboardGroup, ev: wlood.types.wlr_keyboard.KeyEvent) -> (bool, wlood.types.wlr_keyboard.NotifyKeyResult) needs { wlood.util.xkb.Xkb } {
+    if process_key(mut g, ev) {
+        let r = wlood.types.wlr_keyboard.notify_key(mut g.keyboard, ev)
+        return (true, r)
+    }
+    (false, wlood.types.wlr_keyboard.NotifyKeyResult { modifiers_changed: false, leds: g.keyboard.leds })
+}
+
+/// handle_keyboard_modifiers: if any device differs from the
+/// source device's mods, sync that device; else sync group.
+pub fn handle_modifiers(mut g: KeyboardGroup, dev_idx: u64) -> bool needs { wlood.util.xkb.Xkb } {
+    let mods = g.devices[dev_idx].modifiers
+    let i = 0u64
+    while i < g.devices.len() {
+        let d = g.devices[i].modifiers
+        if mods.depressed != d.depressed || mods.latched != d.latched || mods.locked != d.locked || mods.group != d.group {
+            let _r = wlood.types.wlr_keyboard.notify_modifiers(mut g.devices[i], mods.depressed, mods.latched, mods.locked, mods.group)
+            return true
+        }
+        i = i + 1
+    }
+    let _r = wlood.types.wlr_keyboard.notify_modifiers(mut g.keyboard, mods.depressed, mods.latched, mods.locked, mods.group)
+    true
+}
+
+/// handle_keyboard_keymap: propagate source keymap to the
+/// first non-matching device, else to the group keyboard.
+pub fn handle_keymap(mut g: KeyboardGroup, dev_idx: u64) -> bool needs { wlood.util.xkb.Xkb, std.os.Libc, std.sys.FsSys, std.mem.Arena } fails { std.Malformed } {
+    if !wlood.types.wlr_keyboard.keymaps_match(g.keyboard, g.devices[dev_idx]) {
+        let src = g.devices[dev_idx].keymap_string.clone()
+        let i = 0u64
+        while i < g.devices.len() {
+            if !wlood.types.wlr_keyboard.keymaps_match(g.devices[dev_idx], g.devices[i]) {
+                return wlood.types.wlr_keyboard.set_keymap(mut g.devices[i], src.view_of())?
+            }
+            i = i + 1
+        }
+    }
+    let src = g.devices[dev_idx].keymap_string.clone()
+    wlood.types.wlr_keyboard.set_keymap(mut g.keyboard, src.view_of())?
+}
+
+/// handle_keyboard_repeat_info: sync to first differing
+/// device, else to the group keyboard.
+pub fn handle_repeat_info(mut g: KeyboardGroup, dev_idx: u64) -> bool {
+    let rate = g.devices[dev_idx].repeat_rate
+    let delay = g.devices[dev_idx].repeat_delay
+    let i = 0u64
+    while i < g.devices.len() {
+        if g.devices[i].repeat_rate != rate || g.devices[i].repeat_delay != delay {
+            return wlood.types.wlr_keyboard.set_repeat_info(mut g.devices[i], rate, delay)
+        }
+        i = i + 1
+    }
+    wlood.types.wlr_keyboard.set_repeat_info(mut g.keyboard, rate, delay)
+}
+
+/// refresh_state: replay device keycodes as press/release
+/// through process_key; returns unique keys (enter/leave list).
+pub fn refresh_state(mut g: KeyboardGroup, dev_idx: u64, pressed: bool) -> Vec<u32> needs { wlood.util.xkb.Xkb } {
+    let keys_out: Vec<u32> = std.Vec.new()
+    let codes = g.devices[dev_idx].keycodes.clone()
+    let state = if pressed { wlood.types.wlr_keyboard.KEY_STATE_PRESSED } else { wlood.types.wlr_keyboard.KEY_STATE_RELEASED }
+    for kc in codes.view_of() {
+        let ev = wlood.types.wlr_keyboard.KeyEvent { time_msec: 0, keycode: kc, update_state: true, state }
+        if process_key(mut g, ev) {
+            wlood.types.wlr_keyboard.key_update(mut g.keyboard, ev)
+            let _c = wlood.types.wlr_keyboard.modifier_update(mut g.keyboard)
+            let _l = wlood.types.wlr_keyboard.led_update(mut g.keyboard)
+            keys_out.push(kc)
+        }
+    }
+    keys_out
+}
+
+/// wlr_keyboard_group_add_keyboard. Returns (ok, enter_keys).
+pub fn add_keyboard(mut g: KeyboardGroup, move kb: wlood.types.wlr_keyboard.Keyboard) -> (bool, Vec<u32>) needs { wlood.util.xkb.Xkb, std.os.Libc } {
+    if kb.group_id != 0 {
+        return (false, std.Vec.new())
+    }
+    if kb.id == g.keyboard.id {
+        return (false, std.Vec.new())
+    }
+    if !wlood.types.wlr_keyboard.keymaps_match(g.keyboard, kb) {
+        return (false, std.Vec.new())
+    }
+    let gid = g.keyboard.id
+    kb.group_id = gid
+    // sync group layout into device if needed (group modifier)
+    let gkb_group = g.keyboard.modifiers.group
+    let kb_group = kb.modifiers.group
+    g.devices.push(kb)
+    let dev_idx = g.devices.len() - 1
+    if kb_group != gkb_group {
+        let m = g.devices[dev_idx].modifiers
+        let _r = wlood.types.wlr_keyboard.notify_modifiers(mut g.devices[dev_idx], m.depressed, m.latched, m.locked, gkb_group)
+    }
+    let (grate, gdelay) = (g.keyboard.repeat_rate, g.keyboard.repeat_delay)
+    if g.devices[dev_idx].repeat_rate != grate || g.devices[dev_idx].repeat_delay != gdelay {
+        let _c = wlood.types.wlr_keyboard.set_repeat_info(mut g.devices[dev_idx], grate, gdelay)
+    }
+    let enter_keys = refresh_state(mut g, dev_idx, true)
+    (true, enter_keys)
+}
+
+/// wlr_keyboard_group_remove_keyboard: returns (found,
+/// leave_keys, removed_keyboard).
+pub fn remove_keyboard(mut g: KeyboardGroup, kb_id: u64) -> (bool, Vec<u32>, wlood.types.wlr_keyboard.Keyboard) needs { wlood.util.xkb.Xkb } {
+    let empty_kb = wlood.types.wlr_keyboard.init_keyboard(0, "")
+    let idx = -1i64
+    let i = 0u64
+    while i < g.devices.len() {
+        if g.devices[i].id == kb_id {
+            idx = i.to_i64()
+            break
+        }
+        i = i + 1
+    }
+    if idx < 0 {
+        return (false, std.Vec.new(), empty_kb)
+    }
+    let di = idx.to_u64()
+    let leave_keys = refresh_state(mut g, di, false)
+    let removed = wlood.types.wlr_keyboard.clone_kb(g.devices[di])
+    g.devices[di].group_id = 0
+    let kept: Vec<wlood.types.wlr_keyboard.Keyboard> = std.Vec.new()
+    let j = 0u64
+    while j < g.devices.len() {
+        if j != di {
+            kept.push(wlood.types.wlr_keyboard.clone_kb(g.devices[j]))
+        }
+        j = j + 1
+    }
+    g.devices = kept
+    (true, leave_keys, removed)
+}
+
+/// wlr_keyboard_group_destroy: remove all devices (leave keys
+/// aggregated), clear keys, finish group keyboard (releases).
+pub fn destroy_group(mut g: KeyboardGroup) -> (Vec<u32>, Vec<wlood.types.wlr_keyboard.KeyEvent>) needs { wlood.util.xkb.Xkb, std.os.Libc } {
+    let leave_keys: Vec<u32> = std.Vec.new()
+    while g.devices.len() > 0 {
+        let (found, keys, _kb) = remove_keyboard(mut g, g.devices[0].id)
+        if !found {
+            break
+        }
+        for k in keys.view_of() {
+            leave_keys.push(k)
+        }
+    }
+    g.keys = std.Vec.new()
+    let releases = wlood.types.wlr_keyboard.finish(mut g.keyboard)
+    (leave_keys, releases)
+}
+
+test "keyboard group: add, dedupe keys, remove releases" {
+    provide { wlood.util.xkb.Xkb, std.os.Libc, std.sys.FsSys, std.mem.Arena } {
+        let g = create_group(100)
+        let (dok, good) = wlood.util.xkb.default_keymap_dump()?
+        assert dok
+        let kb1 = wlood.types.wlr_keyboard.init_keyboard(1, "kb1")
+        assert wlood.types.wlr_keyboard.set_keymap(mut kb1, good)?
+        let kb2 = wlood.types.wlr_keyboard.init_keyboard(2, "kb2")
+        assert wlood.types.wlr_keyboard.set_keymap(mut kb2, good)?
+        // group keyboard itself needs the same keymap first
+        assert wlood.types.wlr_keyboard.set_keymap(mut g.keyboard, good)?
+        let (ok1, _) = add_keyboard(mut g, move kb1)
+        assert ok1
+        let (ok2, _) = add_keyboard(mut g, move kb2)
+        assert ok2
+        // same keycode pressed on device 0: forwarded once
+        let (f1, _) = handle_key(mut g, wlood.types.wlr_keyboard.KeyEvent { time_msec: 1, keycode: 30, update_state: true, state: 1 })
+        assert f1
+        let (f2, _) = handle_key(mut g, wlood.types.wlr_keyboard.KeyEvent { time_msec: 2, keycode: 30, update_state: true, state: 1 })
+        assert !f2
+        // release once: still held by second press count
+        let (f3, _) = handle_key(mut g, wlood.types.wlr_keyboard.KeyEvent { time_msec: 3, keycode: 30, update_state: true, state: 0 })
+        assert !f3
+        let (f4, _) = handle_key(mut g, wlood.types.wlr_keyboard.KeyEvent { time_msec: 4, keycode: 30, update_state: true, state: 0 })
+        assert f4
+        let (found, leave, _kb) = remove_keyboard(mut g, 1)
+        assert found
+        let _ = leave
+    }
+}

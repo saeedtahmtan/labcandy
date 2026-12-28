@@ -1,0 +1,612 @@
+/// Converted from wlroots `types/seat/wlr_seat_pointer.c`:
+/// pointer focus (enter/leave), motion de-duplication at
+/// wl_fixed precision, button press tracking with grab
+/// serial, axis forwarding with value120 accumulation for
+/// pre-value120 clients, frame batching, and the default
+/// grab. Custom grabs (impl id != 0 in Seat.pointer_state)
+/// receive GrabDispatchPointer records instead of the default
+/// send-* behaviour, mirroring the grab vtable dispatch.
+///
+/// Adaptations: wl_pointer resources -> one SeatEvent record
+/// per logical send addressed to the focused client; set_cursor
+/// requests become RequestSetCursor records stored on the
+/// pointer state (the compositor validating the serial decides
+/// the cursor, as in C's request_set_cursor signal); surface
+/// hit-testing is `surface_at` over caller-owned compositor
+/// surfaces via `point_accepts_input`.
+namespace wlood.types.seat.wlr_seat_pointer
+
+pub const BUTTON_STATE_RELEASED: u32 = 0
+pub const BUTTON_STATE_PRESSED: u32 = 1
+
+pub const AXIS_VERTICAL: u32 = 0
+pub const AXIS_HORIZONTAL: u32 = 1
+
+pub const AXIS_SOURCE_WHEEL: u32 = 0
+pub const AXIS_SOURCE_FINGER: u32 = 1
+pub const AXIS_SOURCE_CONTINUOUS: u32 = 2
+
+pub const REL_DIR_NONE: u32 = 0
+pub const REL_DIR_AXIS: u32 = 1
+pub const REL_DIR_AXIS_MOTION: u32 = 2
+
+// wl_pointer protocol versions at which features appeared.
+pub const VERSION_FRAME: u32 = 5
+pub const VERSION_AXIS_SOURCE: u32 = 5
+pub const VERSION_AXIS_STOP: u32 = 5
+pub const VERSION_AXIS_DISCRETE: u32 = 5
+pub const VERSION_AXIS_VALUE120: u32 = 8
+pub const VERSION_AXIS_RELATIVE_DIRECTION: u32 = 7
+
+pub struct ButtonResult {
+    pub serial: u32,
+    pub events: Vec<wlood.types.seat.wlr_seat.SeatEvent>,
+}
+
+pub struct CursorRequest {
+    pub client_id: u64,
+    pub surface_id: u64,
+    pub serial: u32,
+    pub hotspot_x: i64,
+    pub hotspot_y: i64,
+}
+
+/// wl_fixed_from_double: 24.8 fixed point, truncation toward
+/// zero via the i64 conversion.
+pub fn wl_fixed(v: f64) -> i64 {
+    (v * 256.0).to_i64()
+}
+
+pub fn surface_has_focus(seat: wlood.types.seat.wlr_seat.Seat, surface_id: u64) -> bool {
+    surface_id != 0 && surface_id == seat.pointer_state.focused_surface_id
+}
+
+/// wlr_seat_pointer_warp: store surface-local coords silently.
+pub fn warp(mut seat: wlood.types.seat.wlr_seat.Seat, sx: f64, sy: f64) {
+    seat.pointer_state.sx = sx
+    seat.pointer_state.sy = sy
+}
+
+fn leave_event(seat: wlood.types.seat.wlr_seat.Seat) -> wlood.types.seat.wlr_seat.SeatEvent {
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.PointerLeave, seat.pointer_state.focused_client_id, seat.pointer_state.focused_surface_id, 0)
+    ev
+}
+
+/// seat_client_send_pointer_leave_raw (+ frame).
+fn send_leave_raw(mut seat: wlood.types.seat.wlr_seat.Seat, client_id: u64, surface_id: u64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let serial = wlood.types.seat.wlr_seat.next_serial(mut seat, client_id)
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.PointerLeave, client_id, surface_id, serial)
+    events.push(move ev)
+    let fr = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.PointerFrame, client_id, surface_id, serial)
+    events.push(move fr)
+    events
+}
+
+/// wlr_seat_pointer_enter: leave old, enter new (same-surface
+/// is a no-op), repoint focus, warp, emit focus_change.
+/// Surface 0 means NULL (clear). C also warps to (NaN, NaN)
+/// on clear; Blood stores the passed 0,0 and `clear_focus`
+/// is the documented entry point for that case.
+pub fn enter(mut seat: wlood.types.seat.wlr_seat.Seat, surface_id: u64, sx: f64, sy: f64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    if seat.pointer_state.focused_surface_id == surface_id {
+        return events
+    }
+    let old_surface = seat.pointer_state.focused_surface_id
+    let client_id = wlood.types.seat.wlr_seat.surface_client(seat, surface_id)
+    if seat.pointer_state.focused_client_id != 0 && seat.pointer_state.focused_surface_id != 0 {
+        let fc = seat.pointer_state.focused_client_id
+        let fs = seat.pointer_state.focused_surface_id
+        for e in send_leave_raw(mut seat, fc, fs) {
+            events.push(wlood.types.seat.wlr_seat.clone_event(e))
+        }
+    }
+    if client_id != 0 && surface_id != 0 {
+        let serial = wlood.types.seat.wlr_seat.next_serial(mut seat, client_id)
+        let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.PointerEnter, client_id, surface_id, serial)
+        ev.sx = sx
+        ev.sy = sy
+        events.push(move ev)
+        let fr = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.PointerFrame, client_id, surface_id, serial)
+        events.push(move fr)
+        seat.pointer_state.focused_client_id = client_id
+    } else {
+        seat.pointer_state.focused_client_id = 0
+    }
+    seat.pointer_state.focused_surface_id = surface_id
+    warp(mut seat, sx, sy)
+    let fc_ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.FocusChangePointer, seat.pointer_state.focused_client_id, surface_id, 0)
+    fc_ev.old_surface_id = old_surface
+    fc_ev.sx = sx
+    fc_ev.sy = sy
+    events.push(move fc_ev)
+    events
+}
+
+/// wlr_seat_pointer_clear_focus.
+pub fn clear_focus(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    enter(mut seat, 0, 0.0, 0.0)
+}
+
+/// wlr_seat_pointer_send_motion: suppressed when the wl_fixed
+/// position is unchanged; always warps.
+pub fn send_motion(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, sx: f64, sy: f64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let client_id = seat.pointer_state.focused_client_id
+    if client_id == 0 {
+        warp(mut seat, sx, sy)
+        return events
+    }
+    if wl_fixed(seat.pointer_state.sx) != wl_fixed(sx) || wl_fixed(seat.pointer_state.sy) != wl_fixed(sy) {
+        let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.PointerMotion, client_id, seat.pointer_state.focused_surface_id, 0)
+        ev.time_msec = time_msec
+        ev.sx = sx
+        ev.sy = sy
+        events.push(move ev)
+    }
+    warp(mut seat, sx, sy)
+    events
+}
+
+/// wlr_seat_pointer_send_button: returns the event serial.
+pub fn send_button(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, button: u32, state: u32) -> ButtonResult {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let client_id = seat.pointer_state.focused_client_id
+    if client_id == 0 {
+        return ButtonResult { serial: 0, events }
+    }
+    let serial = wlood.types.seat.wlr_seat.next_serial(mut seat, client_id)
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.PointerButton, client_id, seat.pointer_state.focused_surface_id, serial)
+    ev.time_msec = time_msec
+    ev.button = button
+    ev.state = state
+    events.push(move ev)
+    ButtonResult { serial, events }
+}
+
+fn should_reset(current: i32, last: i32) -> bool {
+    if last == 0 {
+        return true
+    }
+    (current < 0 && last > 0) || (current > 0 && last < 0)
+}
+
+/// wlr_seat_pointer_send_axis: axis-source caching, value120
+/// accumulation on the focused client, and per-version record
+/// shaping. One PointerAxis record is returned with discrete /
+/// low_res_discrete / low_res_value filled as C would send for
+/// the client's pointer version; a sub-step low-res accumulation
+/// for old clients yields no record (send suppressed).
+pub fn send_axis(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, orientation: u32, value: f64, value_discrete: i32, source: u32, rel_dir: u32) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let client_id = seat.pointer_state.focused_client_id
+    if client_id == 0 {
+        return events
+    }
+    let send_source = false
+    if seat.pointer_state.sent_axis_source {
+        if seat.pointer_state.cached_axis_source != source {
+            // C asserts equality; Blood keeps the first source
+            // of the frame (documented adaptation).
+            send_source = false
+        }
+    } else {
+        seat.pointer_state.sent_axis_source = true
+        seat.pointer_state.cached_axis_source = source
+        send_source = true
+    }
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, client_id)
+    let version: u32 = 1
+    let low_res_discrete: i32 = 0
+    let low_res_value: f64 = 0.0
+    if idx >= 0 {
+        let cidx = idx.to_u64()
+        version = seat.clients[cidx].pointer_version
+        if value_discrete != 0 {
+            let oi = orientation.to_u64()
+            if should_reset(value_discrete, seat.clients[cidx].last_discrete[oi]) {
+                seat.clients[cidx].acc_discrete[oi] = 0
+                seat.clients[cidx].acc_axis[oi] = 0.0
+            }
+            seat.clients[cidx].acc_discrete[oi] = seat.clients[cidx].acc_discrete[oi] + value_discrete
+            seat.clients[cidx].last_discrete[oi] = value_discrete
+            seat.clients[cidx].acc_axis[oi] = seat.clients[cidx].acc_axis[oi] + value
+            low_res_discrete = seat.clients[cidx].acc_discrete[oi] / wlood.types.seat.wlr_seat.AXIS_DISCRETE_STEP
+            if low_res_discrete == 0 {
+                low_res_value = 0.0
+            } else {
+                seat.clients[cidx].acc_discrete[oi] = seat.clients[cidx].acc_discrete[oi] - low_res_discrete * wlood.types.seat.wlr_seat.AXIS_DISCRETE_STEP
+                low_res_value = seat.clients[cidx].acc_axis[oi]
+                seat.clients[cidx].acc_axis[oi] = 0.0
+            }
+        }
+    }
+    if version < VERSION_AXIS_VALUE120 && value_discrete != 0 && low_res_discrete == 0 {
+        // Not enough accumulated for one low-res click; C sends
+        // nothing to a pre-value120 client.
+        return events
+    }
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.PointerAxis, client_id, seat.pointer_state.focused_surface_id, 0)
+    ev.time_msec = time_msec
+    ev.orientation = orientation
+    ev.value = value
+    ev.discrete = value_discrete
+    ev.low_res_discrete = low_res_discrete
+    ev.low_res_value = low_res_value
+    ev.source = if send_source { source } else { 4294967295u32 }
+    ev.rel_dir = rel_dir
+    ev.state = if value == 0.0 && version >= VERSION_AXIS_STOP { 1 } else { 0 }
+    events.push(move ev)
+    events
+}
+
+/// wlr_seat_pointer_send_frame: ends an axis-source group.
+pub fn send_frame(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let client_id = seat.pointer_state.focused_client_id
+    if client_id == 0 {
+        return events
+    }
+    seat.pointer_state.sent_axis_source = false
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.PointerFrame, client_id, seat.pointer_state.focused_surface_id, 0)
+    events.push(move ev)
+    events
+}
+
+/// wlr_seat_pointer_start_grab.
+pub fn start_grab(mut seat: wlood.types.seat.wlr_seat.Seat, grab_impl: u64, grab_data: u64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    seat.pointer_state.grab_impl = grab_impl
+    seat.pointer_state.grab_data = grab_data
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabBeginPointer, 0, 0, 0)
+    ev.grab_impl = grab_impl
+    events.push(move ev)
+    events
+}
+
+/// wlr_seat_pointer_end_grab: reverts to the default grab and
+/// emits grab_end (+ cancel dispatch for the custom grab).
+pub fn end_grab(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    if seat.pointer_state.grab_impl == 0 {
+        return events
+    }
+    let old = seat.pointer_state.grab_impl
+    seat.pointer_state.grab_impl = 0
+    seat.pointer_state.grab_data = 0
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabEndPointer, 0, 0, 0)
+    ev.grab_impl = old
+    events.push(move ev)
+    let cancel = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabDispatchPointer, 0, 0, 0)
+    cancel.grab_impl = old
+    cancel.state = 255
+    events.push(move cancel)
+    events
+}
+
+pub fn has_grab(seat: wlood.types.seat.wlr_seat.Seat) -> bool {
+    seat.pointer_state.grab_impl != 0
+}
+
+fn reset_buttons(mut seat: wlood.types.seat.wlr_seat.Seat) {
+    seat.pointer_state.buttons = std.Vec.new()
+}
+
+fn grab_dispatch(seat: wlood.types.seat.wlr_seat.Seat, sx: f64, sy: f64, time_msec: u32, button: u32, state: u32) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabDispatchPointer, seat.pointer_state.focused_client_id, seat.pointer_state.focused_surface_id, 0)
+    ev.grab_impl = seat.pointer_state.grab_impl
+    ev.sx = sx
+    ev.sy = sy
+    ev.time_msec = time_msec
+    ev.button = button
+    ev.state = state
+    events.push(move ev)
+    events
+}
+
+/// wlr_seat_pointer_notify_enter (grab-aware).
+pub fn notify_enter(mut seat: wlood.types.seat.wlr_seat.Seat, surface_id: u64, sx: f64, sy: f64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let before = seat.pointer_state.focused_surface_id
+    let events = if seat.pointer_state.grab_impl == 0 {
+        enter(mut seat, surface_id, sx, sy)
+    } else {
+        grab_dispatch(seat, sx, sy, 0, 0, 0)
+    }
+    if before != seat.pointer_state.focused_surface_id {
+        reset_buttons(mut seat)
+    }
+    events
+}
+
+/// wlr_seat_pointer_notify_clear_focus (grab-aware).
+pub fn notify_clear_focus(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let before = seat.pointer_state.focused_surface_id
+    let events = if seat.pointer_state.grab_impl == 0 {
+        clear_focus(mut seat)
+    } else {
+        grab_dispatch(seat, 0.0, 0.0, 0, 0, 0)
+    }
+    if before != seat.pointer_state.focused_surface_id {
+        reset_buttons(mut seat)
+    }
+    events
+}
+
+/// wlr_seat_pointer_notify_motion (grab-aware).
+pub fn notify_motion(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, sx: f64, sy: f64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    if seat.pointer_state.grab_impl == 0 {
+        send_motion(mut seat, time_msec, sx, sy)
+    } else {
+        grab_dispatch(seat, sx, sy, time_msec, 0, 0)
+    }
+}
+
+/// wlr_seat_pointer_notify_button (grab-aware): pressed-button
+/// multiset (cap POINTER_BUTTONS_CAP), duplicate presses only
+/// bump the count, grab_button/grab_time from the first press,
+/// grab_serial latched when exactly one button is down.
+pub fn notify_button(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, button: u32, state: u32) -> ButtonResult {
+    let empty: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    if state == BUTTON_STATE_PRESSED {
+        if seat.pointer_state.buttons.len() == 0 {
+            seat.pointer_state.grab_button = button
+            seat.pointer_state.grab_time = time_msec
+        }
+        let i = 0u64
+        while i < seat.pointer_state.buttons.len() {
+            if seat.pointer_state.buttons[i].button == button {
+                let n = seat.pointer_state.buttons[i].n_pressed + 1u32
+                seat.pointer_state.buttons[i] = wlood.types.seat.wlr_seat.PointerButton { button, n_pressed: n }
+                return ButtonResult { serial: 0, events: empty }
+            }
+            i = i + 1
+        }
+        if seat.pointer_state.buttons.len() >= wlood.types.seat.wlr_seat.POINTER_BUTTONS_CAP {
+            return ButtonResult { serial: 0, events: empty }
+        }
+        seat.pointer_state.buttons.push(wlood.types.seat.wlr_seat.PointerButton { button, n_pressed: 1 })
+    } else {
+        let found = false
+        let i = 0u64
+        while i < seat.pointer_state.buttons.len() {
+            if seat.pointer_state.buttons[i].button == button {
+                let n = seat.pointer_state.buttons[i].n_pressed
+                if n > 1u32 {
+                    seat.pointer_state.buttons[i] = wlood.types.seat.wlr_seat.PointerButton { button, n_pressed: n - 1u32 }
+                    return ButtonResult { serial: 0, events: empty }
+                }
+                // swap-with-last removal, as in C.
+                let last = seat.pointer_state.buttons.len() - 1
+                let tail = seat.pointer_state.buttons[last]
+                seat.pointer_state.buttons[i] = tail
+                let kept: Vec<wlood.types.seat.wlr_seat.PointerButton> = seat.pointer_state.buttons.slice(0, last)
+                seat.pointer_state.buttons = kept
+                found = true
+            }
+            i = i + 1
+        }
+        if !found {
+            return ButtonResult { serial: 0, events: empty }
+        }
+    }
+    let result = if seat.pointer_state.grab_impl == 0 {
+        send_button(mut seat, time_msec, button, state)
+    } else {
+        ButtonResult { serial: 0, events: grab_dispatch(seat, 0.0, 0.0, time_msec, button, state) }
+    }
+    if result.serial != 0 && seat.pointer_state.buttons.len() == 1u64 && state == BUTTON_STATE_PRESSED {
+        seat.pointer_state.grab_serial = result.serial
+    }
+    result
+}
+
+/// wlr_seat_pointer_notify_axis (grab-aware).
+pub fn notify_axis(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, orientation: u32, value: f64, value_discrete: i32, source: u32, rel_dir: u32) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    if seat.pointer_state.grab_impl == 0 {
+        send_axis(mut seat, time_msec, orientation, value, value_discrete, source, rel_dir)
+    } else {
+        let out: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+        let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabDispatchPointer, seat.pointer_state.focused_client_id, seat.pointer_state.focused_surface_id, 0)
+        ev.grab_impl = seat.pointer_state.grab_impl
+        ev.time_msec = time_msec
+        ev.orientation = orientation
+        ev.value = value
+        ev.discrete = value_discrete
+        ev.source = source
+        ev.rel_dir = rel_dir
+        out.push(move ev)
+        out
+    }
+}
+
+/// wlr_seat_pointer_notify_frame (grab-aware).
+pub fn notify_frame(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    if seat.pointer_state.grab_impl == 0 {
+        send_frame(mut seat)
+    } else {
+        grab_dispatch(seat, 0.0, 0.0, 0, 0, 0)
+    }
+}
+
+/// wlr_seat_validate_pointer_grab_serial.
+pub fn validate_grab_serial(seat: wlood.types.seat.wlr_seat.Seat, origin_surface_id: u64, serial: u32) -> bool {
+    if seat.pointer_state.buttons.len() != 1u64 || seat.pointer_state.grab_serial != serial {
+        return false
+    }
+    if origin_surface_id != 0 && seat.pointer_state.focused_surface_id != origin_surface_id {
+        return false
+    }
+    true
+}
+
+/// pointer_handle_set_cursor: records the request on the
+/// pointer state and returns it for the compositor. Surface 0
+/// means "default cursor" (NULL surface_resource in C). The
+/// cursor-surface role/commit side effects of C are the
+/// compositor's (surface role assignment), noted here.
+pub fn set_cursor(mut seat: wlood.types.seat.wlr_seat.Seat, client_id: u64, serial: u32, surface_id: u64, hotspot_x: i64, hotspot_y: i64) -> CursorRequest {
+    seat.pointer_state.cursor_surface_id = surface_id
+    seat.pointer_state.cursor_hotspot_x = hotspot_x
+    seat.pointer_state.cursor_hotspot_y = hotspot_y
+    seat.pointer_state.cursor_serial = serial
+    seat.pointer_state.has_cursor_request = true
+    CursorRequest { client_id, surface_id, serial, hotspot_x, hotspot_y }
+}
+
+pub fn cursor_request_event(req: CursorRequest) -> wlood.types.seat.wlr_seat.SeatEvent {
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.RequestSetCursor, req.client_id, req.surface_id, req.serial)
+    ev.hotspot_x = req.hotspot_x
+    ev.hotspot_y = req.hotspot_y
+    ev
+}
+
+/// seat_client_create_pointer: count the resource, remember
+/// its version; if the pointer capability is currently absent
+/// the resource is made inert (destroyed) as in C. If this
+/// client holds pointer focus, the new resource gets an enter
+/// (+frame) replayed.
+pub fn create_pointer(mut seat: wlood.types.seat.wlr_seat.Seat, client_id: u64, version: u32) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, client_id)
+    if idx < 0 {
+        return events
+    }
+    let cidx = idx.to_u64()
+    seat.clients[cidx].n_pointers = seat.clients[cidx].n_pointers + 1
+    seat.clients[cidx].pointer_version = version
+    if (seat.capabilities & wlood.types.seat.wlr_seat.CAP_POINTER) == 0 {
+        seat.clients[cidx].n_pointers = seat.clients[cidx].n_pointers - 1
+        return events
+    }
+    if seat.pointer_state.focused_client_id == client_id && seat.pointer_state.focused_surface_id != 0 {
+        let serial = wlood.types.seat.wlr_seat.next_serial(mut seat, client_id)
+        let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.PointerEnter, client_id, seat.pointer_state.focused_surface_id, serial)
+        ev.sx = seat.pointer_state.sx
+        ev.sy = seat.pointer_state.sy
+        events.push(move ev)
+        let fr = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.PointerFrame, client_id, seat.pointer_state.focused_surface_id, serial)
+        events.push(move fr)
+    }
+    events
+}
+
+/// seat_client_destroy_pointer.
+pub fn destroy_pointer(mut seat: wlood.types.seat.wlr_seat.Seat, client_id: u64) {
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, client_id)
+    if idx >= 0 {
+        let cidx = idx.to_u64()
+        if seat.clients[cidx].n_pointers > 0 {
+            seat.clients[cidx].n_pointers = seat.clients[cidx].n_pointers - 1
+        }
+    }
+}
+
+/// Topmost surface accepting input at (sx, sy) in surface-local
+/// terms is `point_accepts_input` with local coords; callers
+/// pass surfaces already positioned by subtracting their
+/// origin. Returns the surface id, 0 if none.
+pub fn surface_at(surfaces: Vec<wlood.types.wlr_compositor.Surface>, sx: f64, sy: f64) -> u64 {
+    let i = surfaces.len()
+    while i > 0 {
+        let idx = i - 1
+        if wlood.types.wlr_compositor.point_accepts_input(surfaces[idx], sx, sy) {
+            return surfaces[idx].id
+        }
+        i = idx
+    }
+    0
+}
+
+test "pointer: focus enter/leave, motion dedup, buttons + grab serial" {
+    let seat = wlood.types.seat.wlr_seat.create_seat(1, "seat0")
+    wlood.types.seat.wlr_seat.set_capabilities(mut seat, wlood.types.seat.wlr_seat.CAP_POINTER)
+    wlood.types.seat.wlr_seat.bind_client(mut seat, 100)
+    wlood.types.seat.wlr_seat.register_surface(mut seat, 42, 100)
+    wlood.types.seat.wlr_seat.register_surface(mut seat, 43, 100)
+    let evs = create_pointer(mut seat, 100, 8)
+    assert evs.len() == 0
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, 100)
+    assert seat.clients[idx.to_u64()].n_pointers == 1
+    let evs = notify_enter(mut seat, 42, 10.0, 20.0)
+    assert evs.len() == 3
+    assert evs[0].kind == wlood.types.seat.wlr_seat.EventKind.PointerEnter && evs[0].surface_id == 42
+    assert surface_has_focus(seat, 42)
+    // same-surface enter is a no-op.
+    let evs = notify_enter(mut seat, 42, 11.0, 20.0)
+    assert evs.len() == 0
+    // sub-wl_fixed motion is suppressed, real motion sends.
+    let evs = notify_motion(mut seat, 5, 10.001, 20.0)
+    assert evs.len() == 0
+    let evs = notify_motion(mut seat, 6, 12.5, 20.0)
+    assert evs.len() == 1 && evs[0].sx == 12.5
+    // button press latches grab serial; duplicate press is silent.
+    let r = notify_button(mut seat, 10, 0x110, BUTTON_STATE_PRESSED)
+    assert r.serial != 0 && r.events.len() == 1
+    let serial = r.serial
+    assert seat.pointer_state.grab_serial == serial
+    let r2 = notify_button(mut seat, 11, 0x110, BUTTON_STATE_PRESSED)
+    assert r2.serial == 0
+    assert validate_grab_serial(seat, 42, serial)
+    assert !validate_grab_serial(seat, 43, serial)
+    let r3 = notify_button(mut seat, 12, 0x110, BUTTON_STATE_RELEASED)
+    assert r3.serial == 0
+    let r4 = notify_button(mut seat, 13, 0x110, BUTTON_STATE_RELEASED)
+    assert r4.serial != 0 && r4.events.len() == 1
+    // switching focus resets held buttons.
+    let _r = notify_button(mut seat, 14, 0x110, BUTTON_STATE_PRESSED)
+    assert seat.pointer_state.buttons.len() == 1
+    let evs = notify_enter(mut seat, 43, 1.0, 1.0)
+    assert evs.len() == 5
+    assert seat.pointer_state.buttons.len() == 0
+    let evs = notify_clear_focus(mut seat)
+    assert evs.len() == 3
+    assert !surface_has_focus(seat, 43)
+}
+
+test "pointer: value120 accumulation, axis source, custom grab" {
+    let seat = wlood.types.seat.wlr_seat.create_seat(1, "seat0")
+    wlood.types.seat.wlr_seat.set_capabilities(mut seat, wlood.types.seat.wlr_seat.CAP_POINTER)
+    wlood.types.seat.wlr_seat.bind_client(mut seat, 100)
+    wlood.types.seat.wlr_seat.register_surface(mut seat, 42, 100)
+    let _e = create_pointer(mut seat, 100, 5)
+    let _e = notify_enter(mut seat, 42, 0.0, 0.0)
+    // one discrete step of 10 (of 120): old client gets nothing.
+    let evs = notify_axis(mut seat, 1, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    assert evs.len() == 0
+    assert evs.len() == 0 && seat.pointer_state.sent_axis_source
+    // accumulate to a full click: low-res event with source once.
+    let _e = notify_axis(mut seat, 2, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let _e = notify_axis(mut seat, 3, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let _e = notify_axis(mut seat, 4, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let _e = notify_axis(mut seat, 5, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let _e = notify_axis(mut seat, 6, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let _e = notify_axis(mut seat, 7, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let _e = notify_axis(mut seat, 8, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let _e = notify_axis(mut seat, 9, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let _e = notify_axis(mut seat, 10, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let _e = notify_axis(mut seat, 11, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let evs = notify_axis(mut seat, 12, AXIS_VERTICAL, 10.0, 10, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    assert evs.len() == 1 && evs[0].low_res_discrete == 1 && evs[0].low_res_value == 120.0
+    let evs = send_frame(mut seat)
+    assert evs.len() == 1 && !seat.pointer_state.sent_axis_source
+    // direction change resets the accumulator.
+    let _e = notify_axis(mut seat, 12, AXIS_VERTICAL, 5.0, 5, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let _e = notify_axis(mut seat, 13, AXIS_VERTICAL, -5.0, -5, AXIS_SOURCE_WHEEL, REL_DIR_AXIS)
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, 100)
+    assert seat.clients[idx.to_u64()].last_discrete[0] == -5
+    // custom grab intercepts dispatch, end_grab emits cancel.
+    let evs = start_grab(mut seat, 77, 0)
+    assert evs.len() == 1 && has_grab(seat)
+    let evs = notify_motion(mut seat, 20, 3.0, 4.0)
+    assert evs.len() == 1 && evs[0].kind == wlood.types.seat.wlr_seat.EventKind.GrabDispatchPointer && evs[0].grab_impl == 77
+    let evs = end_grab(mut seat)
+    assert evs.len() == 2 && !has_grab(seat)
+    assert end_grab(mut seat).len() == 0
+    // cursor request recorded.
+    let req = set_cursor(mut seat, 100, 42, 9, 2, 3)
+    assert req.surface_id == 9 && seat.pointer_state.cursor_serial == 42
+    let ev = cursor_request_event(req)
+    assert ev.kind == wlood.types.seat.wlr_seat.EventKind.RequestSetCursor && ev.hotspot_x == 2
+}

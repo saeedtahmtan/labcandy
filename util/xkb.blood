@@ -1,0 +1,60 @@
+/// libxkbcommon bindings (native/xkb.c shim over dlopen).
+/// Handles travel as u64 (0 = null).
+namespace wlood.util.xkb
+
+pub const XKB_KEYMAP_FORMAT_TEXT_V1: i32 = 1
+pub const XKB_KEY_UP: i32 = 0
+pub const XKB_KEY_DOWN: i32 = 1
+pub const XKB_STATE_MODS_DEPRESSED: i32 = 1 << 0
+pub const XKB_STATE_MODS_LATCHED: i32 = 1 << 1
+pub const XKB_STATE_MODS_LOCKED: i32 = 1 << 2
+pub const XKB_STATE_LAYOUT_EFFECTIVE: i32 = 1 << 5
+pub const XKB_MOD_INVALID: u32 = 4294967295
+
+/// Dump a compiled-from-rules keymap (evdev/us) as text bytes,
+/// for tests and as a default keymap source. (false, empty) on failure.
+pub fn default_keymap_dump() -> (bool, Vec<u8>) needs { Xkb, std.mem.Arena } fails { std.Malformed } {
+    let ctx = Xkb.context_new()
+    if ctx == 0 {
+        return (false, std.Vec.new())
+    }
+    let km = Xkb.keymap_new_from_names(ctx, std.ffi.CStr.from_str("evdev")?, std.ffi.CStr.from_str("pc105")?, std.ffi.CStr.from_str("us")?, std.ffi.CStr.from_str("")?, std.ffi.CStr.from_str("")?)
+    Xkb.context_unref(ctx)
+    if km == 0 {
+        return (false, std.Vec.new())
+    }
+    let buf = std.buf.filled(1048576, 0u8)
+    let n = Xkb.keymap_get_as_string(km, mut std.buf.view_of_mut(mut buf))
+    Xkb.keymap_unref(km)
+    if n < 0 {
+        return (false, std.Vec.new())
+    }
+    let out: Vec<u8> = std.Vec.new()
+    let bv = std.buf.view_of(buf)
+    let i = 0u64
+    while i < n.to_u64() {
+        std.Vec.push_byte(mut out, bv[i])
+        i = i + 1
+    }
+    (true, out)
+}
+
+shareable extern service Xkb {
+    fn context_new() -> u64 = "wlood_xkb_context_new"
+    fn context_unref(ctx: u64) = "wlood_xkb_context_unref"
+    fn keymap_new_from_string(ctx: u64, str: [u8], format: i32, flags: i32) -> u64 = "wlood_xkb_keymap_new_from_string"
+    fn state_new(keymap: u64) -> u64 = "wlood_xkb_state_new"
+    fn keymap_unref(keymap: u64) = "wlood_xkb_keymap_unref"
+    fn state_unref(state: u64) = "wlood_xkb_state_unref"
+    fn state_update_key(state: u64, xkb_keycode: u32, dir: i32) -> i32 = "wlood_xkb_state_update_key"
+    fn state_key_get_syms(state: u64, xkb_keycode: u32, mut out: [u32]) -> i32 = "wlood_xkb_state_key_get_syms"
+    fn state_serialize_mods(state: u64, typ: i32) -> u32 = "wlood_xkb_state_serialize_mods"
+    fn state_serialize_layout(state: u64, typ: i32) -> u32 = "wlood_xkb_state_serialize_layout"
+    fn state_update_mask(state: u64, depressed: u32, latched: u32, locked: u32, depressed_layout: u32, latched_layout: u32, locked_layout: u32, group: u32) = "wlood_xkb_state_update_mask"
+    fn state_led_index_is_active(state: u64, idx: u32) -> i32 = "wlood_xkb_state_led_index_is_active"
+    fn map_led_get_index(keymap: u64, name: std.ffi.CStr) -> u32 = "wlood_xkb_map_led_get_index"
+    fn map_mod_get_index(keymap: u64, name: std.ffi.CStr) -> u32 = "wlood_xkb_map_mod_get_index"
+    fn keymap_get_as_string(keymap: u64, mut out: [u8]) -> i64 = "wlood_xkb_keymap_get_as_string"
+    fn keysym_from_name(name: std.ffi.CStr) -> u32 = "wlood_xkb_keysym_from_name"
+    fn keymap_new_from_names(ctx: u64, rules: std.ffi.CStr, model: std.ffi.CStr, layout: std.ffi.CStr, variant: std.ffi.CStr, options: std.ffi.CStr) -> u64 = "wlood_xkb_keymap_new_from_names"
+}

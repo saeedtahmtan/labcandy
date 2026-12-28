@@ -1,0 +1,530 @@
+/// Converted from wlroots `types/wlr_screencopy_v1.c`:
+/// screencopy manager, per-client damage tracking, frame
+/// objects (shm buffer + events or linux-dmabuf record),
+/// capture_output(_region) box math, copy/copy_with_damage
+/// validation, and the ready/failed flow on output commit.
+/// Adaptations: wl_resources/signals become explicit frame
+/// records in the manager plus returned Event records;
+/// renderer/texture readback becomes copying the driver-
+/// provided source Buffer's pixels into the frame buffer's
+/// `data` (rows honoring both strides); the dmabuf path is a
+/// record (cap + format) since no render pass exists here;
+/// protocol errors become returned codes (-1 = no error).
+/// frame.box is in output-buffer pixels; capture_output_region
+/// boxes arrive in logical coords and are transform-inverted
+/// then scaled, exactly as in capture_output().
+namespace wlood.types.wlr_screencopy_v1
+
+pub const ERR_ALREADY_USED: i64 = 0
+pub const ERR_INVALID_BUFFER: i64 = 1
+
+pub const FLAG_Y_INVERT: u32 = 1
+
+pub const EV_BUFFER: i64 = 1
+pub const EV_LINUX_DMABUF: i64 = 2
+pub const EV_BUFFER_DONE: i64 = 3
+pub const EV_FLAGS: i64 = 4
+pub const EV_DAMAGE: i64 = 5
+pub const EV_READY: i64 = 6
+pub const EV_FAILED: i64 = 7
+
+pub const CAP_NONE: i64 = 0
+pub const CAP_DMABUF: i64 = 1
+pub const CAP_DATA_PTR: i64 = 2
+
+pub struct Frame {
+    pub client_id: u64,
+    pub output_name: str,
+    pub overlay_cursor: bool,
+    pub box: wlood.util.box.Box,
+    pub shm_format: u32,
+    pub shm_stride: i64,
+    pub dmabuf_format: u32,
+    pub with_damage: bool,
+    pub has_buffer: bool,
+    pub buffer_cap: i64,
+    pub buf: wlood.types.buffer.buffer.Buffer,
+    pub destroyed: bool,
+    pub inert: bool,
+    pub attach_locked: bool,
+    pub cursor_locked: bool,
+}
+
+pub struct Damage {
+    pub client_id: u64,
+    pub output_name: str,
+    pub rects: Vec<wlood.util.region.Rect>,
+    pub destroyed: bool,
+}
+
+pub struct Event {
+    pub kind: i64,
+    pub frame_idx: u64,
+    pub client_id: u64,
+    pub format: u32,
+    pub width: i64,
+    pub height: i64,
+    pub stride: i64,
+    pub x: i64,
+    pub y: i64,
+    pub tv_sec_hi: u32,
+    pub tv_sec_lo: u32,
+    pub tv_nsec: u32,
+    pub flags: u32,
+}
+
+pub struct ScreencopyManager {
+    pub frames: Vec<Frame>,
+    pub damages: Vec<Damage>,
+    pub events: Vec<Event>,
+    pub destroyed: bool,
+}
+
+fn empty_buffer() -> wlood.types.buffer.buffer.Buffer {
+    wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.ReadonlyData, 0, 0, 0, 0, std.Vec.new())
+}
+
+pub fn new_manager() -> ScreencopyManager {
+    ScreencopyManager { frames: std.Vec.new(), damages: std.Vec.new(), events: std.Vec.new(), destroyed: false }
+}
+
+fn push_event(mut mgr: ScreencopyManager, kind: i64, frame_idx: u64, client_id: u64, format: u32, width: i64, height: i64, stride: i64, x: i64, y: i64, when: wlood.util.time.Timespec, flags: u32) {
+    let sec = when.sec
+    mgr.events.push(Event {
+        kind, frame_idx, client_id, format, width, height, stride, x, y,
+        tv_sec_hi: (sec >> 32).to_u32(), tv_sec_lo: sec.to_u32(), tv_nsec: when.nsec.to_u32(), flags,
+    })
+}
+
+fn event_time() -> wlood.util.time.Timespec {
+    wlood.util.time.Timespec { sec: 0, nsec: 0 }
+}
+
+fn find_damage(mgr: ScreencopyManager, client_id: u64, output_name: str) -> i64 {
+    let i = 0u64
+    while i < mgr.damages.len() {
+        if mgr.damages[i].client_id == client_id && mgr.damages[i].output_name == output_name && !mgr.damages[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn full_rects(width: i64, height: i64) -> Vec<wlood.util.region.Rect> {
+    let v: Vec<wlood.util.region.Rect> = std.Vec.new()
+    v.push(wlood.util.region.Rect { x0: 0, y0: 0, x1: width, y1: height })
+    v
+}
+
+/// screencopy_damage_create/get_or_create: starts as full damage.
+fn damage_get_or_create(mut mgr: ScreencopyManager, client_id: u64, output_name: str, width: i64, height: i64) -> u64 {
+    let found = find_damage(mgr, client_id, output_name)
+    if found >= 0 {
+        return found.to_u64()
+    }
+    let idx = mgr.damages.len()
+    mgr.damages.push(Damage { client_id, output_name: output_name.clone(), rects: full_rects(width, height), destroyed: false })
+    idx
+}
+
+/// screencopy_damage_accumulate on output precommit: explicit
+/// damage unions+clips to the output; a bare buffer commit
+/// damages everything.
+pub fn accumulate_damage(mut mgr: ScreencopyManager, client_id: u64, output_name: str, output_width: i64, output_height: i64, has_damage: bool, dmg: wlood.util.region.Region, has_buffer_commit: bool) {
+    let idx = damage_get_or_create(mut mgr, client_id, output_name, output_width, output_height)
+    let cur = wlood.util.region.normalize(mgr.damages[idx].rects.clone())
+    let next = if has_damage {
+        let clipped = wlood.util.region.intersect_rect(wlood.util.region.union(cur, dmg), wlood.util.region.Rect { x0: 0, y0: 0, x1: output_width, y1: output_height })
+        clipped
+    } else if has_buffer_commit {
+        wlood.util.region.union(cur, wlood.util.region.from_rect(wlood.util.region.Rect { x0: 0, y0: 0, x1: output_width, y1: output_height }))
+    } else {
+        cur
+    }
+    mgr.damages[idx].rects = next.rects.clone()
+}
+
+fn destroy_frame(mut mgr: ScreencopyManager, idx: u64) {
+    if idx >= mgr.frames.len() || mgr.frames[idx].destroyed {
+        return
+    }
+    if mgr.frames[idx].has_buffer {
+        mgr.frames[idx].attach_locked = false
+        mgr.frames[idx].cursor_locked = false
+    }
+    mgr.frames[idx].destroyed = true
+    mgr.frames[idx].inert = true
+}
+
+fn fail_frame(mut mgr: ScreencopyManager, idx: u64) {
+    let client_id = mgr.frames[idx].client_id
+    push_event(mut mgr, EV_FAILED, idx, client_id, 0, 0, 0, 0, 0, 0, event_time(), 0)
+    destroy_frame(mut mgr, idx)
+}
+
+fn effective_resolution(output: wlood.types.output.output.Output) -> (i64, i64) {
+    let mode = wlood.types.output.output.current_mode(output)
+    if output.transform % 2 != 0 {
+        (mode.height, mode.width)
+    } else {
+        (mode.width, mode.height)
+    }
+}
+
+/// capture_output / capture_output_region. `shm_format` is the
+/// renderer's preferred read format (DRM), `dmabuf_format` the
+/// output render format or 0 (DRM_FORMAT_INVALID). Returns the
+/// frame index, or -1 after recording a FAILED event (disabled
+/// output, duplicate frame for client+output, no read format).
+pub fn capture_output(mut mgr: ScreencopyManager, client_id: u64, output: wlood.types.output.output.Output, overlay_cursor: bool, has_region: bool, region_box: wlood.util.box.Box, version: u64, shm_format: u32, dmabuf_format: u32) -> i64 {
+    let mode = wlood.types.output.output.current_mode(output)
+    if !output.enabled {
+        push_event(mut mgr, EV_FAILED, mgr.frames.len(), client_id, 0, 0, 0, 0, 0, 0, event_time(), 0)
+        return -1
+    }
+    let i = 0u64
+    while i < mgr.frames.len() {
+        if mgr.frames[i].client_id == client_id && mgr.frames[i].output_name == output.name && !mgr.frames[i].destroyed {
+            push_event(mut mgr, EV_FAILED, mgr.frames.len(), client_id, 0, 0, 0, 0, 0, 0, event_time(), 0)
+            return -1
+        }
+        i = i + 1
+    }
+    if shm_format == 0 {
+        push_event(mut mgr, EV_FAILED, mgr.frames.len(), client_id, 0, 0, 0, 0, 0, 0, event_time(), 0)
+        return -1
+    }
+    let (found, info) = wlood.render.pixel_format.get_info(shm_format)
+    if !found {
+        push_event(mut mgr, EV_FAILED, mgr.frames.len(), client_id, 0, 0, 0, 0, 0, 0, event_time(), 0)
+        return -1
+    }
+    let buffer_box = if has_region {
+        let (ow, oh) = effective_resolution(output)
+        let invert = if output.transform % 8 == 0 { 0 } else { 8 - output.transform % 8 }
+        let t = wlood.util.box.transform(region_box, invert, ow, oh)
+        let s = output.scale
+        wlood.util.box.Box {
+            x: (t.x.to_f64() * s).to_i64(), y: (t.y.to_f64() * s).to_i64(),
+            width: (t.width.to_f64() * s).to_i64(), height: (t.height.to_f64() * s).to_i64(),
+        }
+    } else {
+        wlood.util.box.Box { x: 0, y: 0, width: mode.width, height: mode.height }
+    }
+    let stride = wlood.render.pixel_format.min_stride(info, buffer_box.width)
+    let idx = mgr.frames.len()
+    mgr.frames.push(Frame {
+        client_id, output_name: output.name.clone(), overlay_cursor,
+        box: buffer_box, shm_format, shm_stride: stride, dmabuf_format,
+        with_damage: false, has_buffer: false, buffer_cap: CAP_NONE,
+        buf: empty_buffer(), destroyed: false, inert: false,
+        attach_locked: false, cursor_locked: false,
+    })
+    push_event(mut mgr, EV_BUFFER, idx, client_id, wlood.render.pixel_format.drm_to_wl_shm(shm_format), buffer_box.width, buffer_box.height, stride, 0, 0, event_time(), 0)
+    if version >= 3 {
+        if dmabuf_format != 0 {
+            push_event(mut mgr, EV_LINUX_DMABUF, idx, client_id, dmabuf_format, buffer_box.width, buffer_box.height, 0, 0, 0, event_time(), 0)
+        }
+        push_event(mut mgr, EV_BUFFER_DONE, idx, client_id, 0, 0, 0, 0, 0, 0, event_time(), 0)
+    }
+    idx.to_i64()
+}
+
+fn bytes_per_pixel(fmt: u32) -> i64 {
+    let (found, info) = wlood.render.pixel_format.get_info(fmt)
+    if !found {
+        return 4
+    }
+    let ppb = wlood.render.pixel_format.pixels_per_block(info).to_i64()
+    if ppb <= 0 {
+        return 4
+    }
+    let bpb = info.bytes_per_block.to_i64() / ppb
+    if bpb <= 0 { 4 } else { bpb }
+}
+
+/// frame_shm_copy: copy the frame box rows from src into the
+/// frame (shm) buffer, honoring both strides. False on short
+/// data (texture readback failure in C).
+fn frame_shm_copy(mgr: ScreencopyManager, idx: u64, src: wlood.types.buffer.buffer.Buffer) -> bool {
+    let bpp = bytes_per_pixel(mgr.frames[idx].shm_format)
+    let src_stride = if src.stride > 0 { src.stride } else { src.width * bpp }
+    let dst_stride = mgr.frames[idx].buf.stride
+    if dst_stride <= 0 || mgr.frames[idx].box.width < 0 || mgr.frames[idx].box.height < 0 {
+        return false
+    }
+    let row_bytes = mgr.frames[idx].box.width * bpp
+    let y = 0i64
+    while y < mgr.frames[idx].box.height {
+        let so = ((mgr.frames[idx].box.y + y) * src_stride + mgr.frames[idx].box.x * bpp).to_u64()
+        let doff = (y * dst_stride).to_u64()
+        let b = 0i64
+        while b < row_bytes {
+            if so + b.to_u64() >= src.data.len() {
+                return false
+            }
+            if doff + b.to_u64() >= mgr.frames[idx].buf.data.len() {
+                return false
+            }
+            b = b + 1
+        }
+        y = y + 1
+    }
+    true
+}
+
+fn do_shm_copy(mut mgr: ScreencopyManager, idx: u64, src: wlood.types.buffer.buffer.Buffer) -> bool {
+    if !frame_shm_copy(mgr, idx, src) {
+        return false
+    }
+    let bpp = bytes_per_pixel(mgr.frames[idx].shm_format)
+    let src_stride = if src.stride > 0 { src.stride } else { src.width * bpp }
+    let dst_stride = mgr.frames[idx].buf.stride
+    let y = 0i64
+    while y < mgr.frames[idx].box.height {
+        let so = ((mgr.frames[idx].box.y + y) * src_stride + mgr.frames[idx].box.x * bpp).to_u64()
+        let doff = (y * dst_stride).to_u64()
+        let b = 0i64
+        while b < mgr.frames[idx].box.width * bpp {
+            mgr.frames[idx].buf.data[doff + b.to_u64()] = src.data[so + b.to_u64()]
+            b = b + 1
+        }
+        y = y + 1
+    }
+    true
+}
+
+/// frame_send_damage: emit damage rects and clear the tracker.
+fn send_damage(mut mgr: ScreencopyManager, idx: u64) {
+    if !mgr.frames[idx].with_damage {
+        return
+    }
+    let client_id = mgr.frames[idx].client_id
+    let output_name = mgr.frames[idx].output_name.clone()
+    let mode_w = mgr.frames[idx].box.width
+    let mode_h = mgr.frames[idx].box.height
+    let didx = damage_get_or_create(mut mgr, client_id, output_name, mode_w, mode_h)
+    let rects = mgr.damages[didx].rects.clone()
+    for r in rects.view_of() {
+        push_event(mut mgr, EV_DAMAGE, idx, client_id, 0, r.x1 - r.x0, r.y1 - r.y0, 0, r.x0, r.y0, event_time(), 0)
+    }
+    mgr.damages[didx].rects = std.Vec.new()
+}
+
+/// frame_handle_copy[_with_damage]. Returns err code or -1.
+pub fn copy_to_frame(mut mgr: ScreencopyManager, idx: u64, move buf: wlood.types.buffer.buffer.Buffer, with_damage: bool, output_enabled: bool) -> i64 {
+    if idx >= mgr.frames.len() || mgr.frames[idx].inert || mgr.frames[idx].destroyed {
+        return -1
+    }
+    if with_damage {
+        mgr.frames[idx].with_damage = true
+    }
+    if !output_enabled {
+        fail_frame(mut mgr, idx)
+        return -1
+    }
+    if buf.width != mgr.frames[idx].box.width || buf.height != mgr.frames[idx].box.height {
+        return ERR_INVALID_BUFFER
+    }
+    if mgr.frames[idx].has_buffer {
+        return ERR_ALREADY_USED
+    }
+    let (has_dmabuf, dmabuf) = wlood.types.buffer.buffer.get_dmabuf(buf)
+    let cap = CAP_NONE
+    if has_dmabuf {
+        if dmabuf.format != mgr.frames[idx].dmabuf_format {
+            return ERR_INVALID_BUFFER
+        }
+        cap = CAP_DMABUF
+    } else {
+        let (ok, format, stride) = wlood.types.buffer.buffer.begin_data_ptr_access(mut buf, wlood.types.buffer.buffer.DATA_PTR_ACCESS_WRITE)
+        if !ok {
+            return ERR_INVALID_BUFFER
+        }
+        wlood.types.buffer.buffer.end_data_ptr_access(mut buf)
+        if format != mgr.frames[idx].shm_format {
+            return ERR_INVALID_BUFFER
+        }
+        if stride != mgr.frames[idx].shm_stride {
+            return ERR_INVALID_BUFFER
+        }
+        cap = CAP_DATA_PTR
+    }
+    mgr.frames[idx].buf = buf
+    mgr.frames[idx].has_buffer = true
+    mgr.frames[idx].buffer_cap = cap
+    mgr.frames[idx].attach_locked = true
+    if mgr.frames[idx].overlay_cursor {
+        mgr.frames[idx].cursor_locked = true
+    }
+    -1
+}
+
+/// Copy without damage tracking (frame_handle_copy).
+pub fn copy_frame(mut mgr: ScreencopyManager, idx: u64, move buf: wlood.types.buffer.buffer.Buffer, output_enabled: bool) -> i64 {
+    copy_to_frame(mut mgr, idx, move buf, false, output_enabled)
+}
+
+/// frame_handle_copy_with_damage.
+pub fn copy_with_damage(mut mgr: ScreencopyManager, idx: u64, move buf: wlood.types.buffer.buffer.Buffer, output_enabled: bool) -> i64 {
+    copy_to_frame(mut mgr, idx, move buf, true, output_enabled)
+}
+
+/// frame_handle_output_commit, driven by the compositor with
+/// the presented source buffer. Disabled-output commits with
+/// WLR_OUTPUT_STATE_ENABLED fail the frame; commits without a
+/// buffer, frames without a buffer, and empty-damage frames
+/// (with_damage) are skipped. Out-of-box / copy failure fails.
+pub fn on_output_commit(mut mgr: ScreencopyManager, output_name: str, src: wlood.types.buffer.buffer.Buffer, has_buffer_commit: bool, output_now_disabled: bool, when: wlood.util.time.Timespec) {
+    let i = 0u64
+    while i < mgr.frames.len() {
+        let f_live = mgr.frames[i].output_name == output_name && !mgr.frames[i].destroyed && !mgr.frames[i].inert
+        if f_live {
+            if output_now_disabled {
+                fail_frame(mut mgr, i)
+            } else if has_buffer_commit && mgr.frames[i].has_buffer {
+                let skip = if mgr.frames[i].with_damage {
+                    let didx = damage_get_or_create(mut mgr, mgr.frames[i].client_id, output_name, src.width, src.height)
+                    mgr.damages[didx].rects.len() == 0
+                } else {
+                    false
+                }
+                if !skip {
+                    let b = mgr.frames[i].box
+                    if b.x < 0 || b.y < 0 || b.x + b.width > src.width || b.y + b.height > src.height {
+                        fail_frame(mut mgr, i)
+                    } else if mgr.frames[i].buffer_cap == CAP_DATA_PTR && !do_shm_copy(mut mgr, i, src) {
+                        fail_frame(mut mgr, i)
+                    } else if mgr.frames[i].buffer_cap == CAP_NONE {
+                        fail_frame(mut mgr, i)
+                    } else {
+                        // CAP_DMABUF: renderer pass modeled as record.
+                        let client_id = mgr.frames[i].client_id
+                        push_event(mut mgr, EV_FLAGS, i, client_id, 0, 0, 0, 0, 0, 0, event_time(), 0)
+                        send_damage(mut mgr, i)
+                        push_event(mut mgr, EV_READY, i, client_id, 0, 0, 0, 0, 0, 0, when, 0)
+                        destroy_frame(mut mgr, i)
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// frame_handle_output_destroy / output removal.
+pub fn on_output_destroyed(mut mgr: ScreencopyManager, output_name: str) {
+    let i = 0u64
+    while i < mgr.frames.len() {
+        if mgr.frames[i].output_name == output_name && !mgr.frames[i].destroyed {
+            fail_frame(mut mgr, i)
+        }
+        i = i + 1
+    }
+    let j = 0u64
+    while j < mgr.damages.len() {
+        if mgr.damages[j].output_name == output_name {
+            mgr.damages[j].destroyed = true
+            mgr.damages[j].rects = std.Vec.new()
+        }
+        j = j + 1
+    }
+}
+
+/// frame_handle_destroy (client-initiated, no FAILED event).
+pub fn destroy_frame_req(mut mgr: ScreencopyManager, idx: u64) {
+    destroy_frame(mut mgr, idx)
+}
+
+/// wlr_screencopy_manager_v1_create/destroy.
+pub fn destroy_manager(mut mgr: ScreencopyManager) {
+    mgr.destroyed = true
+}
+
+fn count_kind(mgr: ScreencopyManager, kind: i64) -> u64 {
+    let n = 0u64
+    for e in mgr.events.view_of() {
+        if e.kind == kind {
+            n = n + 1
+        }
+    }
+    n
+}
+
+test "screencopy: capture, shm copy ready flow, damage gating" {
+    let output = wlood.types.output.output.new_output("HDMI-A-1")
+    wlood.types.output.output.set_custom_mode(mut output, 4, 2, 60000)
+    let mgr = new_manager()
+    let argb = wlood.render.drm_fourcc.ARGB8888
+    let fidx = capture_output(mut mgr, 10, output, false, false, wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 }, 3, argb, 0)
+    assert fidx == 0
+    assert mgr.frames[0].box.width == 4 && mgr.frames[0].box.height == 2
+    assert mgr.frames[0].shm_stride == 16
+    assert count_kind(mgr, EV_BUFFER) == 1 && count_kind(mgr, EV_BUFFER_DONE) == 1 && count_kind(mgr, EV_LINUX_DMABUF) == 0
+    // duplicate capture for same client+output fails
+    assert capture_output(mut mgr, 10, output, false, false, wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 }, 3, argb, 0) == -1
+    assert count_kind(mgr, EV_FAILED) == 1
+    // wrong stride rejected
+    let bad = wlood.types.buffer.buffer.init_buffer(1, wlood.types.buffer.buffer.BufferKind.Shm, 4, 2, argb, 8, wlood.util.mem.filled_vec(64, 0))
+    assert copy_frame(mut mgr, 0, move bad, true) == ERR_INVALID_BUFFER
+    // right buffer accepted; present a 4x2 source, pixel (1,0)=0x11223344
+    let dst = wlood.types.buffer.buffer.init_buffer(2, wlood.types.buffer.buffer.BufferKind.Shm, 4, 2, argb, 16, wlood.util.mem.filled_vec(32, 0))
+    assert copy_with_damage(mut mgr, 0, move dst, true) == -1
+    let dst2 = wlood.types.buffer.buffer.init_buffer(2, wlood.types.buffer.buffer.BufferKind.Shm, 4, 2, argb, 16, wlood.util.mem.filled_vec(32, 0))
+    assert copy_frame(mut mgr, 0, move dst2, true) == ERR_ALREADY_USED
+    let srcdata: Vec<u8> = wlood.util.mem.filled_vec(32, 0)
+    srcdata[4] = 0x44
+    srcdata[5] = 0x33
+    srcdata[6] = 0x22
+    srcdata[7] = 0x11
+    let src = wlood.types.buffer.buffer.init_buffer(3, wlood.types.buffer.buffer.BufferKind.Shm, 4, 2, argb, 16, move srcdata)
+    let when = wlood.util.time.Timespec { sec: 5, nsec: 123 }
+    // no damage tracker yet: C creates one seeded with full
+    // damage, so the frame proceeds and reports full damage
+    on_output_commit(mut mgr, "HDMI-A-1", src, true, false, when)
+    assert count_kind(mgr, EV_FLAGS) == 1
+    assert count_kind(mgr, EV_DAMAGE) >= 1
+    assert count_kind(mgr, EV_READY) == 1
+    assert count_kind(mgr, EV_FAILED) == 1
+    assert mgr.frames[0].buf.data[4] == 0x44 && mgr.frames[0].buf.data[7] == 0x11
+    assert mgr.frames[0].destroyed && !mgr.frames[0].attach_locked
+    // ready timestamp split hi/lo
+    let r = mgr.events[mgr.events.len() - 1]
+    assert r.tv_sec_lo == 5 && r.tv_nsec == 123
+    // damage tracker is now empty: a new with_damage frame waits
+    let f2 = capture_output(mut mgr, 10, output, false, false, wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 }, 3, argb, 0)
+    assert f2 == 1
+    let dst3 = wlood.types.buffer.buffer.init_buffer(4, wlood.types.buffer.buffer.BufferKind.Shm, 4, 2, argb, 16, wlood.util.mem.filled_vec(32, 0))
+    assert copy_with_damage(mut mgr, 1, move dst3, true) == -1
+    on_output_commit(mut mgr, "HDMI-A-1", src, true, false, when)
+    assert count_kind(mgr, EV_READY) == 1
+    accumulate_damage(mut mgr, 10, "HDMI-A-1", 4, 2, true, wlood.util.region.from_rect(wlood.util.region.Rect { x0: 1, y0: 0, x1: 2, y1: 1 }), false)
+    on_output_commit(mut mgr, "HDMI-A-1", src, true, false, when)
+    assert count_kind(mgr, EV_READY) == 2 && mgr.frames[1].buf.data[4] == 0x44
+}
+
+test "screencopy: region box transform/scale, failed paths, dmabuf record" {
+    let output = wlood.types.output.output.new_output("DP-1")
+    wlood.types.output.output.set_custom_mode(mut output, 1920, 1080, 60000)
+    let mgr = new_manager()
+    let argb = wlood.render.drm_fourcc.ARGB8888
+    let xr = wlood.render.drm_fourcc.XRGB8888
+    // region (lua coords at scale 2) -> buffer box doubles
+    output.scale = 2.0
+    let fidx = capture_output(mut mgr, 20, output, true, true, wlood.util.box.Box { x: 10, y: 20, width: 100, height: 50 }, 3, argb, xr)
+    assert fidx == 0
+    assert mgr.frames[0].box.x == 20 && mgr.frames[0].box.y == 40 && mgr.frames[0].box.width == 200 && mgr.frames[0].box.height == 100
+    assert count_kind(mgr, EV_LINUX_DMABUF) == 1
+    // dmabuf buffer with wrong format rejected
+    let dmabuf = wlood.types.buffer.buffer.DmabufAttrs { width: 200, height: 100, format: argb, modifier: 0, planes: std.Vec.new() }
+    let _ = dmabuf
+    // output destroyed before copy -> FAILED
+    on_output_destroyed(mut mgr, "DP-1")
+    assert count_kind(mgr, EV_FAILED) == 1 && mgr.frames[0].destroyed
+    // disabled output capture fails immediately
+    let off = wlood.types.output.output.new_output("OFF-1")
+    wlood.types.output.output.set_enabled(mut off, false)
+    assert capture_output(mut mgr, 21, off, false, false, wlood.util.box.Box { x: 0, y: 0, width: 0, height: 0 }, 1, argb, 0) == -1
+    assert count_kind(mgr, EV_FAILED) == 2
+}

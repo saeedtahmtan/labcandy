@@ -1,0 +1,679 @@
+/// Converted from wlroots `types/wlr_layer_shell_v1.c` (+ the
+/// arrange math in `types/scene/layer_shell_v1.c`, where wlroots
+/// moved `wlr_scene_layer_surface_v1_configure`): layer-surface
+/// pending/current synced state, ack_configure serial queue,
+/// client-commit validation, map/unmap reset semantics, popup
+/// list, closed-on-destroy, `get_exclusive_edge`, and a pure
+/// arrange function (exclusive pass first, overlay->background,
+/// then non-exclusive; exclusive_zone=-1 uses the full area).
+/// Anchors: top=1 bottom=2 left=4 right=8. Layers 0..3.
+/// Adaptations: wl_resource/wl_surface become surface_id/output
+/// name strings + indices into the manager; signals become
+/// returned Event records; protocol errors become returned
+/// codes (-1 = no error, else zwlr_* error value); synced
+/// state is explicit pending/current pairs moved on commit;
+/// popup parentage is a popup-id list (geometry/hit-testing of
+/// xdg popups stays with the xdg-shell port).
+namespace wlood.types.wlr_layer_shell_v1
+
+pub const ANCHOR_TOP: u64 = 1
+pub const ANCHOR_BOTTOM: u64 = 2
+pub const ANCHOR_LEFT: u64 = 4
+pub const ANCHOR_RIGHT: u64 = 8
+
+pub const LAYER_BACKGROUND: i64 = 0
+pub const LAYER_BOTTOM: i64 = 1
+pub const LAYER_TOP: i64 = 2
+pub const LAYER_OVERLAY: i64 = 3
+
+pub const KEYBOARD_NONE: i64 = 0
+pub const KEYBOARD_ON_DEMAND: i64 = 1
+pub const KEYBOARD_EXCLUSIVE: i64 = 2
+
+/// zwlr_layer_shell_v1 errors.
+pub const ERR_ROLE: i64 = 0
+pub const ERR_INVALID_LAYER: i64 = 1
+pub const ERR_ALREADY_CONSTRUCTED: i64 = 2
+/// zwlr_layer_surface_v1 errors.
+pub const ERR_INVALID_SURFACE_STATE: i64 = 0
+pub const ERR_INVALID_SIZE: i64 = 1
+pub const ERR_INVALID_ANCHOR: i64 = 2
+pub const ERR_INVALID_KEYBOARD: i64 = 3
+pub const ERR_INVALID_EXCLUSIVE_EDGE: i64 = 4
+pub const ERR_IMPL: i64 = -2
+
+/// wlr_layer_surface_v1_state.committed bits.
+pub const ST_DESIRED_SIZE: u64 = 1 << 0
+pub const ST_ANCHOR: u64 = 1 << 1
+pub const ST_EXCLUSIVE_ZONE: u64 = 1 << 2
+pub const ST_MARGIN: u64 = 1 << 3
+pub const ST_KEYBOARD: u64 = 1 << 4
+pub const ST_LAYER: u64 = 1 << 5
+pub const ST_EXCLUSIVE_EDGE: u64 = 1 << 6
+
+/// wlr_edges bits.
+pub const EDGE_NONE: i64 = 0
+pub const EDGE_TOP: i64 = 1
+pub const EDGE_BOTTOM: i64 = 2
+pub const EDGE_LEFT: i64 = 4
+pub const EDGE_RIGHT: i64 = 8
+
+pub const EV_NEW_SURFACE: i64 = 1
+pub const EV_DESTROY: i64 = 2
+pub const EV_NEW_POPUP: i64 = 3
+pub const EV_CLOSED: i64 = 4
+pub const EV_CONFIGURE: i64 = 5
+
+@derive(Copy)
+pub struct State {
+    pub anchor: u64,
+    pub exclusive_zone: i64,
+    pub exclusive_edge: u64,
+    pub margin_top: i64,
+    pub margin_right: i64,
+    pub margin_bottom: i64,
+    pub margin_left: i64,
+    pub keyboard_interactive: i64,
+    pub layer: i64,
+    pub desired_width: i64,
+    pub desired_height: i64,
+    pub actual_width: i64,
+    pub actual_height: i64,
+    pub configure_serial: u64,
+    pub committed: u64,
+}
+
+pub fn default_state(layer: i64) -> State {
+    State {
+        anchor: 0, exclusive_zone: 0, exclusive_edge: 0,
+        margin_top: 0, margin_right: 0, margin_bottom: 0, margin_left: 0,
+        keyboard_interactive: KEYBOARD_NONE, layer,
+        desired_width: 0, desired_height: 0,
+        actual_width: 0, actual_height: 0, configure_serial: 0, committed: 0,
+    }
+}
+
+@derive(Copy)
+pub struct Configure {
+    pub serial: u64,
+    pub width: i64,
+    pub height: i64,
+}
+
+pub struct LayerSurface {
+    pub surface_id: u64,
+    pub output_name: str,
+    pub namespace_: str,
+    pub pending: State,
+    pub current: State,
+    pub configured: bool,
+    pub initialized: bool,
+    pub initial_commit: bool,
+    pub mapped: bool,
+    pub inert: bool,
+    pub destroyed: bool,
+    pub scheduled_width: i64,
+    pub scheduled_height: i64,
+    pub configures: Vec<Configure>,
+    pub popups: Vec<u64>,
+}
+
+pub struct Event {
+    pub kind: i64,
+    pub idx: u64,
+    pub popup_id: u64,
+    pub serial: u64,
+    pub width: i64,
+    pub height: i64,
+}
+
+pub struct LayerShell {
+    pub surfaces: Vec<LayerSurface>,
+    pub events: Vec<Event>,
+    pub next_serial: u64,
+    pub destroyed: bool,
+}
+
+pub fn new_layer_shell() -> LayerShell {
+    LayerShell { surfaces: std.Vec.new(), events: std.Vec.new(), next_serial: 1, destroyed: false }
+}
+
+fn push_event(mut mgr: LayerShell, kind: i64, idx: u64, popup_id: u64, serial: u64, width: i64, height: i64) {
+    mgr.events.push(Event { kind, idx, popup_id, serial, width, height })
+}
+
+fn live(mgr: LayerShell, idx: u64) -> bool {
+    idx < mgr.surfaces.len() && !mgr.surfaces[idx].inert && !mgr.surfaces[idx].destroyed
+}
+
+/// layer_shell_handle_get_layer_surface. Returns (idx|-1, err|-1).
+pub fn create_surface(mut mgr: LayerShell, surface_id: u64, output_name: str, layer: i64, namespace_: str, surface_has_role: bool) -> (i64, i64) {
+    if layer < 0 || layer > 3 {
+        return (-1, ERR_INVALID_LAYER)
+    }
+    if surface_has_role {
+        return (-1, ERR_ROLE)
+    }
+    let idx = mgr.surfaces.len()
+    mgr.surfaces.push(LayerSurface {
+        surface_id, output_name: output_name.clone(), namespace_: namespace_.clone(),
+        pending: default_state(layer), current: default_state(layer),
+        configured: false, initialized: false, initial_commit: false,
+        mapped: false, inert: false, destroyed: false,
+        scheduled_width: 0, scheduled_height: 0,
+        configures: std.Vec.new(), popups: std.Vec.new(),
+    })
+    push_event(mut mgr, EV_NEW_SURFACE, idx, 0, 0, 0, 0)
+    (idx.to_i64(), -1)
+}
+
+/// layer_surface_handle_set_size (INT32_MAX overflow = impl error).
+pub fn set_size(mut mgr: LayerShell, idx: u64, width: i64, height: i64) -> i64 {
+    if !live(mgr, idx) {
+        return -1
+    }
+    if width > 2147483647 || height > 2147483647 {
+        return ERR_IMPL
+    }
+    if mgr.surfaces[idx].pending.desired_width == width && mgr.surfaces[idx].pending.desired_height == height {
+        return -1
+    }
+    mgr.surfaces[idx].pending.committed = mgr.surfaces[idx].pending.committed | ST_DESIRED_SIZE
+    mgr.surfaces[idx].pending.desired_width = width
+    mgr.surfaces[idx].pending.desired_height = height
+    -1
+}
+
+/// layer_surface_handle_set_anchor (valid mask 0b1111).
+pub fn set_anchor(mut mgr: LayerShell, idx: u64, anchor: u64) -> i64 {
+    if !live(mgr, idx) {
+        return -1
+    }
+    if anchor & ~(ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT) != 0 {
+        return ERR_INVALID_ANCHOR
+    }
+    if mgr.surfaces[idx].pending.anchor == anchor {
+        return -1
+    }
+    mgr.surfaces[idx].pending.committed = mgr.surfaces[idx].pending.committed | ST_ANCHOR
+    mgr.surfaces[idx].pending.anchor = anchor
+    -1
+}
+
+pub fn set_exclusive_zone(mut mgr: LayerShell, idx: u64, zone: i64) -> i64 {
+    if !live(mgr, idx) {
+        return -1
+    }
+    if mgr.surfaces[idx].pending.exclusive_zone == zone {
+        return -1
+    }
+    mgr.surfaces[idx].pending.committed = mgr.surfaces[idx].pending.committed | ST_EXCLUSIVE_ZONE
+    mgr.surfaces[idx].pending.exclusive_zone = zone
+    -1
+}
+
+pub fn set_margin(mut mgr: LayerShell, idx: u64, top: i64, right: i64, bottom: i64, left: i64) -> i64 {
+    if !live(mgr, idx) {
+        return -1
+    }
+    let p = mgr.surfaces[idx].pending
+    if p.margin_top == top && p.margin_right == right && p.margin_bottom == bottom && p.margin_left == left {
+        return -1
+    }
+    mgr.surfaces[idx].pending.committed = mgr.surfaces[idx].pending.committed | ST_MARGIN
+    mgr.surfaces[idx].pending.margin_top = top
+    mgr.surfaces[idx].pending.margin_right = right
+    mgr.surfaces[idx].pending.margin_bottom = bottom
+    mgr.surfaces[idx].pending.margin_left = left
+    -1
+}
+
+/// Pre-v4 bindings take a boolean; v4+ validates the enum.
+pub fn set_keyboard_interactive(mut mgr: LayerShell, idx: u64, value: i64, version: u64) -> i64 {
+    if !live(mgr, idx) {
+        return -1
+    }
+    mgr.surfaces[idx].pending.committed = mgr.surfaces[idx].pending.committed | ST_KEYBOARD
+    if version < 4 {
+        mgr.surfaces[idx].pending.keyboard_interactive = if value != 0 { 1 } else { 0 }
+        return -1
+    }
+    if value < 0 || value > 2 {
+        return ERR_INVALID_KEYBOARD
+    }
+    mgr.surfaces[idx].pending.keyboard_interactive = value
+    -1
+}
+
+pub fn set_layer(mut mgr: LayerShell, idx: u64, layer: i64) -> i64 {
+    if !live(mgr, idx) {
+        return -1
+    }
+    if layer < 0 || layer > 3 {
+        return ERR_INVALID_LAYER
+    }
+    if mgr.surfaces[idx].pending.layer == layer {
+        return -1
+    }
+    mgr.surfaces[idx].pending.committed = mgr.surfaces[idx].pending.committed | ST_LAYER
+    mgr.surfaces[idx].pending.layer = layer
+    -1
+}
+
+pub fn set_exclusive_edge(mut mgr: LayerShell, idx: u64, edge: u64) -> i64 {
+    if !live(mgr, idx) {
+        return -1
+    }
+    if edge & ~(ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT) != 0 {
+        return ERR_INVALID_EXCLUSIVE_EDGE
+    }
+    mgr.surfaces[idx].pending.committed = mgr.surfaces[idx].pending.committed | ST_EXCLUSIVE_EDGE
+    mgr.surfaces[idx].pending.exclusive_edge = edge
+    -1
+}
+
+/// layer_surface_handle_ack_configure: drop configures up to and
+/// including the acked serial; copy its size into pending.
+pub fn ack_configure(mut mgr: LayerShell, idx: u64, serial: u64) -> i64 {
+    if !live(mgr, idx) {
+        return -1
+    }
+    let found_at = mgr.surfaces[idx].configures.len()
+    let i = 0u64
+    while i < mgr.surfaces[idx].configures.len() {
+        if mgr.surfaces[idx].configures[i].serial == serial {
+            found_at = i
+            break
+        }
+        i = i + 1
+    }
+    if found_at >= mgr.surfaces[idx].configures.len() {
+        return ERR_INVALID_SURFACE_STATE
+    }
+    let acked = mgr.surfaces[idx].configures[found_at]
+    let kept: Vec<Configure> = std.Vec.new()
+    let j = found_at + 1
+    while j < mgr.surfaces[idx].configures.len() {
+        kept.push(mgr.surfaces[idx].configures[j])
+        j = j + 1
+    }
+    mgr.surfaces[idx].configures = kept
+    mgr.surfaces[idx].pending.configure_serial = acked.serial
+    mgr.surfaces[idx].pending.actual_width = acked.width
+    mgr.surfaces[idx].pending.actual_height = acked.height
+    mgr.surfaces[idx].configured = true
+    -1
+}
+
+/// wlr_layer_surface_v1_configure: queue + CONFIGURE event.
+pub fn configure(mut mgr: LayerShell, idx: u64, width: i64, height: i64) -> u64 {
+    if !live(mgr, idx) {
+        return 0
+    }
+    let serial = mgr.next_serial
+    mgr.next_serial = serial + 1
+    mgr.surfaces[idx].configures.push(Configure { serial, width, height })
+    mgr.surfaces[idx].scheduled_width = width
+    mgr.surfaces[idx].scheduled_height = height
+    push_event(mut mgr, EV_CONFIGURE, idx, 0, serial, width, height)
+    serial
+}
+
+/// layer_surface_handle_get_popup.
+pub fn get_popup(mut mgr: LayerShell, idx: u64, popup_id: u64, popup_has_parent: bool) -> bool {
+    if !live(mgr, idx) || popup_has_parent {
+        return false
+    }
+    mgr.surfaces[idx].popups.push(popup_id)
+    push_event(mut mgr, EV_NEW_POPUP, idx, popup_id, 0, 0, 0)
+    true
+}
+
+fn reset_surface(mut mgr: LayerShell, idx: u64) {
+    mgr.surfaces[idx].configured = false
+    mgr.surfaces[idx].initialized = false
+    mgr.surfaces[idx].configures = std.Vec.new()
+    mgr.surfaces[idx].popups = std.Vec.new()
+}
+
+/// layer_surface_role_client_commit validation. Returns err|-1.
+/// (C's third check posts the error without returning; here a
+/// rejected commit is reported the same way for all three.)
+pub fn client_commit(mgr: LayerShell, idx: u64, has_buffer: bool) -> i64 {
+    if !live(mgr, idx) {
+        return -1
+    }
+    let p = mgr.surfaces[idx].pending
+    if has_buffer && !mgr.surfaces[idx].configured {
+        return ERR_ALREADY_CONSTRUCTED
+    }
+    let horiz = ANCHOR_LEFT | ANCHOR_RIGHT
+    if p.desired_width == 0 && p.anchor & horiz != horiz {
+        return ERR_INVALID_SIZE
+    }
+    let vert = ANCHOR_TOP | ANCHOR_BOTTOM
+    if p.desired_height == 0 && p.anchor & vert != vert {
+        return ERR_INVALID_SIZE
+    }
+    if p.anchor & p.exclusive_edge != p.exclusive_edge {
+        return ERR_INVALID_EXCLUSIVE_EDGE
+    }
+    -1
+}
+
+/// layer_surface_role_commit: synced move pending->current,
+/// map on buffer; unmap commit resets (popups/configures die).
+pub fn commit(mut mgr: LayerShell, idx: u64, has_buffer: bool, unmap_commit: bool) {
+    if !live(mgr, idx) {
+        return
+    }
+    if unmap_commit {
+        reset_surface(mut mgr, idx)
+        mgr.surfaces[idx].initial_commit = false
+        mgr.surfaces[idx].mapped = false
+        return
+    }
+    mgr.surfaces[idx].initial_commit = !mgr.surfaces[idx].initialized
+    mgr.surfaces[idx].initialized = true
+    let moved = mgr.surfaces[idx].pending
+    mgr.surfaces[idx].current = moved
+    mgr.surfaces[idx].pending.committed = 0
+    if has_buffer {
+        mgr.surfaces[idx].mapped = true
+    }
+}
+
+/// wlr_layer_surface_v1_destroy: CLOSED then teardown.
+pub fn destroy_surface(mut mgr: LayerShell, idx: u64) {
+    if idx >= mgr.surfaces.len() || mgr.surfaces[idx].destroyed {
+        return
+    }
+    push_event(mut mgr, EV_CLOSED, idx, 0, 0, 0, 0)
+    mgr.surfaces[idx].mapped = false
+    reset_surface(mut mgr, idx)
+    mgr.surfaces[idx].destroyed = true
+    mgr.surfaces[idx].inert = true
+    push_event(mut mgr, EV_DESTROY, idx, 0, 0, 0, 0)
+}
+
+/// Output removal closes its layer surfaces (compositor driver
+/// calls this from its output-destroy path).
+pub fn output_removed(mut mgr: LayerShell, output_name: str) {
+    let i = 0u64
+    while i < mgr.surfaces.len() {
+        if mgr.surfaces[i].output_name == output_name && !mgr.surfaces[i].destroyed {
+            destroy_surface(mut mgr, i)
+        }
+        i = i + 1
+    }
+}
+
+/// wlr_layer_surface_v1_get_exclusive_edge.
+pub fn get_exclusive_edge(st: State) -> i64 {
+    if st.exclusive_zone <= 0 {
+        return EDGE_NONE
+    }
+    let anchor = if st.exclusive_edge != 0 { st.exclusive_edge } else { st.anchor }
+    if anchor == ANCHOR_TOP || anchor == ANCHOR_LEFT | ANCHOR_RIGHT | ANCHOR_TOP {
+        return EDGE_TOP
+    }
+    if anchor == ANCHOR_BOTTOM || anchor == ANCHOR_LEFT | ANCHOR_RIGHT | ANCHOR_BOTTOM {
+        return EDGE_BOTTOM
+    }
+    if anchor == ANCHOR_LEFT || anchor == ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT {
+        return EDGE_LEFT
+    }
+    if anchor == ANCHOR_RIGHT || anchor == ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_RIGHT {
+        return EDGE_RIGHT
+    }
+    EDGE_NONE
+}
+
+/// layer_surface_exclusive_zone (scene): shrink usable by the
+/// zone+margin on the edge; sizes clamp at 0.
+pub fn apply_exclusive_zone(st: State, edge: i64, usable: wlood.util.box.Box) -> wlood.util.box.Box {
+    let u = usable
+    if edge == EDGE_TOP {
+        u.y = u.y + st.exclusive_zone + st.margin_top
+        u.height = u.height - st.exclusive_zone - st.margin_top
+    } else if edge == EDGE_BOTTOM {
+        u.height = u.height - st.exclusive_zone - st.margin_bottom
+    } else if edge == EDGE_LEFT {
+        u.x = u.x + st.exclusive_zone + st.margin_left
+        u.width = u.width - st.exclusive_zone - st.margin_left
+    } else if edge == EDGE_RIGHT {
+        u.width = u.width - st.exclusive_zone - st.margin_right
+    }
+    if u.width < 0 { u.width = 0 }
+    if u.height < 0 { u.height = 0 }
+    u
+}
+
+@derive(Copy)
+pub struct Occupied {
+    pub top: i64,
+    pub bottom: i64,
+    pub left: i64,
+    pub right: i64,
+}
+
+pub fn occupied_from_usable(full: wlood.util.box.Box, usable: wlood.util.box.Box) -> Occupied {
+    Occupied {
+        top: usable.y - full.y,
+        bottom: (full.y + full.height) - (usable.y + usable.height),
+        left: usable.x - full.x,
+        right: (full.x + full.width) - (usable.x + usable.width),
+    }
+}
+
+pub struct Arranged {
+    pub idx: u64,
+    pub surface_id: u64,
+    pub layer: i64,
+    pub box: wlood.util.box.Box,
+    pub needs_configure: bool,
+}
+
+/// Pure arrange for one output (scene layer_shell_v1.c +
+/// sway two-pass order). Inputs are surface indices; state is
+/// read from `current`. Exclusive surfaces (zone>0) run first
+/// in layer order overlay,top,bottom,background (input order
+/// within a layer), shrinking usable; then the rest see the
+/// shrunk usable but do not shrink it further. Returns
+/// (arranged in input order, final usable, per-layer occupied
+/// attributed during the exclusive pass).
+pub fn arrange(mgr: LayerShell, output_name: str, full: wlood.util.box.Box) -> (Vec<Arranged>, wlood.util.box.Box, Vec<Occupied>) {
+    let usable = full
+    let arranged: Vec<Arranged> = std.Vec.new()
+    let i0 = 0u64
+    while i0 < mgr.surfaces.len() {
+        arranged.push(Arranged { idx: i0, surface_id: mgr.surfaces[i0].surface_id, layer: mgr.surfaces[i0].current.layer, box: wlood.util.box.empty_box(), needs_configure: false })
+        i0 = i0 + 1
+    }
+    arrange_pass(mgr, full, mut usable, mut arranged, true, output_name)
+    arrange_pass(mgr, full, mut usable, mut arranged, false, output_name)
+    let occupied: Vec<Occupied> = std.Vec.new()
+    // Per-layer occupied = full minus usable shrunk by only that
+    // layer's exclusive surfaces (recomputed purely per layer).
+    let layer = 0i64
+    while layer < 4 {
+        let u = full
+        let i = 0u64
+        while i < mgr.surfaces.len() {
+            let s = mgr.surfaces[i]
+            if s.output_name == output_name && s.initialized && !s.destroyed && s.current.layer == layer && s.current.exclusive_zone > 0 && s.mapped {
+                u = apply_exclusive_zone(s.current, get_exclusive_edge(s.current), u)
+            }
+            i = i + 1
+        }
+        occupied.push(occupied_from_usable(full, u))
+        layer = layer + 1
+    }
+    (arranged, usable, occupied)
+}
+
+fn arrange_pass(mgr: LayerShell, full: wlood.util.box.Box, mut usable: wlood.util.box.Box, mut arranged: Vec<Arranged>, exclusive_pass: bool, output_name: str) {
+    let layer_order: Vec<i64> = std.Vec.new()
+    layer_order.push(LAYER_OVERLAY)
+    layer_order.push(LAYER_TOP)
+    layer_order.push(LAYER_BOTTOM)
+    layer_order.push(LAYER_BACKGROUND)
+    for layer in layer_order.view_of() {
+        let i = 0u64
+        while i < mgr.surfaces.len() {
+            let s = mgr.surfaces[i]
+            if s.output_name == output_name && s.initialized && !s.destroyed && s.current.layer == layer && (s.current.exclusive_zone > 0) == exclusive_pass {
+                let st = s.current
+                let bounds = if st.exclusive_zone == -1 { full } else { usable }
+                let b = arrange_one(st, bounds)
+                arranged[i].box = b
+                arranged[i].needs_configure = !(s.configured || s.configures.len() > 0) || s.scheduled_width != b.width || s.scheduled_height != b.height
+                if s.mapped && st.exclusive_zone > 0 {
+                    usable = apply_exclusive_zone(st, get_exclusive_edge(st), usable)
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+/// scene configure box math: desired-0 stretches between
+/// margins; both-edge anchor with a size centers; single-edge
+/// anchor pins with margin; unanchored centers.
+pub fn arrange_one(st: State, bounds: wlood.util.box.Box) -> wlood.util.box.Box {
+    let b = wlood.util.box.Box { x: bounds.x, y: bounds.y, width: st.desired_width, height: st.desired_height }
+    if b.width == 0 {
+        b.x = bounds.x + st.margin_left
+        b.width = bounds.width - (st.margin_left + st.margin_right)
+    } else if st.anchor & ANCHOR_LEFT != 0 && st.anchor & ANCHOR_RIGHT != 0 {
+        b.x = bounds.x + bounds.width / 2 - b.width / 2
+    } else if st.anchor & ANCHOR_LEFT != 0 {
+        b.x = bounds.x + st.margin_left
+    } else if st.anchor & ANCHOR_RIGHT != 0 {
+        b.x = bounds.x + bounds.width - b.width - st.margin_right
+    } else {
+        b.x = bounds.x + bounds.width / 2 - b.width / 2
+    }
+    if b.height == 0 {
+        b.y = bounds.y + st.margin_top
+        b.height = bounds.height - (st.margin_top + st.margin_bottom)
+    } else if st.anchor & ANCHOR_TOP != 0 && st.anchor & ANCHOR_BOTTOM != 0 {
+        b.y = bounds.y + bounds.height / 2 - b.height / 2
+    } else if st.anchor & ANCHOR_TOP != 0 {
+        b.y = bounds.y + st.margin_top
+    } else if st.anchor & ANCHOR_BOTTOM != 0 {
+        b.y = bounds.y + bounds.height - b.height - st.margin_bottom
+    } else {
+        b.y = bounds.y + bounds.height / 2 - b.height / 2
+    }
+    b
+}
+
+/// Manager-level arrange: pure arrange + allocate configures
+/// where the size changed (scene configure side effect).
+pub fn arrange_and_configure(mut mgr: LayerShell, output_name: str, full: wlood.util.box.Box) -> Vec<Arranged> {
+    let (arranged, _, _) = arrange(mgr, output_name, full)
+    for a in arranged.view_of() {
+        if a.needs_configure {
+            configure(mut mgr, a.idx, a.box.width, a.box.height)
+        }
+    }
+    arranged
+}
+
+/// wlr_layer_shell_v1_create/destroy (display-destroy hook).
+pub fn destroy_manager(mut mgr: LayerShell) {
+    mgr.destroyed = true
+}
+
+test "layer shell: setters, validation, ack queue, commit lifecycle" {
+    let mgr = new_layer_shell()
+    let (idx, err) = create_surface(mut mgr, 1, "HDMI-A-1", LAYER_TOP, "panel".clone(), false)
+    assert err == -1 && idx == 0
+    let (_, bad) = create_surface(mut mgr, 2, "HDMI-A-1", 9, "x".clone(), false)
+    assert bad == ERR_INVALID_LAYER
+    let i = idx.to_u64()
+    assert set_anchor(mut mgr, i, ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT) == -1
+    assert set_anchor(mut mgr, i, 99) == ERR_INVALID_ANCHOR
+    assert set_size(mut mgr, i, 0, 40) == -1
+    assert set_exclusive_zone(mut mgr, i, 40) == -1
+    assert set_margin(mut mgr, i, 4, 0, 0, 0) == -1
+    assert set_keyboard_interactive(mut mgr, i, 7, 5) == ERR_INVALID_KEYBOARD
+    assert set_keyboard_interactive(mut mgr, i, 3, 1) == -1
+    assert mgr.surfaces[i].pending.keyboard_interactive == 1
+    // buffer before first configure rejected
+    assert client_commit(mgr, i, true) == ERR_ALREADY_CONSTRUCTED
+    commit(mut mgr, i, true, false)
+    assert mgr.surfaces[i].current.desired_width == 0 && mgr.surfaces[i].mapped
+    let serial = configure(mut mgr, i, 1920, 48)
+    configure(mut mgr, i, 1920, 52)
+    assert ack_configure(mut mgr, i, 999) == ERR_INVALID_SURFACE_STATE
+    assert ack_configure(mut mgr, i, serial) == -1
+    assert mgr.surfaces[i].pending.actual_width == 1920 && mgr.surfaces[i].configures.len() == 1
+    assert client_commit(mgr, i, true) == -1
+    // unmap commit resets configured/initialized
+    commit(mut mgr, i, false, true)
+    assert !mgr.surfaces[i].configured && !mgr.surfaces[i].initialized && !mgr.surfaces[i].mapped
+}
+
+test "layer shell: arrange anchors, exclusive zones, occupied space" {
+    let full = wlood.util.box.Box { x: 0, y: 0, width: 1920, height: 1080 }
+    // top panel stretching full width, exclusive 44+margin, then a
+    // left dock that must land below the panel (exclusive pass).
+    let mgr = new_layer_shell()
+    let (p, _) = create_surface(mut mgr, 1, "DP-1", LAYER_TOP, "panel".clone(), false)
+    let (d, _) = create_surface(mut mgr, 2, "DP-1", LAYER_TOP, "dock".clone(), false)
+    let (c, _) = create_surface(mut mgr, 3, "DP-1", LAYER_TOP, "clock".clone(), false)
+    let pi = p.to_u64()
+    let di = d.to_u64()
+    let ci = c.to_u64()
+    set_anchor(mut mgr, pi, ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT)
+    set_size(mut mgr, pi, 0, 44)
+    set_exclusive_zone(mut mgr, pi, 44)
+    set_margin(mut mgr, pi, 0, 0, 0, 0)
+    set_anchor(mut mgr, di, ANCHOR_LEFT | ANCHOR_TOP | ANCHOR_BOTTOM)
+    set_size(mut mgr, di, 64, 0)
+    set_exclusive_zone(mut mgr, di, 64)
+    set_anchor(mut mgr, ci, ANCHOR_TOP | ANCHOR_RIGHT)
+    set_size(mut mgr, ci, 120, 30)
+    set_margin(mut mgr, ci, 6, 8, 0, 0)
+    commit(mut mgr, pi, true, false)
+    commit(mut mgr, di, true, false)
+    commit(mut mgr, ci, true, false)
+    let (arranged, usable, occupied) = arrange(mgr, "DP-1", full)
+    assert arranged[pi].box.x == 0 && arranged[pi].box.width == 1920 && arranged[pi].box.height == 44
+    // clock is non-exclusive: placed in usable area shrunk by
+    // panel (top 44) and dock (left 64)
+    assert arranged[ci].box.x == 1920 - 8 - 120
+    assert arranged[ci].box.y == 44 + 6
+    assert occupied[LAYER_TOP.to_u64()].top == 44
+    assert occupied[LAYER_TOP.to_u64()].left == 64
+    assert usable.y == 44 && usable.x == 64 && usable.width == 1920 - 64 && usable.height == 1080 - 44
+    assert get_exclusive_edge(mgr.surfaces[pi].current) == EDGE_TOP
+    assert get_exclusive_edge(mgr.surfaces[di].current) == EDGE_LEFT
+    // center placement + right/bottom pinning (pure math)
+    let st = default_state(LAYER_TOP)
+    st.desired_width = 200
+    st.desired_height = 100
+    let b = arrange_one(st, full)
+    assert b.x == 960 - 100 && b.y == 540 - 50
+    let st2 = default_state(LAYER_TOP)
+    st2.anchor = ANCHOR_RIGHT | ANCHOR_BOTTOM
+    st2.desired_width = 200
+    st2.desired_height = 100
+    st2.margin_right = 10
+    st2.margin_bottom = 20
+    let b2 = arrange_one(st2, full)
+    assert b2.x == 1920 - 200 - 10 && b2.y == 1080 - 100 - 20
+    // exclusive_zone -1 uses full area even after shrink
+    let st3 = default_state(LAYER_TOP)
+    st3.anchor = ANCHOR_TOP | ANCHOR_LEFT
+    st3.desired_width = 50
+    st3.desired_height = 50
+    st3.exclusive_zone = -1
+    let b3 = arrange_one(st3, wlood.util.box.Box { x: 64, y: 44, width: 100, height: 100 })
+    assert b3.x == 64 && b3.y == 44
+    // output removal closes surfaces
+    output_removed(mut mgr, "DP-1")
+    assert mgr.surfaces[pi].destroyed && mgr.surfaces[di].destroyed
+}

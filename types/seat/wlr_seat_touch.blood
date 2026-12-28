@@ -1,0 +1,499 @@
+/// Converted from wlroots `types/seat/wlr_seat_touch.c`:
+/// touch points by id (down creates, up destroys), implicit
+/// grab (first point's serial/id latched), motion routing with
+/// the default grab's focus rule, point focus (enter) for
+/// grabs, frame batching via needs_touch_frame, cancel, and
+/// grab-serial validation.
+///
+/// Adaptations: points live in Seat.touch_state.points (ids,
+/// not pointers); surface/client destroy listeners become the
+/// explicit `point_surface_destroyed` / removal on up/cancel
+/// calls the compositor makes; wl_touch resources -> SeatEvent
+/// records; custom grabs (impl id != 0) receive
+/// GrabDispatchTouch records. For a custom grab the down
+/// dispatch cannot return the serial C's vtable returns, so
+/// notify_down keeps the point with serial 0 for custom grabs
+/// (documented adaptation) and latches grab serial/id only on
+/// the default path.
+namespace wlood.types.seat.wlr_seat_touch
+
+pub struct TouchResult {
+    pub serial: u32,
+    pub events: Vec<wlood.types.seat.wlr_seat.SeatEvent>,
+}
+
+pub struct ValidateResult {
+    pub ok: bool,
+    pub point: Option<wlood.types.seat.wlr_seat.TouchPoint>,
+}
+
+fn point_index(seat: wlood.types.seat.wlr_seat.Seat, touch_id: i32) -> i64 {
+    let i = 0u64
+    while i < seat.touch_state.points.len() {
+        if seat.touch_state.points[i].touch_id == touch_id {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+/// wlr_seat_touch_get_point.
+pub fn get_point(seat: wlood.types.seat.wlr_seat.Seat, touch_id: i32) -> Option<wlood.types.seat.wlr_seat.TouchPoint> {
+    let idx = point_index(seat, touch_id)
+    if idx < 0 {
+        return Option.None
+    }
+    Option.Some(seat.touch_state.points[idx.to_u64()])
+}
+
+pub fn num_points(seat: wlood.types.seat.wlr_seat.Seat) -> u64 {
+    seat.touch_state.points.len()
+}
+
+pub fn has_grab(seat: wlood.types.seat.wlr_seat.Seat) -> bool {
+    seat.touch_state.grab_impl != 0
+}
+
+/// wlr_surface_accepts_touch: the surface's client exists and
+/// has at least one touch resource.
+pub fn surface_accepts_touch(seat: wlood.types.seat.wlr_seat.Seat, surface_id: u64) -> bool {
+    let client_id = wlood.types.seat.wlr_seat.surface_client(seat, surface_id)
+    if client_id == 0 {
+        return false
+    }
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, client_id)
+    if idx < 0 {
+        return false
+    }
+    seat.clients[idx.to_u64()].n_touches > 0
+}
+
+fn set_needs_frame(mut seat: wlood.types.seat.wlr_seat.Seat, client_id: u64) {
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, client_id)
+    if idx >= 0 {
+        seat.clients[idx.to_u64()].needs_touch_frame = true
+    }
+}
+
+fn grab_dispatch(seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, point: wlood.types.seat.wlr_seat.TouchPoint, state: u32) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabDispatchTouch, point.client_id, point.surface_id, 0)
+    ev.grab_impl = seat.touch_state.grab_impl
+    ev.time_msec = time_msec
+    ev.touch_id = point.touch_id
+    ev.sx = point.sx
+    ev.sy = point.sy
+    ev.state = state
+    events.push(move ev)
+    events
+}
+
+/// wlr_seat_touch_send_down (direct; point must exist).
+pub fn send_down(mut seat: wlood.types.seat.wlr_seat.Seat, surface_id: u64, time_msec: u32, touch_id: i32, sx: f64, sy: f64) -> TouchResult {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let idx = point_index(seat, touch_id)
+    if idx < 0 {
+        return TouchResult { serial: 0, events }
+    }
+    let point = seat.touch_state.points[idx.to_u64()]
+    let serial = wlood.types.seat.wlr_seat.next_serial(mut seat, point.client_id)
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.TouchDown, point.client_id, surface_id, serial)
+    ev.time_msec = time_msec
+    ev.touch_id = touch_id
+    ev.sx = sx
+    ev.sy = sy
+    events.push(move ev)
+    set_needs_frame(mut seat, point.client_id)
+    TouchResult { serial, events }
+}
+
+/// wlr_seat_touch_send_up (direct; point must exist).
+pub fn send_up(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, touch_id: i32) -> TouchResult {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let idx = point_index(seat, touch_id)
+    if idx < 0 {
+        return TouchResult { serial: 0, events }
+    }
+    let point = seat.touch_state.points[idx.to_u64()]
+    let serial = wlood.types.seat.wlr_seat.next_serial(mut seat, point.client_id)
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.TouchUp, point.client_id, point.surface_id, serial)
+    ev.time_msec = time_msec
+    ev.touch_id = touch_id
+    events.push(move ev)
+    set_needs_frame(mut seat, point.client_id)
+    TouchResult { serial, events }
+}
+
+/// wlr_seat_touch_send_motion (direct; point must exist).
+pub fn send_motion(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, touch_id: i32, sx: f64, sy: f64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let idx = point_index(seat, touch_id)
+    if idx < 0 {
+        return events
+    }
+    let point = seat.touch_state.points[idx.to_u64()]
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.TouchMotion, point.client_id, point.surface_id, 0)
+    ev.time_msec = time_msec
+    ev.touch_id = touch_id
+    ev.sx = sx
+    ev.sy = sy
+    events.push(move ev)
+    set_needs_frame(mut seat, point.client_id)
+    events
+}
+
+/// wlr_seat_touch_send_cancel (direct).
+pub fn send_cancel(seat: wlood.types.seat.wlr_seat.Seat, client_id: u64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    events.push(wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.TouchCancel, client_id, 0, 0))
+    events
+}
+
+/// wlr_seat_touch_send_frame: frame to every client flagged
+/// needs_touch_frame, then clear the flags.
+pub fn send_frame(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let i = 0u64
+    while i < seat.clients.len() {
+        if seat.clients[i].needs_touch_frame {
+            let cid = seat.clients[i].client_id
+            seat.clients[i].needs_touch_frame = false
+            events.push(wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.TouchFrame, cid, 0, 0))
+        }
+        i = i + 1
+    }
+    events
+}
+
+fn remove_point(mut seat: wlood.types.seat.wlr_seat.Seat, touch_id: i32) {
+    let kept: Vec<wlood.types.seat.wlr_seat.TouchPoint> = std.Vec.new()
+    for p in seat.touch_state.points.view_of() {
+        if p.touch_id != touch_id {
+            kept.push(p)
+        }
+    }
+    seat.touch_state.points = kept
+}
+
+/// touch_point_create gate + wlr_seat_touch_notify_down
+/// (grab-aware). Fails (serial 0, no point) when the surface's
+/// client has no touch resource, as in C.
+pub fn notify_down(mut seat: wlood.types.seat.wlr_seat.Seat, surface_id: u64, time_msec: u32, touch_id: i32, sx: f64, sy: f64) -> TouchResult {
+    let empty: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let client_id = wlood.types.seat.wlr_seat.surface_client(seat, surface_id)
+    if client_id == 0 || !surface_accepts_touch(seat, surface_id) {
+        return TouchResult { serial: 0, events: empty }
+    }
+    if point_index(seat, touch_id) >= 0 {
+        return TouchResult { serial: 0, events: empty }
+    }
+    let point = wlood.types.seat.wlr_seat.TouchPoint { touch_id, surface_id, client_id, focus_surface_id: 0, focus_client_id: 0, sx, sy }
+    seat.touch_state.points.push(point)
+    let result = if seat.touch_state.grab_impl == 0 {
+        send_down(mut seat, surface_id, time_msec, touch_id, sx, sy)
+    } else {
+        TouchResult { serial: 0, events: grab_dispatch(seat, time_msec, point, 1) }
+    }
+    if seat.touch_state.grab_impl == 0 && result.serial == 0 {
+        remove_point(mut seat, touch_id)
+        return result
+    }
+    if result.serial != 0 && seat.touch_state.points.len() == 1u64 {
+        seat.touch_state.grab_serial = result.serial
+        seat.touch_state.grab_id = touch_id
+    }
+    result
+}
+
+/// wlr_seat_touch_notify_up (grab-aware): sends up, then the
+/// point is destroyed.
+pub fn notify_up(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, touch_id: i32) -> TouchResult {
+    let empty: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let idx = point_index(seat, touch_id)
+    if idx < 0 {
+        return TouchResult { serial: 0, events: empty }
+    }
+    let point = seat.touch_state.points[idx.to_u64()]
+    let result = if seat.touch_state.grab_impl == 0 {
+        send_up(mut seat, time_msec, touch_id)
+    } else {
+        TouchResult { serial: 0, events: grab_dispatch(seat, time_msec, point, 0) }
+    }
+    remove_point(mut seat, touch_id)
+    result
+}
+
+/// wlr_seat_touch_notify_motion (grab-aware): updates the
+/// point's position first; the default grab only forwards
+/// motion when the point has no focus surface or focus is the
+/// owning surface (C's default_touch_motion rule).
+pub fn notify_motion(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, touch_id: i32, sx: f64, sy: f64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let empty: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let idx = point_index(seat, touch_id)
+    if idx < 0 {
+        return empty
+    }
+    let pidx = idx.to_u64()
+    let point = seat.touch_state.points[pidx]
+    point.sx = sx
+    point.sy = sy
+    seat.touch_state.points[pidx] = point
+    if seat.touch_state.grab_impl != 0 {
+        return grab_dispatch(seat, time_msec, point, 2)
+    }
+    if point.focus_surface_id == 0 || point.focus_surface_id == point.surface_id {
+        return send_motion(mut seat, time_msec, touch_id, sx, sy)
+    }
+    empty
+}
+
+/// wlr_seat_touch_notify_frame (grab-aware).
+pub fn notify_frame(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    if seat.touch_state.grab_impl == 0 {
+        send_frame(mut seat)
+    } else {
+        let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabDispatchTouch, 0, 0, 0)
+        ev.grab_impl = seat.touch_state.grab_impl
+        ev.state = 3
+        let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+        events.push(move ev)
+        events
+    }
+}
+
+/// wlr_seat_touch_notify_cancel (grab-aware): cancel record to
+/// the client, then destroy all of that client's points.
+pub fn notify_cancel(mut seat: wlood.types.seat.wlr_seat.Seat, client_id: u64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events = if seat.touch_state.grab_impl == 0 {
+        send_cancel(seat, client_id)
+    } else {
+        let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabDispatchTouch, client_id, 0, 0)
+        ev.grab_impl = seat.touch_state.grab_impl
+        ev.state = 4
+        let out: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+        out.push(move ev)
+        out
+    }
+    let kept: Vec<wlood.types.seat.wlr_seat.TouchPoint> = std.Vec.new()
+    for p in seat.touch_state.points.view_of() {
+        if p.client_id != client_id {
+            kept.push(p)
+        }
+    }
+    seat.touch_state.points = kept
+    events
+}
+
+/// wlr_seat_touch_point_focus: move a point's focus to a new
+/// surface (only when that surface's client accepts touch).
+/// On change the grab's enter fires; the default grab's enter
+/// is a no-op in C, so the default path returns no record.
+pub fn point_focus(mut seat: wlood.types.seat.wlr_seat.Seat, surface_id: u64, time_msec: u32, touch_id: i32, sx: f64, sy: f64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let empty: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    let idx = point_index(seat, touch_id)
+    if idx < 0 || surface_id == 0 {
+        return empty
+    }
+    let pidx = idx.to_u64()
+    if seat.touch_state.points[pidx].focus_surface_id == surface_id {
+        return empty
+    }
+    let client_id = wlood.types.seat.wlr_seat.surface_client(seat, surface_id)
+    if client_id == 0 || !surface_accepts_touch(seat, surface_id) {
+        return empty
+    }
+    let point = seat.touch_state.points[pidx]
+    point.focus_surface_id = surface_id
+    point.focus_client_id = client_id
+    point.sx = sx
+    point.sy = sy
+    seat.touch_state.points[pidx] = point
+    if seat.touch_state.grab_impl != 0 {
+        let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabDispatchTouch, client_id, surface_id, 0)
+        ev.grab_impl = seat.touch_state.grab_impl
+        ev.time_msec = time_msec
+        ev.touch_id = touch_id
+        ev.state = 5
+        let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+        events.push(move ev)
+        return events
+    }
+    empty
+}
+
+/// wlr_seat_touch_point_clear_focus.
+pub fn point_clear_focus(mut seat: wlood.types.seat.wlr_seat.Seat, touch_id: i32) -> bool {
+    let idx = point_index(seat, touch_id)
+    if idx < 0 {
+        return false
+    }
+    let pidx = idx.to_u64()
+    let point = seat.touch_state.points[pidx]
+    point.focus_surface_id = 0
+    point.focus_client_id = 0
+    seat.touch_state.points[pidx] = point
+    true
+}
+
+/// wlr_seat_touch_notify_clear_focus (grab-aware): default
+/// grab clears the point focus; custom grabs get a dispatch.
+pub fn notify_clear_focus(mut seat: wlood.types.seat.wlr_seat.Seat, time_msec: u32, touch_id: i32) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let idx = point_index(seat, touch_id)
+    if idx < 0 {
+        return Vec.new()
+    }
+    if seat.touch_state.grab_impl == 0 {
+        let _cleared = point_clear_focus(mut seat, touch_id)
+        return Vec.new()
+    }
+    let point = seat.touch_state.points[idx.to_u64()]
+    let _t = time_msec
+    grab_dispatch(seat, time_msec, point, 6)
+}
+
+/// touch_point_handle_surface_destroy: the owning surface went
+/// away; the point survives (destroyed on up) with surface 0.
+pub fn point_surface_destroyed(mut seat: wlood.types.seat.wlr_seat.Seat, touch_id: i32) {
+    let idx = point_index(seat, touch_id)
+    if idx >= 0 {
+        let pidx = idx.to_u64()
+        let point = seat.touch_state.points[pidx]
+        point.surface_id = 0
+        seat.touch_state.points[pidx] = point
+    }
+}
+
+/// wlr_seat_touch_start_grab.
+pub fn start_grab(mut seat: wlood.types.seat.wlr_seat.Seat, grab_impl: u64, grab_data: u64) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    seat.touch_state.grab_impl = grab_impl
+    seat.touch_state.grab_data = grab_data
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabBeginTouch, 0, 0, 0)
+    ev.grab_impl = grab_impl
+    events.push(move ev)
+    events
+}
+
+/// wlr_seat_touch_end_grab.
+pub fn end_grab(mut seat: wlood.types.seat.wlr_seat.Seat) -> Vec<wlood.types.seat.wlr_seat.SeatEvent> {
+    let events: Vec<wlood.types.seat.wlr_seat.SeatEvent> = std.Vec.new()
+    if seat.touch_state.grab_impl == 0 {
+        return events
+    }
+    let old = seat.touch_state.grab_impl
+    seat.touch_state.grab_impl = 0
+    seat.touch_state.grab_data = 0
+    let ev = wlood.types.seat.wlr_seat.new_event(wlood.types.seat.wlr_seat.EventKind.GrabEndTouch, 0, 0, 0)
+    ev.grab_impl = old
+    events.push(move ev)
+    events
+}
+
+/// wlr_seat_validate_touch_grab_serial.
+pub fn validate_grab_serial(seat: wlood.types.seat.wlr_seat.Seat, origin_surface_id: u64, serial: u32) -> ValidateResult {
+    if seat.touch_state.points.len() != 1u64 || seat.touch_state.grab_serial != serial {
+        return ValidateResult { ok: false, point: Option.None }
+    }
+    let point = seat.touch_state.points[0]
+    if origin_surface_id != 0 && point.surface_id != origin_surface_id {
+        return ValidateResult { ok: false, point: Option.None }
+    }
+    ValidateResult { ok: true, point: Option.Some(point) }
+}
+
+/// seat_client_create_touch: count the resource; inert
+/// (destroyed) when the touch capability is absent.
+pub fn create_touch(mut seat: wlood.types.seat.wlr_seat.Seat, client_id: u64, version: u32) {
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, client_id)
+    if idx < 0 {
+        return
+    }
+    let cidx = idx.to_u64()
+    seat.clients[cidx].n_touches = seat.clients[cidx].n_touches + 1
+    seat.clients[cidx].touch_version = version
+    if (seat.capabilities & wlood.types.seat.wlr_seat.CAP_TOUCH) == 0 {
+        seat.clients[cidx].n_touches = seat.clients[cidx].n_touches - 1
+    }
+}
+
+/// seat_client_destroy_touch.
+pub fn destroy_touch(mut seat: wlood.types.seat.wlr_seat.Seat, client_id: u64) {
+    let idx = wlood.types.seat.wlr_seat.client_index(seat, client_id)
+    if idx >= 0 {
+        let cidx = idx.to_u64()
+        if seat.clients[cidx].n_touches > 0 {
+            seat.clients[cidx].n_touches = seat.clients[cidx].n_touches - 1
+        }
+    }
+}
+
+test "touch: down/motion/up lifecycle, frame batching, cancel" {
+    let seat = wlood.types.seat.wlr_seat.create_seat(1, "seat0")
+    wlood.types.seat.wlr_seat.set_capabilities(mut seat, wlood.types.seat.wlr_seat.CAP_TOUCH)
+    wlood.types.seat.wlr_seat.bind_client(mut seat, 100)
+    wlood.types.seat.wlr_seat.register_surface(mut seat, 42, 100)
+    // no touch resource yet: down rejected.
+    let r = notify_down(mut seat, 42, 1, 5, 10.0, 10.0)
+    assert r.serial == 0 && num_points(seat) == 0
+    create_touch(mut seat, 100, 6)
+    assert surface_accepts_touch(seat, 42)
+    let r = notify_down(mut seat, 42, 2, 5, 10.0, 10.0)
+    assert r.serial != 0 && r.events.len() == 1 && r.events[0].kind == wlood.types.seat.wlr_seat.EventKind.TouchDown
+    let serial = r.serial
+    assert num_points(seat) == 1
+    assert seat.touch_state.grab_serial == serial && seat.touch_state.grab_id == 5
+    let v = validate_grab_serial(seat, 42, serial)
+    assert v.ok
+    assert !validate_grab_serial(seat, 43, serial).ok
+    assert !validate_grab_serial(seat, 42, serial + 1u32).ok
+    let _e = notify_down(mut seat, 42, 3, 6, 20.0, 20.0)
+    assert num_points(seat) == 2
+    assert !validate_grab_serial(seat, 0, serial).ok
+    let evs = notify_motion(mut seat, 4, 5, 12.0, 10.0)
+    assert evs.len() == 1 && evs[0].sx == 12.0
+    let evs = notify_frame(mut seat)
+    assert evs.len() == 1 && evs[0].kind == wlood.types.seat.wlr_seat.EventKind.TouchFrame
+    // second frame: nothing flagged.
+    let evs = notify_frame(mut seat)
+    assert evs.len() == 0
+    // unknown ids are silent.
+    assert notify_up(mut seat, 5, 99).serial == 0
+    assert notify_motion(mut seat, 5, 99, 0.0, 0.0).len() == 0
+    let r = notify_up(mut seat, 6, 5)
+    assert r.serial != 0 && num_points(seat) == 1
+    assert get_point(seat, 5).is_none()
+    // focus routing: motion suppressed while focus elsewhere.
+    let _e = point_focus(mut seat, 42, 7, 6, 20.0, 20.0)
+    let focused = get_point(seat, 6)
+    assert focused.is_some()
+    // focus surface == owning surface: motion forwards.
+    let evs = notify_motion(mut seat, 8, 6, 21.0, 20.0)
+    assert evs.len() == 1
+    let _cleared = point_clear_focus(mut seat, 6)
+    assert get_point(seat, 6).is_some()
+    // cancel drops the client's remaining points.
+    let evs = notify_cancel(mut seat, 100)
+    assert evs.len() == 1 && evs[0].kind == wlood.types.seat.wlr_seat.EventKind.TouchCancel
+    assert num_points(seat) == 0
+}
+
+test "touch: custom grab dispatch and surface destroy" {
+    let seat = wlood.types.seat.wlr_seat.create_seat(1, "seat0")
+    wlood.types.seat.wlr_seat.set_capabilities(mut seat, wlood.types.seat.wlr_seat.CAP_TOUCH)
+    wlood.types.seat.wlr_seat.bind_client(mut seat, 100)
+    wlood.types.seat.wlr_seat.register_surface(mut seat, 42, 100)
+    create_touch(mut seat, 100, 6)
+    let evs = start_grab(mut seat, 88, 0)
+    assert evs.len() == 1 && has_grab(seat)
+    let r = notify_down(mut seat, 42, 1, 5, 10.0, 10.0)
+    assert r.serial == 0 && r.events.len() == 1 && r.events[0].kind == wlood.types.seat.wlr_seat.EventKind.GrabDispatchTouch
+    assert num_points(seat) == 1
+    point_surface_destroyed(mut seat, 5)
+    let p = get_point(seat, 5)
+    assert p.is_some() && p.unwrap_or(wlood.types.seat.wlr_seat.TouchPoint { touch_id: 0, surface_id: 9, client_id: 0, focus_surface_id: 0, focus_client_id: 0, sx: 0.0, sy: 0.0 }).surface_id == 0
+    let evs = end_grab(mut seat)
+    assert evs.len() == 1 && !has_grab(seat)
+    let r = notify_up(mut seat, 2, 5)
+    assert r.serial != 0 && num_points(seat) == 0
+}

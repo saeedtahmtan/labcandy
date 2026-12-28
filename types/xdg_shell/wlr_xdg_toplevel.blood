@@ -1,0 +1,678 @@
+/// Converted from wlroots `types/xdg_shell/wlr_xdg_toplevel.c`
+/// (+ toplevel structs in `include/wlr/types/wlr_xdg_shell.h`).
+///
+/// Adaptations (no wl_resource / wl_signal in Blood):
+/// - Toplevels live in a `Toplevels` manager keyed by xdg-surface id
+///   (house style, cf. wlr_xdg_decoration_v1); `parent` becomes a
+///   parent surface id + `has_parent`, loop detection walks the
+///   manager chain, and the parent-unmap listener becomes
+///   `handle_parent_unmapped`.
+/// - Signals (`request_maximize`, `request_move`, ...) become
+///   `Event` records appended to `mgr.events` for the caller to drain.
+/// - Protocol errors become returned error codes (0 = ok).
+/// - Scheduling a configure (`wlr_xdg_surface_schedule_configure`)
+///   returns `true` ("caller should schedule"); serial allocation
+///   and the configure list live in wlr_xdg_surface.blood.
+/// - The fullscreen-output destroy listener becomes
+///   `handle_fullscreen_output_destroyed(output_id)`.
+/// - UTF-8 validation of the title has no dedicated protocol error
+///   in Blood's str type (always valid UTF-8); titles are stored as-is.
+namespace wlood.types.xdg_shell.wlr_xdg_toplevel
+
+// wlr/util/edges.h
+pub const EDGE_TOP: u64 = 1
+pub const EDGE_BOTTOM: u64 = 2
+pub const EDGE_LEFT: u64 = 4
+pub const EDGE_RIGHT: u64 = 8
+
+// enum wlr_xdg_toplevel_wm_capabilities (wlr bitmask).
+pub const WM_CAP_WINDOW_MENU: u64 = 1
+pub const WM_CAP_MAXIMIZE: u64 = 2
+pub const WM_CAP_FULLSCREEN: u64 = 4
+pub const WM_CAP_MINIMIZE: u64 = 8
+
+// enum wlr_xdg_toplevel_configure_field.
+pub const CONFIGURE_BOUNDS: u64 = 1
+pub const CONFIGURE_WM_CAPABILITIES: u64 = 2
+
+// xdg_toplevel.state protocol values.
+pub const STATE_MAXIMIZED: u64 = 1
+pub const STATE_FULLSCREEN: u64 = 2
+pub const STATE_RESIZING: u64 = 3
+pub const STATE_ACTIVATED: u64 = 4
+pub const STATE_TILED_LEFT: u64 = 5
+pub const STATE_TILED_RIGHT: u64 = 6
+pub const STATE_TILED_TOP: u64 = 7
+pub const STATE_TILED_BOTTOM: u64 = 8
+pub const STATE_SUSPENDED: u64 = 9
+pub const STATE_CONSTRAINED_LEFT: u64 = 10
+pub const STATE_CONSTRAINED_RIGHT: u64 = 11
+pub const STATE_CONSTRAINED_TOP: u64 = 12
+pub const STATE_CONSTRAINED_BOTTOM: u64 = 13
+
+// xdg_toplevel.wm_capabilities protocol values.
+pub const PROTO_CAP_WINDOW_MENU: u64 = 1
+pub const PROTO_CAP_MAXIMIZE: u64 = 2
+pub const PROTO_CAP_FULLSCREEN: u64 = 4
+pub const PROTO_CAP_MINIMIZE: u64 = 8
+
+// xdg_toplevel.resize_edge protocol values.
+pub const RESIZE_NONE: u64 = 0
+pub const RESIZE_TOP: u64 = 1
+pub const RESIZE_BOTTOM: u64 = 2
+pub const RESIZE_LEFT: u64 = 4
+pub const RESIZE_TOP_LEFT: u64 = 5
+pub const RESIZE_BOTTOM_LEFT: u64 = 6
+pub const RESIZE_RIGHT: u64 = 8
+pub const RESIZE_TOP_RIGHT: u64 = 9
+pub const RESIZE_BOTTOM_RIGHT: u64 = 10
+
+// xdg_toplevel.error.
+pub const ERR_INVALID_RESIZE_EDGE: u64 = 0
+pub const ERR_INVALID_PARENT: u64 = 1
+pub const ERR_INVALID_SIZE: u64 = 2
+pub const ERR_OK: u64 = 0
+// xdg_surface.error not_constructed (reported on the base resource).
+pub const ERR_NOT_CONSTRUCTED: u64 = 1
+
+// Event kinds emitted into Toplevels.events.
+pub const EV_DESTROY: i64 = 0
+pub const EV_REQUEST_MAXIMIZE: i64 = 1
+pub const EV_REQUEST_FULLSCREEN: i64 = 2
+pub const EV_REQUEST_MINIMIZE: i64 = 3
+pub const EV_REQUEST_MOVE: i64 = 4
+pub const EV_REQUEST_RESIZE: i64 = 5
+pub const EV_REQUEST_SHOW_WINDOW_MENU: i64 = 6
+pub const EV_SET_PARENT: i64 = 7
+pub const EV_SET_TITLE: i64 = 8
+pub const EV_SET_APP_ID: i64 = 9
+pub const EV_CLOSE: i64 = 10
+
+@derive(Copy)
+pub struct ToplevelState {
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub resizing: bool,
+    pub activated: bool,
+    pub suspended: bool,
+    pub tiled: u64,
+    pub constrained: u64,
+    pub width: i64,
+    pub height: i64,
+    pub max_width: i64,
+    pub max_height: i64,
+    pub min_width: i64,
+    pub min_height: i64,
+}
+
+pub fn new_state() -> ToplevelState {
+    ToplevelState {
+        maximized: false, fullscreen: false, resizing: false, activated: false,
+        suspended: false, tiled: 0, constrained: 0, width: 0, height: 0,
+        max_width: 0, max_height: 0, min_width: 0, min_height: 0,
+    }
+}
+
+@derive(Copy)
+pub struct ToplevelConfigure {
+    pub fields: u64,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub resizing: bool,
+    pub activated: bool,
+    pub suspended: bool,
+    pub tiled: u64,
+    pub constrained: u64,
+    pub width: i64,
+    pub height: i64,
+    pub bounds_width: i64,
+    pub bounds_height: i64,
+    pub wm_capabilities: u64,
+}
+
+pub fn new_configure() -> ToplevelConfigure {
+    ToplevelConfigure {
+        fields: 0, maximized: false, fullscreen: false, resizing: false,
+        activated: false, suspended: false, tiled: 0, constrained: 0,
+        width: 0, height: 0, bounds_width: 0, bounds_height: 0, wm_capabilities: 0,
+    }
+}
+
+@derive(Copy)
+pub struct Requested {
+    pub maximized: bool,
+    pub minimized: bool,
+    pub fullscreen: bool,
+    pub fullscreen_output_id: u64,
+    pub has_fullscreen_output: bool,
+}
+
+pub struct Toplevel {
+    pub surface_id: u64,
+    pub parent_id: u64,
+    pub has_parent: bool,
+    pub parent_mapped: bool,
+    pub current: ToplevelState,
+    pub pending: ToplevelState,
+    pub scheduled: ToplevelConfigure,
+    pub requested: Requested,
+    pub title: str,
+    pub app_id: str,
+    pub destroyed: bool,
+    pub close_sent: bool,
+}
+
+@derive(Copy)
+pub struct Event {
+    pub kind: i64,
+    pub surface_id: u64,
+    pub seat_id: u64,
+    pub serial: u64,
+    pub x: i64,
+    pub y: i64,
+    pub edges: u64,
+}
+
+/// What `send_xdg_toplevel_configure` would put on the wire.
+pub struct WireConfigure {
+    pub width: i64,
+    pub height: i64,
+    pub states: Vec<u64>,
+    pub bounds_sent: bool,
+    pub bounds_width: i64,
+    pub bounds_height: i64,
+    pub caps_sent: bool,
+    pub caps: Vec<u64>,
+}
+
+pub struct Toplevels {
+    pub items: Vec<Toplevel>,
+    pub events: Vec<Event>,
+}
+
+pub fn new_manager() -> Toplevels {
+    Toplevels { items: std.Vec.new(), events: std.Vec.new() }
+}
+
+pub fn find(mgr: Toplevels, surface_id: u64) -> i64 {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].surface_id == surface_id && !mgr.items[i].destroyed {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn push_event(mut mgr: Toplevels, kind: i64, surface_id: u64, seat_id: u64, serial: u64, x: i64, y: i64, edges: u64) {
+    mgr.events.push(Event { kind, surface_id, seat_id, serial, x, y, edges })
+}
+
+pub fn drain_events(mut mgr: Toplevels) -> Vec<Event> {
+    let out = mgr.events.clone()
+    mgr.events = std.Vec.new()
+    out
+}
+
+/// create_xdg_toplevel. `shell_version >= 5` seeds the initial WM
+/// capabilities in the scheduled configure (C checks the shell version).
+pub fn create_toplevel(mut mgr: Toplevels, surface_id: u64, shell_version: u64) -> u64 {
+    let at = mgr.items.len()
+    let top = Toplevel {
+        surface_id, parent_id: 0, has_parent: false, parent_mapped: false,
+        current: new_state(), pending: new_state(), scheduled: new_configure(),
+        requested: Requested { maximized: false, minimized: false, fullscreen: false, fullscreen_output_id: 0, has_fullscreen_output: false },
+        title: "".clone(), app_id: "".clone(), destroyed: false, close_sent: false,
+    }
+    mgr.items.push(top)
+    if shell_version >= 5 {
+        mgr.items[at].scheduled.wm_capabilities = WM_CAP_WINDOW_MENU | WM_CAP_MAXIMIZE | WM_CAP_FULLSCREEN | WM_CAP_MINIMIZE
+        mgr.items[at].scheduled.fields = mgr.items[at].scheduled.fields | CONFIGURE_WM_CAPABILITIES
+    }
+    at
+}
+
+// -- ack / send configure --
+
+/// handle_xdg_toplevel_ack_configure: scheduled snapshot -> pending.
+pub fn handle_ack_configure(mut mgr: Toplevels, idx: u64, cfg: ToplevelConfigure) {
+    let p = mgr.items[idx].pending
+    p.maximized = cfg.maximized
+    p.fullscreen = cfg.fullscreen
+    p.resizing = cfg.resizing
+    p.activated = cfg.activated
+    p.tiled = cfg.tiled
+    p.constrained = cfg.constrained
+    p.suspended = cfg.suspended
+    p.width = cfg.width
+    p.height = cfg.height
+    mgr.items[idx].pending = p
+}
+
+/// send_xdg_toplevel_configure: snapshot scheduled, build wire
+/// states/caps/bounds (version-gated), clear scheduled.fields.
+pub fn send_configure(mut mgr: Toplevels, idx: u64, version: u64) -> WireConfigure {
+    let cfg = mgr.items[idx].scheduled
+    let wire = WireConfigure {
+        width: cfg.width, height: cfg.height, states: std.Vec.new(),
+        bounds_sent: false, bounds_width: cfg.bounds_width, bounds_height: cfg.bounds_height,
+        caps_sent: false, caps: std.Vec.new(),
+    }
+    // configure_bounds since version 4 in C (BOUNDS_SINCE_VERSION); caller gates via version param semantics: version is the resource version.
+    if (cfg.fields & CONFIGURE_BOUNDS) != 0 && version >= 4 {
+        wire.bounds_sent = true
+    }
+    if (cfg.fields & CONFIGURE_WM_CAPABILITIES) != 0 && version >= 5 {
+        wire.caps_sent = true
+        if (cfg.wm_capabilities & WM_CAP_WINDOW_MENU) != 0 { wire.caps.push(PROTO_CAP_WINDOW_MENU) }
+        if (cfg.wm_capabilities & WM_CAP_MAXIMIZE) != 0 { wire.caps.push(PROTO_CAP_MAXIMIZE) }
+        if (cfg.wm_capabilities & WM_CAP_FULLSCREEN) != 0 { wire.caps.push(PROTO_CAP_FULLSCREEN) }
+        if (cfg.wm_capabilities & WM_CAP_MINIMIZE) != 0 { wire.caps.push(PROTO_CAP_MINIMIZE) }
+    }
+    if cfg.maximized { wire.states.push(STATE_MAXIMIZED) }
+    if cfg.fullscreen { wire.states.push(STATE_FULLSCREEN) }
+    if cfg.resizing { wire.states.push(STATE_RESIZING) }
+    if cfg.activated { wire.states.push(STATE_ACTIVATED) }
+    if cfg.tiled != 0 && version >= 2 {
+        if (cfg.tiled & EDGE_LEFT) != 0 { wire.states.push(STATE_TILED_LEFT) }
+        if (cfg.tiled & EDGE_RIGHT) != 0 { wire.states.push(STATE_TILED_RIGHT) }
+        if (cfg.tiled & EDGE_TOP) != 0 { wire.states.push(STATE_TILED_TOP) }
+        if (cfg.tiled & EDGE_BOTTOM) != 0 { wire.states.push(STATE_TILED_BOTTOM) }
+    }
+    if cfg.suspended && version >= 6 { wire.states.push(STATE_SUSPENDED) }
+    if cfg.constrained != 0 && version >= 7 {
+        if (cfg.constrained & EDGE_LEFT) != 0 { wire.states.push(STATE_CONSTRAINED_LEFT) }
+        if (cfg.constrained & EDGE_RIGHT) != 0 { wire.states.push(STATE_CONSTRAINED_RIGHT) }
+        if (cfg.constrained & EDGE_TOP) != 0 { wire.states.push(STATE_CONSTRAINED_TOP) }
+        if (cfg.constrained & EDGE_BOTTOM) != 0 { wire.states.push(STATE_CONSTRAINED_BOTTOM) }
+    }
+    mgr.items[idx].scheduled.fields = 0
+    wire
+}
+
+/// handle_xdg_toplevel_client_commit: validate pending min/max size.
+pub fn handle_client_commit(mgr: Toplevels, idx: u64) -> u64 {
+    let p = mgr.items[idx].pending
+    if p.min_width < 0 || p.min_height < 0 || p.max_width < 0 || p.max_height < 0
+            || (p.max_width != 0 && p.max_width < p.min_width)
+            || (p.max_height != 0 && p.max_height < p.min_height) {
+        return ERR_INVALID_SIZE
+    }
+    ERR_OK
+}
+
+/// Synced move (wlr_surface_synced): current <- pending on commit.
+pub fn apply_commit(mut mgr: Toplevels, idx: u64) {
+    mgr.items[idx].current = mgr.items[idx].pending
+}
+
+// -- parent --
+
+/// wlr_xdg_toplevel_set_parent. Returns false on a loop (no change).
+pub fn set_parent(mut mgr: Toplevels, idx: u64, parent_surface_id: u64, has_parent: bool, parent_mapped: bool) -> bool {
+    if has_parent {
+        // Check for a loop walking the parent chain.
+        let iter_id = parent_surface_id
+        let has = true
+        while has {
+            if iter_id == mgr.items[idx].surface_id {
+                return false
+            }
+            let pi = find(mgr, iter_id)
+            if pi < 0 {
+                has = false
+            } else if mgr.items[pi.to_u64()].has_parent {
+                iter_id = mgr.items[pi.to_u64()].parent_id
+            } else {
+                has = false
+            }
+        }
+    }
+    if has_parent && parent_mapped {
+        mgr.items[idx].parent_id = parent_surface_id
+        mgr.items[idx].has_parent = true
+        mgr.items[idx].parent_mapped = true
+    } else {
+        mgr.items[idx].parent_id = 0
+        mgr.items[idx].has_parent = false
+        mgr.items[idx].parent_mapped = false
+    }
+    push_event(mut mgr, EV_SET_PARENT, mgr.items[idx].surface_id, 0, 0, 0, 0, 0)
+    true
+}
+
+/// xdg_toplevel_handle_set_parent: error code form.
+pub fn handle_set_parent(mut mgr: Toplevels, idx: u64, parent_surface_id: u64, has_parent: bool, parent_mapped: bool) -> u64 {
+    if !set_parent(mut mgr, idx, parent_surface_id, has_parent, parent_mapped) {
+        return ERR_INVALID_PARENT
+    }
+    ERR_OK
+}
+
+/// handle_parent_unmap: inherit the (mapped) grandparent, else none.
+pub fn handle_parent_unmapped(mut mgr: Toplevels, idx: u64) {
+    if !mgr.items[idx].has_parent {
+        return
+    }
+    let pi = find(mgr, mgr.items[idx].parent_id)
+    if pi < 0 {
+        mgr.items[idx].parent_id = 0
+        mgr.items[idx].has_parent = false
+        mgr.items[idx].parent_mapped = false
+        return
+    }
+    let gp_id = mgr.items[pi.to_u64()].parent_id
+    let gp_has = mgr.items[pi.to_u64()].has_parent
+    let gp_mapped = mgr.items[pi.to_u64()].parent_mapped
+    let _ok = set_parent(mut mgr, idx, gp_id, gp_has, gp_mapped)
+}
+
+// -- client request handlers --
+
+/// xdg_toplevel_handle_set_title.
+pub fn handle_set_title(mut mgr: Toplevels, idx: u64, title: str) {
+    mgr.items[idx].title = title.clone()
+    push_event(mut mgr, EV_SET_TITLE, mgr.items[idx].surface_id, 0, 0, 0, 0, 0)
+}
+
+/// xdg_toplevel_handle_set_app_id.
+pub fn handle_set_app_id(mut mgr: Toplevels, idx: u64, app_id: str) {
+    mgr.items[idx].app_id = app_id.clone()
+    push_event(mut mgr, EV_SET_APP_ID, mgr.items[idx].surface_id, 0, 0, 0, 0, 0)
+}
+
+/// xdg_toplevel_handle_set_max_size / set_min_size.
+pub fn handle_set_max_size(mut mgr: Toplevels, idx: u64, width: i64, height: i64) {
+    mgr.items[idx].pending.max_width = width
+    mgr.items[idx].pending.max_height = height
+}
+
+pub fn handle_set_min_size(mut mgr: Toplevels, idx: u64, width: i64, height: i64) {
+    mgr.items[idx].pending.min_width = width
+    mgr.items[idx].pending.min_height = height
+}
+
+fn resize_edge_is_valid(edges: u64) -> bool {
+    edges == RESIZE_NONE || edges == RESIZE_TOP || edges == RESIZE_BOTTOM || edges == RESIZE_LEFT
+        || edges == RESIZE_TOP_LEFT || edges == RESIZE_BOTTOM_LEFT || edges == RESIZE_RIGHT
+        || edges == RESIZE_TOP_RIGHT || edges == RESIZE_BOTTOM_RIGHT
+}
+
+/// xdg_toplevel_handle_move. `surface_configured` is base->configured.
+pub fn handle_move(mut mgr: Toplevels, idx: u64, seat_id: u64, serial: u64, surface_configured: bool, has_seat: bool) -> u64 {
+    if !surface_configured {
+        return ERR_NOT_CONSTRUCTED
+    }
+    if !has_seat {
+        return ERR_OK
+    }
+    push_event(mut mgr, EV_REQUEST_MOVE, mgr.items[idx].surface_id, seat_id, serial, 0, 0, 0)
+    ERR_OK
+}
+
+/// xdg_toplevel_handle_resize.
+pub fn handle_resize(mut mgr: Toplevels, idx: u64, seat_id: u64, serial: u64, edges: u64, surface_configured: bool, has_seat: bool) -> u64 {
+    if !resize_edge_is_valid(edges) {
+        return ERR_INVALID_RESIZE_EDGE
+    }
+    if !surface_configured {
+        return ERR_NOT_CONSTRUCTED
+    }
+    if !has_seat {
+        return ERR_OK
+    }
+    push_event(mut mgr, EV_REQUEST_RESIZE, mgr.items[idx].surface_id, seat_id, serial, 0, 0, edges)
+    ERR_OK
+}
+
+/// xdg_toplevel_handle_show_window_menu.
+pub fn handle_show_window_menu(mut mgr: Toplevels, idx: u64, seat_id: u64, serial: u64, x: i64, y: i64, surface_configured: bool, has_seat: bool) -> u64 {
+    if !surface_configured {
+        return ERR_NOT_CONSTRUCTED
+    }
+    if !has_seat {
+        return ERR_OK
+    }
+    push_event(mut mgr, EV_REQUEST_SHOW_WINDOW_MENU, mgr.items[idx].surface_id, seat_id, serial, x, y, 0)
+    ERR_OK
+}
+
+/// xdg_toplevel_handle_set_maximized / unset_maximized.
+pub fn handle_set_maximized(mut mgr: Toplevels, idx: u64, maximized: bool) {
+    mgr.items[idx].requested.maximized = maximized
+    push_event(mut mgr, EV_REQUEST_MAXIMIZE, mgr.items[idx].surface_id, 0, 0, 0, 0, 0)
+}
+
+/// store_fullscreen_requested + set/unset_fullscreen handlers.
+/// `output_id`/`has_output` model the optional wl_output.
+pub fn handle_set_fullscreen(mut mgr: Toplevels, idx: u64, fullscreen: bool, output_id: u64, has_output: bool) {
+    mgr.items[idx].requested.fullscreen = fullscreen
+    mgr.items[idx].requested.fullscreen_output_id = output_id
+    mgr.items[idx].requested.has_fullscreen_output = has_output && fullscreen
+    push_event(mut mgr, EV_REQUEST_FULLSCREEN, mgr.items[idx].surface_id, 0, 0, 0, 0, 0)
+}
+
+/// handle_fullscreen_output_destroy.
+pub fn handle_fullscreen_output_destroyed(mut mgr: Toplevels, output_id: u64) {
+    let i = 0u64
+    while i < mgr.items.len() {
+        if mgr.items[i].requested.has_fullscreen_output && mgr.items[i].requested.fullscreen_output_id == output_id {
+            mgr.items[i].requested.fullscreen_output_id = 0
+            mgr.items[i].requested.has_fullscreen_output = false
+        }
+        i = i + 1
+    }
+}
+
+/// xdg_toplevel_handle_set_minimized.
+pub fn handle_set_minimized(mut mgr: Toplevels, idx: u64) {
+    mgr.items[idx].requested.minimized = true
+    push_event(mut mgr, EV_REQUEST_MINIMIZE, mgr.items[idx].surface_id, 0, 0, 0, 0, 0)
+}
+
+// -- compositor-side configure setters (return "schedule requested") --
+
+/// wlr_xdg_toplevel_configure.
+pub fn configure(mut mgr: Toplevels, idx: u64, cfg: ToplevelConfigure) -> bool {
+    let s = mgr.items[idx].scheduled
+    s.width = cfg.width
+    s.height = cfg.height
+    s.maximized = cfg.maximized
+    s.fullscreen = cfg.fullscreen
+    s.resizing = cfg.resizing
+    s.activated = cfg.activated
+    s.suspended = cfg.suspended
+    s.tiled = cfg.tiled
+    if (cfg.fields & CONFIGURE_BOUNDS) != 0 {
+        s.fields = s.fields | CONFIGURE_BOUNDS
+        s.bounds_width = cfg.bounds_width
+        s.bounds_height = cfg.bounds_height
+    }
+    if (cfg.fields & CONFIGURE_WM_CAPABILITIES) != 0 {
+        s.fields = s.fields | CONFIGURE_WM_CAPABILITIES
+        s.wm_capabilities = cfg.wm_capabilities
+    }
+    mgr.items[idx].scheduled = s
+    true
+}
+
+pub fn set_size(mut mgr: Toplevels, idx: u64, width: i64, height: i64) -> bool {
+    mgr.items[idx].scheduled.width = width
+    mgr.items[idx].scheduled.height = height
+    true
+}
+
+pub fn set_activated(mut mgr: Toplevels, idx: u64, activated: bool) -> bool {
+    mgr.items[idx].scheduled.activated = activated
+    true
+}
+
+pub fn set_maximized(mut mgr: Toplevels, idx: u64, maximized: bool) -> bool {
+    mgr.items[idx].scheduled.maximized = maximized
+    true
+}
+
+pub fn set_fullscreen(mut mgr: Toplevels, idx: u64, fullscreen: bool) -> bool {
+    mgr.items[idx].scheduled.fullscreen = fullscreen
+    true
+}
+
+pub fn set_resizing(mut mgr: Toplevels, idx: u64, resizing: bool) -> bool {
+    mgr.items[idx].scheduled.resizing = resizing
+    true
+}
+
+pub fn set_tiled(mut mgr: Toplevels, idx: u64, tiled: u64) -> bool {
+    mgr.items[idx].scheduled.tiled = tiled
+    true
+}
+
+pub fn set_bounds(mut mgr: Toplevels, idx: u64, width: i64, height: i64) -> bool {
+    mgr.items[idx].scheduled.fields = mgr.items[idx].scheduled.fields | CONFIGURE_BOUNDS
+    mgr.items[idx].scheduled.bounds_width = width
+    mgr.items[idx].scheduled.bounds_height = height
+    true
+}
+
+pub fn set_wm_capabilities(mut mgr: Toplevels, idx: u64, caps: u64) -> bool {
+    mgr.items[idx].scheduled.fields = mgr.items[idx].scheduled.fields | CONFIGURE_WM_CAPABILITIES
+    mgr.items[idx].scheduled.wm_capabilities = caps
+    true
+}
+
+pub fn set_suspended(mut mgr: Toplevels, idx: u64, suspended: bool) -> bool {
+    mgr.items[idx].scheduled.suspended = suspended
+    true
+}
+
+pub fn set_constrained(mut mgr: Toplevels, idx: u64, constrained: u64) -> bool {
+    mgr.items[idx].scheduled.constrained = constrained
+    true
+}
+
+/// wlr_xdg_toplevel_send_close.
+pub fn send_close(mut mgr: Toplevels, idx: u64) {
+    mgr.items[idx].close_sent = true
+    push_event(mut mgr, EV_CLOSE, mgr.items[idx].surface_id, 0, 0, 0, 0, 0)
+}
+
+// -- reset / destroy --
+
+/// reset_xdg_toplevel (unmap / role-object reset).
+pub fn reset_toplevel(mut mgr: Toplevels, idx: u64) {
+    mgr.items[idx].parent_id = 0
+    mgr.items[idx].has_parent = false
+    mgr.items[idx].parent_mapped = false
+    mgr.items[idx].title = "".clone()
+    mgr.items[idx].app_id = "".clone()
+    mgr.items[idx].requested.fullscreen_output_id = 0
+    mgr.items[idx].requested.has_fullscreen_output = false
+    mgr.items[idx].requested.fullscreen = false
+    mgr.items[idx].requested.maximized = false
+    mgr.items[idx].requested.minimized = false
+}
+
+/// destroy_xdg_toplevel.
+pub fn destroy_toplevel(mut mgr: Toplevels, idx: u64) {
+    reset_toplevel(mut mgr, idx)
+    mgr.items[idx].destroyed = true
+    push_event(mut mgr, EV_DESTROY, mgr.items[idx].surface_id, 0, 0, 0, 0, 0)
+}
+
+test "toplevel: state fields, requests, configure/ack flow" {
+    let mgr = new_manager()
+    let t = create_toplevel(mut mgr, 10, 6)
+    // initial WM capabilities seeded for shell version >= 5
+    assert mgr.items[t].scheduled.wm_capabilities == (WM_CAP_WINDOW_MENU | WM_CAP_MAXIMIZE | WM_CAP_FULLSCREEN | WM_CAP_MINIMIZE)
+    handle_set_title(mut mgr, t, "Hello".clone())
+    handle_set_app_id(mut mgr, t, "org.example".clone())
+    handle_set_min_size(mut mgr, t, 100, 50)
+    handle_set_max_size(mut mgr, t, 800, 600)
+    assert mgr.items[t].title == "Hello" && mgr.items[t].app_id == "org.example"
+    assert mgr.items[t].pending.min_width == 100 && mgr.items[t].pending.max_height == 600
+    assert handle_client_commit(mgr, t) == ERR_OK
+    // invalid min/max rejected on commit
+    handle_set_max_size(mut mgr, t, 50, 600)
+    assert handle_client_commit(mgr, t) == ERR_INVALID_SIZE
+    handle_set_max_size(mut mgr, t, 0, 0)
+    assert handle_client_commit(mgr, t) == ERR_OK
+    // requests before configure are protocol errors
+    assert handle_move(mut mgr, t, 1, 7, false, true) == ERR_NOT_CONSTRUCTED
+    assert handle_resize(mut mgr, t, 1, 7, 99, true, true) == ERR_INVALID_RESIZE_EDGE
+    assert handle_resize(mut mgr, t, 1, 7, RESIZE_TOP_LEFT, true, true) == ERR_OK
+    assert handle_move(mut mgr, t, 1, 8, true, true) == ERR_OK
+    handle_set_maximized(mut mgr, t, true)
+    handle_set_fullscreen(mut mgr, t, true, 55, true)
+    handle_set_minimized(mut mgr, t)
+    assert mgr.items[t].requested.maximized && mgr.items[t].requested.minimized
+    assert mgr.items[t].requested.fullscreen && mgr.items[t].requested.has_fullscreen_output
+    handle_fullscreen_output_destroyed(mut mgr, 55)
+    assert !mgr.items[t].requested.has_fullscreen_output
+    let evs = drain_events(mut mgr)
+    assert evs.len() == 7
+    assert evs[0].kind == EV_SET_TITLE
+    // configure -> wire states -> ack applies to pending
+    set_size(mut mgr, t, 640, 480)
+    set_activated(mut mgr, t, true)
+    set_maximized(mut mgr, t, true)
+    set_tiled(mut mgr, t, EDGE_LEFT | EDGE_TOP)
+    set_constrained(mut mgr, t, EDGE_RIGHT)
+    set_suspended(mut mgr, t, true)
+    set_bounds(mut mgr, t, 1920, 1080)
+    let wire = send_configure(mut mgr, t, 7)
+    assert wire.width == 640 && wire.height == 480
+    assert wire.bounds_sent && wire.bounds_width == 1920
+    assert wire.caps_sent && wire.caps.len() == 4
+    assert wire.states.len() == 6
+    assert wire.states[0] == STATE_MAXIMIZED && wire.states[1] == STATE_ACTIVATED
+    // scheduled fields cleared after send
+    assert mgr.items[t].scheduled.fields == 0
+    let cfg = ToplevelConfigure {
+        fields: 0, maximized: true, fullscreen: false, resizing: false, activated: true,
+        suspended: true, tiled: EDGE_LEFT | EDGE_TOP, constrained: EDGE_RIGHT,
+        width: 640, height: 480, bounds_width: 0, bounds_height: 0, wm_capabilities: 0,
+    }
+    handle_ack_configure(mut mgr, t, cfg)
+    assert mgr.items[t].pending.maximized && mgr.items[t].pending.activated && mgr.items[t].pending.suspended
+    assert mgr.items[t].pending.width == 640 && mgr.items[t].pending.tiled == (EDGE_LEFT | EDGE_TOP)
+    assert mgr.items[t].pending.constrained == EDGE_RIGHT
+    apply_commit(mut mgr, t)
+    assert mgr.items[t].current.width == 640
+    // version gating: tiled/suspended/constrained omitted on old versions
+    set_tiled(mut mgr, t, EDGE_LEFT)
+    set_suspended(mut mgr, t, true)
+    let wire_old = send_configure(mut mgr, t, 1)
+    assert wire_old.states.len() == 2
+    send_close(mut mgr, t)
+    assert mgr.items[t].close_sent
+}
+
+test "toplevel: parent loop detection and unmap fallback" {
+    let mgr = new_manager()
+    let a = create_toplevel(mut mgr, 1, 6)
+    let b = create_toplevel(mut mgr, 2, 6)
+    let c = create_toplevel(mut mgr, 3, 6)
+    assert set_parent(mut mgr, a, 2, true, true)
+    assert set_parent(mut mgr, b, 3, true, true)
+    // c parented to a would loop a->b->c->a
+    assert !set_parent(mut mgr, c, 1, true, true)
+    assert handle_set_parent(mut mgr, c, 1, true, true) == ERR_INVALID_PARENT
+    assert !mgr.items[c].has_parent
+    // loop check runs before the mapped check (as in C): still refused.
+    assert !set_parent(mut mgr, c, 1, true, false)
+    // unmapped non-looping parent is dropped to none (C: parent only kept when mapped)
+    assert set_parent(mut mgr, c, 4, true, false)
+    assert !mgr.items[c].has_parent
+    // parent unmap: a inherits its grandparent (b's parent = c, id 3),
+    // kept because that parent link was recorded as mapped.
+    assert set_parent(mut mgr, c, 4, true, true)
+    handle_parent_unmapped(mut mgr, a)
+    assert mgr.items[a].has_parent && mgr.items[a].parent_id == 3
+    // reset clears parent/title/requested
+    handle_set_title(mut mgr, a, "X".clone())
+    reset_toplevel(mut mgr, a)
+    assert !mgr.items[a].has_parent && mgr.items[a].title == ""
+    destroy_toplevel(mut mgr, a)
+    assert find(mgr, 1) == -1
+}
