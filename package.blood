@@ -2,5 +2,5 @@ Package {
     name: "wlood"
     version: "0.1.0"
     entry: "wlood.main"
-    ffi: Ffi { symbols: ["poll", "open", "read", "close", "unlink", "fcntl", "ftruncate"] }
+    ffi: Ffi { symbols: ["poll", "open", "read", "close", "unlink", "fcntl", "ftruncate", "wlood_recv_fds", "wlood_send_fds"], linux: Link { c_sources: ["native/fdpass.c"] } }
 }

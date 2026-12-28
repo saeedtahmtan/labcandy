@@ -1,0 +1,8 @@
+/// SCM_RIGHTS transport for the Wayland wire (native shim in
+/// native/fdpass.c; Blood stdlib has no recvmsg/sendmsg).
+namespace wlood.util.fdpass
+
+shareable extern service FdPass {
+    fn recv_fds(fd: i32, mut buf: [u8], mut fds: [i32], mut nfds_out: [u32]) -> i64 = "wlood_recv_fds"
+    fn send_fds(fd: i32, buf: [u8], fds: [i32]) -> i64 = "wlood_send_fds"
+}

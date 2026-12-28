@@ -1,0 +1,143 @@
+/// Wayland wire codec (Blood-native equivalent of the
+/// libwayland marshaling wlroots links against): message
+/// headers, u32/i32/fixed/string/array arguments. Fd args
+/// travel ancillary-only (see util/fdpass.blood + native shim).
+namespace wlood.util.wire
+
+pub struct Header {
+    pub object: u32,
+    pub opcode: u16,
+    pub size: u16,
+}
+
+pub fn decode_header(bytes: [u8], at: u64) -> Option<Header> {
+    if at + 8 > bytes.len() {
+        return Option.None
+    }
+    let oid = read_u32_at(bytes, at)
+    let op_size = read_u32_at(bytes, at + 4)
+    Option.Some(Header { object: oid, opcode: (op_size >> 16).to_u16(), size: (op_size & 0xffff).to_u16() })
+}
+
+pub fn read_u32_at(bytes: [u8], at: u64) -> u32 {
+    if at + 4 > bytes.len() {
+        return 0
+    }
+    bytes[at].to_u32() | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32() << 16 | bytes[at + 3].to_u32() << 24
+}
+
+pub fn read_i32_at(bytes: [u8], at: u64) -> i32 {
+    read_u32_at(bytes, at).to_i32()
+}
+
+pub struct Reader {
+    pub bytes: [u8],
+    pub pos: u64,
+}
+
+pub fn reader_at(bytes: [u8], at: u64) -> Reader {
+    Reader { bytes, pos: at }
+}
+
+pub fn read_u32(mut r: Reader) -> Option<u32> {
+    if r.pos + 4 > r.bytes.len() {
+        return Option.None
+    }
+    let v = read_u32_at(r.bytes, r.pos)
+    r.pos = r.pos + 4
+    Option.Some(v)
+}
+
+pub fn read_i32(mut r: Reader) -> Option<i32> {
+    let v = read_u32(mut r)
+    match v {
+        .Some(x) => Option.Some(x.to_i32()),
+        .None => Option.None,
+    }
+}
+
+/// wl_fixed_t is 24.8 fixed point stored as i32.
+pub fn read_fixed(mut r: Reader) -> Option<i32> {
+    read_i32(mut r)
+}
+
+/// Read a Wayland string: u32 length incl. NUL, padded to 4.
+pub fn read_string(mut r: Reader) -> Option<Vec<u8>> {
+    let len = read_u32(mut r)?
+    if len == 0 {
+        return Option.Some(std.Vec.new())
+    }
+    if r.pos + len.to_u64() > r.bytes.len() {
+        return Option.None
+    }
+    let out: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i < len.to_u64() - 1 {
+        std.Vec.push_byte(mut out, r.bytes[r.pos + i])
+        i = i + 1
+    }
+    let padding = (4 - len.to_u64() % 4) % 4
+    r.pos = r.pos + len.to_u64() + padding
+    Option.Some(out)
+}
+
+pub fn put_len_string(move out: Vec<u8>, s: [u8]) -> Vec<u8> {
+    let len = s.len() + 1
+    push_u32(mut out, len.to_u32())
+    for b in s {
+        std.Vec.push_byte(mut out, b)
+    }
+    std.Vec.push_byte(mut out, 0)
+    let padding = (4 - len % 4) % 4
+    let i = 0u64
+    while i < padding {
+        std.Vec.push_byte(mut out, 0)
+        i = i + 1
+    }
+    out
+}
+
+pub fn push_u32(mut out: Vec<u8>, v: u32) {
+    std.Vec.push_byte(mut out, v.to_u8())
+    std.Vec.push_byte(mut out, (v >> 8).to_u8())
+    std.Vec.push_byte(mut out, (v >> 16).to_u8())
+    std.Vec.push_byte(mut out, (v >> 24).to_u8())
+}
+
+pub fn push_i32(mut out: Vec<u8>, v: i32) {
+    push_u32(mut out, v.to_u32())
+}
+
+/// Begin a message: appends 8-byte placeholder header, returns
+/// its offset for finish_msg.
+pub fn begin_msg(mut out: Vec<u8>, object: u32, opcode: u16) -> u64 {
+    let at = out.len()
+    push_u32(mut out, object)
+    push_u32(mut out, opcode.to_u32() << 16)
+    at
+}
+
+pub fn finish_msg(mut out: Vec<u8>, at: u64, object: u32, opcode: u16) {
+    let size = (out.len() - at).to_u32()
+    out[at + 4] = (size).to_u8()
+    out[at + 5] = (size >> 8).to_u8()
+    let _ = (object, opcode)
+}
+
+test "wire: header round-trip and string padding" {
+    let out: Vec<u8> = std.Vec.new()
+    let at = begin_msg(mut out, 7, 3)
+    push_u32(mut out, 42)
+    finish_msg(mut out, at, 7, 3)
+    let h = decode_header(out.view_of(), 0)
+    assert h is .Some(hh) && hh.object == 7 && hh.opcode == 3 && hh.size == 12
+    let out2: Vec<u8> = std.Vec.new()
+    out2 = put_len_string(move out2, b"hello")
+    let r = reader_at(out2.view_of(), 0)
+    let s = read_string(mut r)
+    if s is .Some(sv) {
+        assert sv.len() == 5 && sv[4] == 111 && r.pos == 12
+    } else {
+        assert false
+    }
+}
