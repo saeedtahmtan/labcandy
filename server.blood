@@ -355,7 +355,7 @@ fn send_configure(mut c: Client, toplevel_id: u32, xdg_id: u32, width: i32, heig
     wlood.wire.put_i32(mut c.out, height)
     wlood.wire.put_u32(mut c.out, 0) // states: empty array
     emit_end(mut c, at, toplevel_id, 0)
-    at = emit_begin(mut c, toplevel_id, 4) // xdg_toplevel.configure_bounds
+    at = emit_begin(mut c, toplevel_id, 2) // xdg_toplevel.configure_bounds
     wlood.wire.put_i32(mut c.out, width)
     wlood.wire.put_i32(mut c.out, height)
     emit_end(mut c, at, toplevel_id, 4)
