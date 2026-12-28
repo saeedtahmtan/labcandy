@@ -95,7 +95,7 @@ fn spawn_startup(cmdline: Vec<str>, display: str) needs { std.sys.Process, std.s
 }
 
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
-    provide { std.sys.Host, wlood.fdpass.FdPass, wlood.fdpass.DrmPrim, std.Unsafe, std.os.Libc, std.os.FdAtSys } {
+    provide { std.sys.Host, wlood.fdpass.FdPass, wlood.fdpass.DrmPrim, std.Unsafe, std.os.Libc, std.os.FdAtSys, ui.WindowHost } {
         let cli = parse_args()
         if cli.help {
             print_help()?
@@ -146,6 +146,15 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         let listener = std.sys.Unix.listen(path, 8)?
         defer std.os.close_quiet(move listener)
         std.sys.Stdio.write_out("wlood: listening on ${path}\n")?
+        // Indirect GPU path (pkg/ui headless offscreen): prove the
+        // wgpu host can rasterize our UI layer and hand pixels back.
+        // Software scene rendering below remains authoritative for now.
+        let gpu_px = wlood.gpui.probe_once(wlood.server.OUTPUT_W.to_f32(), wlood.server.OUTPUT_H.to_f32())
+        if gpu_px > 0 {
+            std.sys.Stdio.write_out("wlood: gpu offscreen probe ok (${gpu_px} nonzero bytes)\n")?
+        } else {
+            std.sys.Stdio.write_out("wlood: gpu offscreen unavailable (software rendering)\n")?
+        }
         if !cli.startup.is_empty() {
             spawn_startup(cli.startup, path.clone())?
             std.sys.Stdio.write_out("wlood: started ${cli.startup[0]}\n")?

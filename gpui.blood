@@ -1,0 +1,56 @@
+/// Indirect GPU rendering via Blood's own pkg/ui.
+///
+/// pkg/ui's native host owns windows as a *client* — unusable directly
+/// for a compositor — but it also has a headless offscreen surface
+/// mode: open a windowless ui.Window, encode a frame with ui.View,
+/// present it offscreen (wgpu/Vulkan rasterization), and read the
+/// pixels back. wlood uses that path for its own UI layer (SSD,
+/// titlebar text, menus/OSDs) while client surfaces still composite
+/// in software on top. See probe_once(); the full decoration pass
+/// moves here incrementally.
+namespace wlood.gpui
+
+@derive(Eq, Copy)
+pub enum Msg { Noop }
+
+@derive(Copy)
+pub struct DecoApp {
+    pub pad_left: f32 = 0.0
+}
+
+fn draw_deco(s: DecoApp, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: s.pad_left, top: 8.0, right: 0.0, bottom: 0.0 } })
+    v.col("root", ui.Box { gap: 6.0, style: st }, |mut v| {
+        v.text("label", "wlood", ui.StyleId.none())
+    })
+}
+
+/// Open a headless GPU surface, draw one test frame, present it
+/// offscreen, and read the pixels back. Returns the number of
+/// non-zero bytes read (0 when the native host is unavailable).
+/// This proves the indirect GPU path end-to-end (window creation
+/// is skipped entirely: SurfaceMode.Headless opens no OS window).
+pub fn probe_once(w: f32, h: f32) -> u64 needs { ui.WindowHost } {
+    let sh = ui.Window.open(w, h, "wlood-gpu", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() {
+        return 0
+    }
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(64u64, w, h)
+    scene.prefer(.Instant)
+    let app = DecoApp { pad_left: 0.0 }
+    let text = ui.OutlineText {}
+    let kind = scene.step_with(app, mut sh, text, draw_deco)
+    let _t = sh.present_offscreen(mut scene, kind, false)
+    let dst = std.buf.filled((w.to_u64() * h.to_u64() * 4) + 16, 0u8)
+    let view = std.buf.view_of_mut(mut dst)
+    let n = sh.read_pixels(mut view)
+    let nonzero = 0u64
+    let vb = std.buf.view_of(dst)
+    for i in 0..n {
+        if vb[i] != 0 {
+            nonzero = nonzero + 1
+        }
+    }
+    nonzero
+}
