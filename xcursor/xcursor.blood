@@ -1,0 +1,365 @@
+/// Converted from wlroots `xcursor/xcursor.c` (libXcursor
+/// lineage): XCursor file parsing (header/TOC/chunk images,
+/// best-size selection), library path construction, theme
+/// Inherits parsing, and recursive theme loading with
+/// visited-node protection. Callback loading becomes a
+/// returned Vec<Images> in child-first order (the C callback
+/// receives each in that order; dedupe is the caller's job,
+/// as in wlr_xcursor.c's load_callback).
+namespace wlood.xcursor.xcursor
+
+pub struct Image {
+    pub width: i64,
+    pub height: i64,
+    pub xhot: i64,
+    pub yhot: i64,
+    pub delay: i64,
+    pub size: i64,
+    pub pixels: Vec<u32>,
+}
+
+pub struct Images {
+    pub name: str,
+    pub images: Vec<Image>,
+}
+
+fn rd32(d: [u8], off: u64) -> u64 {
+    if off + 4 > d.len() {
+        return 0
+    }
+    d[off].to_u64() | d[off + 1].to_u64() << 8 | d[off + 2].to_u64() << 16 | d[off + 3].to_u64() << 24
+}
+
+const IMAGE_TYPE: u64 = 4294902018
+const IMAGE_MAX_SIZE: u64 = 32767
+
+struct Toc {
+    pub typ: u64,
+    pub subtype: u64,
+    pub pos: u64,
+}
+
+/// xcursor_file_best_size: closest nominal size wins; ties
+/// keep the first and count duplicates (animation frames).
+fn dist_abs(a: i64, b: i64) -> i64 {
+    if a > b { a - b } else { b - a }
+}
+
+fn best_size(tocs: [Toc], size: i64) -> (i64, i64) {
+    let best: i64 = 0
+    let count: i64 = 0
+    for t in tocs {
+        if t.typ != IMAGE_TYPE {
+            continue
+        }
+        let this_size = t.subtype.to_i64()
+        if best == 0 || dist_abs(this_size, size) < dist_abs(best, size) {
+            best = this_size
+            count = 1
+        } else if this_size == best {
+            count = count + 1
+        }
+    }
+    (best, count)
+}
+
+fn read_image(d: [u8], tocs: [Toc], toc_idx: u64) -> (bool, Image) {
+    let empty = Image { width: 0, height: 0, xhot: 0, yhot: 0, delay: 0, size: 0, pixels: std.Vec.new() }
+    let pos = tocs[toc_idx].pos
+    let w = rd32(d, pos + 16).to_i64()
+    let h = rd32(d, pos + 20).to_i64()
+    let xhot = rd32(d, pos + 24).to_i64()
+    let yhot = rd32(d, pos + 28).to_i64()
+    let delay = rd32(d, pos + 32).to_i64()
+    if w > IMAGE_MAX_SIZE.to_i64() || h > IMAGE_MAX_SIZE.to_i64() || w == 0 || h == 0 || xhot > w || yhot > h {
+        return (false, empty)
+    }
+    let base = pos + 36
+    if base + (w * h * 4).to_u64() > d.len() {
+        return (false, empty)
+    }
+    let pixels: Vec<u32> = std.Vec.new()
+    let i = 0u64
+    while i < (w * h).to_u64() {
+        pixels.push(rd32(d, base + i * 4).to_u32())
+        i = i + 1
+    }
+    (true, Image { width: w, height: h, xhot, yhot, delay, size: tocs[toc_idx].subtype.to_i64(), pixels })
+}
+
+/// xcursor_xc_file_load_images: parse bytes, load all frames
+/// at the best-matching nominal size.
+pub fn parse_images(data: Vec<u8>, size: i64) -> (bool, Vec<Image>) {
+    let d = data.view_of()
+    let none: Vec<Image> = std.Vec.new()
+    if d.len() < 16 || d[0] != 88 || d[1] != 99 || d[2] != 117 || d[3] != 114 {
+        return (false, none)
+    }
+    if rd32(d, 4) != 16 {
+        return (false, none)
+    }
+    let ntoc = rd32(d, 12)
+    let tocs: Vec<Toc> = std.Vec.new()
+    let i = 0u64
+    while i < ntoc {
+        let off = 16 + i * 12
+        tocs.push(Toc { typ: rd32(d, off), subtype: rd32(d, off + 4), pos: rd32(d, off + 8) })
+        i = i + 1
+    }
+    let (best, count) = best_size(tocs.view_of(), size)
+    if best == 0 {
+        return (false, none)
+    }
+    let images: Vec<Image> = std.Vec.new()
+    let n = 0i64
+    let toc_search = 0i64
+    while n < count {
+        // find the n-th toc with subtype == best
+        let found = -1i64
+        let seen = 0i64
+        let ti = 0u64
+        while ti < tocs.len() {
+            if tocs[ti].typ == IMAGE_TYPE && tocs[ti].subtype.to_i64() == best {
+                if seen == n {
+                    found = ti.to_i64()
+                    break
+                }
+                seen = seen + 1
+            }
+            ti = ti + 1
+        }
+        if found < 0 {
+            break
+        }
+        let (ok, img) = read_image(d, tocs.view_of(), found.to_u64())
+        if !ok {
+            return (false, none)
+        }
+        images.push(img)
+        n = n + 1
+        toc_search = toc_search + 1
+    }
+    let _ = toc_search
+    if images.len().to_i64() != count {
+        return (false, none)
+    }
+    (true, images)
+}
+
+pub fn load_images_from_file(path: str, size: i64) -> (bool, Vec<Image>) needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(path)? } catch { _ => return (false, std.Vec.new()) }
+    parse_images(data, size)
+}
+
+/// Split a colon path string (xcursor_next_path iteration).
+pub fn split_colons(path: str) -> Vec<str> {
+    let out: Vec<str> = std.Vec.new()
+    let bytes = std.bytes.of_str(path.clone())
+    let cur: Vec<u8> = std.Vec.new()
+    let i = 0u64
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == 58 {
+            if cur.len() > 0 {
+                let s = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+                out.push(s.clone())
+            }
+            cur = std.Vec.new()
+        } else {
+            std.Vec.push_byte(mut cur, bytes[i])
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn expand_home(dir: str) -> str needs { std.sys.Host } {
+    if dir.starts_with("~") {
+        let home = std.sys.Env.var("HOME")
+        if home is .Some(hh) {
+            return "${hh}${dir[1..dir.len()]}"
+        }
+    }
+    dir.clone()
+}
+
+/// xcursor_library_path: $XCURSOR_PATH or XDG_DATA_HOME/icons
+/// plus the default suffix list (~ expanded per component).
+pub fn library_path() -> Vec<str> needs { std.sys.Host } {
+    let env = std.sys.Env.var("XCURSOR_PATH")
+    if env is .Some(p) {
+        let parts = split_colons(p.clone())
+        let out: Vec<str> = std.Vec.new()
+        for part in parts.view_of() {
+            out.push(expand_home(part.clone()))
+        }
+        return out
+    }
+    let roots: Vec<str> = std.Vec.new()
+    let xdg = std.sys.Env.var("XDG_DATA_HOME")
+    let home = std.sys.Env.var("HOME")
+    if xdg is .Some(x) {
+        if x.starts_with("/") {
+            roots.push("${x}/icons")
+        }
+    }
+    if home is .Some(hh) {
+        roots.push("${hh}/.local/share/icons")
+        roots.push("${hh}/.icons")
+        roots.push("${hh}/.cursors")
+    }
+    roots.push("/usr/share/icons".clone())
+    roots.push("/usr/share/pixmaps".clone())
+    roots.push("/usr/share/cursors/xorg-x11".clone())
+    roots.push("/usr/X11R6/lib/X11/icons".clone())
+    roots
+}
+
+/// xcursor_theme_inherits: parse Inherits= from index.theme,
+/// tokens split on whitespace/;/, joined with ':'.
+pub fn theme_inherits(theme_dir: str) -> str needs { std.sys.Fs } {
+    let path = "${theme_dir}/index.theme"
+    let data = try { std.sys.Fs.read(path)? } catch { _ => return "" }
+    let d = data.view_of()
+    let key = std.bytes.of_str("Inherits")
+    let i = 0u64
+    while i + 8 <= d.len() {
+        let hit = true
+        let j = 0u64
+        while j < 8 {
+            if d[i + j] != key.view_of()[j] {
+                hit = false
+            }
+            j = j + 1
+        }
+        if hit {
+            let p = i + 8
+            while p < d.len() && d[p] == 32 {
+                p = p + 1
+            }
+            if p < d.len() && d[p] == 61 {
+                p = p + 1
+                while p < d.len() && d[p] == 32 {
+                    p = p + 1
+                }
+                let out = ""
+                while p < d.len() {
+                    // skip separators/whitespace
+                    while p < d.len() && (d[p] == 59 || d[p] == 44 || d[p] == 32 || d[p] == 9 || d[p] == 10 || d[p] == 13) {
+                        p = p + 1
+                    }
+                    if p >= d.len() {
+                        break
+                    }
+                    if out.len() > 0 {
+                        out = "${out}:"
+                    }
+                    while p < d.len() && d[p] != 59 && d[p] != 44 && d[p] != 32 && d[p] != 9 && d[p] != 10 && d[p] != 13 {
+                        let b: Vec<u8> = std.Vec.new()
+                        std.Vec.push_byte(mut b, d[p])
+                        let ch = try { std.text.from_utf8_slice(b.view_of())? } catch { _ => "" }
+                        out = "${out}${ch}"
+                        p = p + 1
+                    }
+                }
+                return out
+            }
+        }
+        i = i + 1
+    }
+    ""
+}
+
+/// load_all_cursors_from_dir: every regular file that parses
+/// as an XCursor at `size`, named by directory entry.
+pub fn load_all_from_dir(path: str, size: i64) -> Vec<Images> needs { std.sys.Fs } {
+    let out: Vec<Images> = std.Vec.new()
+    let entries = try { std.sys.Fs.list(path.clone())? } catch { _ => return out }
+    for e in entries {
+        let full = "${path}/${e.name}"
+        let (ok, images) = load_images_from_file(full.clone(), size)
+        if ok {
+            out.push(Images { name: e.name.clone(), images })
+        }
+    }
+    out
+}
+
+fn load_theme_rec(theme: str, size: i64, mut visited: Vec<str>, mut out: Vec<Images>) needs { std.sys.Fs, std.sys.Host } {
+    let seen = false
+    for v in visited.view_of() {
+        if v == theme {
+            seen = true
+        }
+    }
+    if seen {
+        return
+    }
+    visited.push(theme.clone())
+    let inherits = ""
+    for root in library_path().view_of() {
+        let dir = "${root}/${theme}"
+        let cursors = load_all_from_dir("${dir}/cursors", size)
+        for c in cursors.view_of() {
+            out.push(Images { name: c.name.clone(), images: ImageVec_clone(c.images.view_of()) })
+        }
+        if inherits.len() == 0 {
+            inherits = theme_inherits(dir.clone())
+        }
+    }
+    if inherits.len() > 0 {
+        for parent in split_colons(inherits.clone()).view_of() {
+            load_theme_rec(parent.clone(), size, mut visited, mut out)
+        }
+    }
+}
+
+fn ImageVec_clone(images: [Image]) -> Vec<Image> {
+    let out: Vec<Image> = std.Vec.new()
+    for im in images {
+        out.push(Image {
+            width: im.width, height: im.height, xhot: im.xhot, yhot: im.yhot,
+            delay: im.delay, size: im.size, pixels: im.pixels.clone(),
+        })
+    }
+    out
+}
+
+/// xcursor_load_theme: child-first Images list across the
+/// theme and its Inherits chain (dedupe is the caller's job,
+/// matching the C callback contract).
+pub fn load_theme(theme: str, size: i64) -> Vec<Images> needs { std.sys.Fs, std.sys.Host } {
+    let out: Vec<Images> = std.Vec.new()
+    let visited: Vec<str> = std.Vec.new()
+    let name = if theme.len() == 0 { "default".clone() } else { theme.clone() }
+    load_theme_rec(name, size, mut visited, mut out)
+    out
+}
+
+fn t_put32(mut data: Vec<u8>, v: u64) {
+    std.Vec.push_byte(mut data, v.to_u8())
+    std.Vec.push_byte(mut data, (v >> 8).to_u8())
+    std.Vec.push_byte(mut data, (v >> 16).to_u8())
+    std.Vec.push_byte(mut data, (v >> 24).to_u8())
+}
+
+test "xcursor: parse synthetic file picks best size frames" {
+    // header(16) + 2 tocs(24) + image chunks at 40 and 40+36+16=92... build two sizes
+    let data: Vec<u8> = std.Vec.new()
+    for b in [88u8, 99, 117, 114] {
+        std.Vec.push_byte(mut data, b)
+    }
+    t_put32(mut data, 16); t_put32(mut data, 65536); t_put32(mut data, 2)
+    // toc entries: image type, subtype 24 pos 40; subtype 48 pos 92
+    t_put32(mut data, 4294902018); t_put32(mut data, 24); t_put32(mut data, 40)
+    t_put32(mut data, 4294902018); t_put32(mut data, 48); t_put32(mut data, 92)
+    // pad to 40 (already 16+8+24=48? recount: header 16 + tocs 24 = 40)
+    // chunk1 at 40: size,type,subtype,version,w=2,h=2,xhot=1,yhot=0,delay=100, 4 pixels
+    t_put32(mut data, 52); t_put32(mut data, 4294902018); t_put32(mut data, 24); t_put32(mut data, 1); t_put32(mut data, 2); t_put32(mut data, 2); t_put32(mut data, 1); t_put32(mut data, 0); t_put32(mut data, 100)
+    t_put32(mut data, 4294967295); t_put32(mut data, 4278190080); t_put32(mut data, 2147483648); t_put32(mut data, 0)
+    // chunk2 at 92: 1x1
+    t_put32(mut data, 40); t_put32(mut data, 4294902018); t_put32(mut data, 48); t_put32(mut data, 1); t_put32(mut data, 1); t_put32(mut data, 1); t_put32(mut data, 0); t_put32(mut data, 0); t_put32(mut data, 0)
+    t_put32(mut data, 305419896)
+    let (ok, images) = parse_images(data, 24)
+    assert ok && images.len() == 1 && images[0].width == 2 && images[0].delay == 100
+    assert images[0].pixels[1] == 4278190080u32
+}

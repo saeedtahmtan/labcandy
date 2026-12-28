@@ -220,8 +220,8 @@ glue modules are marked `extra`.
 | `util/transform.c` | `util/transform.blood` | converted: invert/compose/coords |
 | `util/utf8.c` | `util/utf8.blood` | converted: strict UTF-8 validation (Unicode 15 Table 3-7) |
 | `util/version.c` | `util/version.blood` | converted: 0.21.0-dev getters |
-| `xcursor/wlr_xcursor.c` | `xcursor/wlr_xcursor.blood` | pending |
-| `xcursor/xcursor.c` | `xcursor/xcursor.blood` | pending |
+| `xcursor/wlr_xcursor.c` | `xcursor/wlr_xcursor.blood` | converted: theme manager (default fallback from cursor_data, legacy alias fallbacks, frame animation, resize names, image buffers) |
+| `xcursor/xcursor.c` | `xcursor/xcursor.blood` | converted: XCursor parser (best-size frames), library path, index.theme Inherits, recursive theme loading |
 | `xwayland/selection/dnd.c` | `xwayland/selection/dnd.blood` | pending |
 | `xwayland/selection/incoming.c` | `xwayland/selection/incoming.blood` | pending |
 | `xwayland/selection/outgoing.c` | `xwayland/selection/outgoing.blood` | pending |
@@ -233,6 +233,7 @@ glue modules are marked `extra`.
 | `xwayland/xwm.c` | `xwayland/xwm.blood` | pending |
 
 | (extra) | `util/eventloop.blood` | foundation: unified PollBatch poll over backend+client fds |
+| (extra) | `xcursor/cursor_data.blood` | embedded fallback cursor bitmaps converted from include/xcursor/cursor_data.h |
 | (extra) | `render/drm_fourcc.blood` | DRM_FORMAT_* fourcc constants parsed from linux drm_fourcc.h (system header in C wlroots) |
 | (extra) | `main.blood` | entry stub; replaced by backend/compositor wiring as ports land |
 

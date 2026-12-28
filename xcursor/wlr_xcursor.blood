@@ -1,0 +1,263 @@
+/// Converted from wlroots `xcursor/wlr_xcursor.c`: cursor
+/// theme loading (with embedded default-theme fallback from
+/// cursor_data), get_cursor legacy-name fallbacks, animation
+/// frame selection, resize-name mapping, image->buffer via
+/// readonly data buffers.
+namespace wlood.xcursor.wlr_xcursor
+
+pub struct XcursorImage {
+    pub width: i64,
+    pub height: i64,
+    pub hotspot_x: i64,
+    pub hotspot_y: i64,
+    pub delay: i64,
+    pub buffer: wlood.types.buffer.buffer.Buffer,
+}
+
+pub struct Xcursor {
+    pub name: str,
+    pub images: Vec<XcursorImage>,
+    pub total_delay: i64,
+}
+
+pub struct XcursorTheme {
+    pub name: str,
+    pub size: i64,
+    pub cursors: Vec<Xcursor>,
+}
+
+fn image_from_xcursor_image(im: wlood.xcursor.xcursor.Image, id: u64) -> XcursorImage {
+    let data: Vec<u8> = std.Vec.new()
+    for px in im.pixels.view_of() {
+        std.Vec.push_byte(mut data, px.to_u8())
+        std.Vec.push_byte(mut data, (px >> 8).to_u8())
+        std.Vec.push_byte(mut data, (px >> 16).to_u8())
+        std.Vec.push_byte(mut data, (px >> 24).to_u8())
+    }
+    let stride = im.width * 4
+    let buffer = wlood.types.buffer.buffer.init_buffer(id, wlood.types.buffer.buffer.BufferKind.ReadonlyData, im.width, im.height, wlood.render.drm_fourcc.ARGB8888, stride, move data)
+    XcursorImage { width: im.width, height: im.height, hotspot_x: im.xhot, hotspot_y: im.yhot, delay: im.delay, buffer }
+}
+
+fn cursor_from_images(images: wlood.xcursor.xcursor.Images) -> (bool, Xcursor) {
+    let empty = Xcursor { name: "".clone(), images: std.Vec.new(), total_delay: 0 }
+    if images.images.len() == 0 {
+        return (false, empty)
+    }
+    let cur = Xcursor { name: images.name.clone(), images: std.Vec.new(), total_delay: 0 }
+    let id = 0u64
+    for im in images.images.view_of() {
+        let img = image_from_xcursor_image(im, id)
+        id = id + 1
+        cur.total_delay = cur.total_delay + img.delay
+        let delay = img.delay
+        let _ = delay
+        cur.images.push(img)
+    }
+    (true, cur)
+}
+
+fn find_cursor(theme: XcursorTheme, name: str) -> (bool, Xcursor) {
+    for c in theme.cursors.view_of() {
+        if c.name == name {
+            return (true, clone_cursor(c))
+        }
+    }
+    (false, Xcursor { name: "".clone(), images: std.Vec.new(), total_delay: 0 })
+}
+
+pub fn clone_cursor(c: Xcursor) -> Xcursor {
+    let images: Vec<XcursorImage> = std.Vec.new()
+    for im in c.images.view_of() {
+        images.push(XcursorImage {
+            width: im.width, height: im.height, hotspot_x: im.hotspot_x,
+            hotspot_y: im.hotspot_y, delay: im.delay, buffer: clone_buffer(im.buffer),
+        })
+    }
+    Xcursor { name: c.name.clone(), images, total_delay: c.total_delay }
+}
+
+fn clone_buffer(b: wlood.types.buffer.buffer.Buffer) -> wlood.types.buffer.buffer.Buffer {
+    wlood.types.buffer.buffer.Buffer {
+        id: b.id, kind: b.kind, width: b.width, height: b.height,
+        drm_format: b.drm_format, stride: b.stride, data: b.data.clone(),
+        n_locks: b.n_locks, dropped: b.dropped, accessing: b.accessing,
+        destroyed: b.destroyed, destroy_listeners: b.destroy_listeners.clone(),
+        release_listeners: b.release_listeners.clone(),
+        addons: wlood.util.addon.new_set(), shm_fd: b.shm_fd,
+    }
+}
+
+/// load_default_theme: embedded fallback cursors (cursor_data).
+fn load_default_theme(mut theme: XcursorTheme) {
+    theme.name = "default".clone()
+    theme.cursors = std.Vec.new()
+    let data = wlood.xcursor.cursor_data.cursor_data()
+    let id = 100000u64
+    for meta in wlood.xcursor.cursor_data.cursor_metadata().view_of() {
+        let count = (meta.width * meta.height).to_u64()
+        let pixels: Vec<u32> = std.Vec.new()
+        let i = 0u64
+        while i < count {
+            pixels.push(data[meta.offset + i])
+            i = i + 1
+        }
+        let im = wlood.xcursor.xcursor.Image {
+            width: meta.width, height: meta.height, xhot: meta.hotspot_x,
+            yhot: meta.hotspot_y, delay: 0, size: 0, pixels,
+        }
+        let images = wlood.xcursor.xcursor.Images { name: meta.name.clone(), images: std.Vec.new() }
+        images.images.push(im)
+        let (ok, cur) = cursor_from_images(images)
+        if !ok {
+            break
+        }
+        id = id + 1
+        theme.cursors.push(cur)
+    }
+}
+
+/// wlr_xcursor_theme_load (name "" = default).
+pub fn theme_load(name: str, size: i64) -> XcursorTheme needs { std.sys.Fs, std.sys.Host } {
+    let theme_name = if name.len() == 0 { "default".clone() } else { name.clone() }
+    let theme = XcursorTheme { name: theme_name.clone(), size, cursors: std.Vec.new() }
+    let all = wlood.xcursor.xcursor.load_theme(theme_name, size)
+    for images in all.view_of() {
+        let (exists, _) = find_cursor(theme, images.name.clone())
+        if exists {
+            continue
+        }
+        let owned = wlood.xcursor.xcursor.Images { name: images.name.clone(), images: clone_images(images.images.view_of()) }
+        let (ok, cur) = cursor_from_images(owned)
+        if ok {
+            theme.cursors.push(cur)
+        }
+    }
+    if theme.cursors.len() == 0 {
+        load_default_theme(mut theme)
+    }
+    theme
+}
+
+fn clone_images(images: [wlood.xcursor.xcursor.Image]) -> Vec<wlood.xcursor.xcursor.Image> {
+    let out: Vec<wlood.xcursor.xcursor.Image> = std.Vec.new()
+    for im in images {
+        out.push(wlood.xcursor.xcursor.Image {
+            width: im.width, height: im.height, xhot: im.xhot, yhot: im.yhot,
+            delay: im.delay, size: im.size, pixels: im.pixels.clone(),
+        })
+    }
+    out
+}
+
+/// wlr_xcursor_theme_get_cursor with legacy fallbacks.
+pub fn theme_get_cursor(theme: XcursorTheme, name: str) -> (bool, Xcursor) {
+    let (found, cur) = find_cursor(theme, name.clone())
+    if found {
+        return (true, cur)
+    }
+    let fallback = fallback_name(name)
+    if fallback.len() > 0 {
+        return find_cursor(theme, fallback)
+    }
+    (false, Xcursor { name: "".clone(), images: std.Vec.new(), total_delay: 0 })
+}
+
+fn fallback_name(name: str) -> str {
+    match name {
+        "default" => "left_ptr".clone(),
+        "text" => "xterm".clone(),
+        "pointer" => "hand1".clone(),
+        "wait" => "watch".clone(),
+        "all-scroll" => "grabbing".clone(),
+        "sw-resize" => "bottom_left_corner".clone(),
+        "se-resize" => "bottom_right_corner".clone(),
+        "s-resize" => "bottom_side".clone(),
+        "w-resize" => "left_side".clone(),
+        "e-resize" => "right_side".clone(),
+        "nw-resize" => "top_left_corner".clone(),
+        "ne-resize" => "top_right_corner".clone(),
+        "n-resize" => "top_side".clone(),
+        _ => "".clone(),
+    }
+}
+
+/// xcursor_frame_and_duration / wlr_xcursor_frame.
+pub fn frame(cursor: Xcursor, time: u64) -> i64 {
+    if cursor.images.len() <= 1 {
+        return 0
+    }
+    if cursor.total_delay == 0 {
+        return 0
+    }
+    // C loop uses unsigned wraparound: (t - delay) < t  <=>  delay != 0 && t >= delay
+    let t = time % cursor.total_delay.to_u64()
+    let i = 0i64
+    let n = cursor.images.len().to_i64()
+    while i < n {
+        let d = cursor.images[i.to_u64()].delay.to_u64()
+        if d != 0 && t >= d {
+            t = t - d
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if i >= n { n - 1 } else { i }
+}
+
+/// wlr_xcursor_get_resize_name (WLR_EDGE_TOP=1 BOTTOM=2 LEFT=4 RIGHT=8).
+pub fn get_resize_name(edges: i64) -> str {
+    if (edges & 1) != 0 {
+        if (edges & 8) != 0 {
+            return "ne-resize".clone()
+        }
+        if (edges & 4) != 0 {
+            return "nw-resize".clone()
+        }
+        return "n-resize".clone()
+    }
+    if (edges & 2) != 0 {
+        if (edges & 8) != 0 {
+            return "se-resize".clone()
+        }
+        if (edges & 4) != 0 {
+            return "sw-resize".clone()
+        }
+        return "s-resize".clone()
+    }
+    if (edges & 8) != 0 {
+        return "e-resize".clone()
+    }
+    if (edges & 4) != 0 {
+        return "w-resize".clone()
+    }
+    "se-resize".clone()
+}
+
+test "wlr_xcursor: default fallback theme, aliases, frame, resize names" {
+    let theme0 = XcursorTheme { name: "x".clone(), size: 24, cursors: std.Vec.new() }
+    load_default_theme(mut theme0)
+    assert theme0.name == "default"
+    assert theme0.cursors.len() == 26
+    let (found, cur) = theme_get_cursor(theme0, "default")
+    assert found && cur.name == "default" && cur.images.len() == 1
+    assert cur.images[0].width == 10 && cur.images[0].hotspot_x == 1
+    let (f2, c2) = theme_get_cursor(theme0, "text")
+    assert f2 && c2.name == "text"
+    assert get_resize_name(1 | 8) == "ne-resize"
+    assert get_resize_name(0) == "se-resize"
+    let anim = Xcursor {
+        name: "anim".clone(), total_delay: 300,
+        images: std.Vec.new(),
+    }
+    let imgs: Vec<XcursorImage> = std.Vec.new()
+    for d in [100i64, 200] {
+        let b = wlood.types.buffer.buffer.init_buffer(0, wlood.types.buffer.buffer.BufferKind.ReadonlyData, 1, 1, 0, 4, wlood.util.mem.filled_vec(4, 0))
+        imgs.push(XcursorImage { width: 1, height: 1, hotspot_x: 0, hotspot_y: 0, delay: d, buffer: b })
+    }
+    anim.images = imgs
+    assert frame(anim, 50) == 0
+    assert frame(anim, 150) == 1
+    assert frame(anim, 350) == 0
+}
