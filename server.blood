@@ -2063,6 +2063,23 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
 /// Draw every committed surface (decoration first, then pixels) into
 /// the frame. Entries are visited in creation order, so later
 /// surfaces stack on top of earlier ones.
+fn title_of(c: Client, surface_id: u32) -> Vec<u8> {
+    for entry in c.entries {
+        if entry.obj is .XdgSurface { surface, toplevel } {
+            if surface == surface_id {
+                for e2 in c.entries {
+                    if e2.id == toplevel {
+                        if e2.obj is .Toplevel(t) {
+                            return t.title.clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.Vec.new()
+}
+
 pub fn render(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc } fails { std.os.Errno } {
     wlood.scene.clear(mut frame)
     for i in 0..c.entries.len() {
@@ -2083,6 +2100,10 @@ pub fn render(mut c: Client, mut frame: wlood.scene.Frame) needs { std.os.Libc }
                 border: 0xff9a9a9a, titlebar: 0xfff2f0ec, shadow: 0xff000000,
                 border_width: 1, titlebar_height: 28, radius: 12.0,
             })
+            let title = title_of(c, c.entries[i].id)
+            if title.len() > 0 {
+                wlood.scene.draw_text_centered(mut frame, ex + b.width / 2, ey - 20, title.view_of(), 0xff333333)
+            }
         }
         // Take the pool out to borrow its mapping for the blit,
         // then put it straight back.

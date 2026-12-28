@@ -405,6 +405,7 @@ pub fn set_host_cursor(mut n: Nested, move pixels: Vec<u32>, w: u32, h: u32, hot
                         let _ok = pin.store_u32_le(rowi.to_u64() * 1024 + coli.to_u64() * 4, px)
                     }
                 }
+            }
             pin.fence_release()
             std.SharedRwPin.release(move pin)
         }
