@@ -1814,13 +1814,13 @@ fn send_ptr_frame(mut c: Client, ptr_obj: u32) {
 }
 
 fn send_kb_modifiers_zero(mut c: Client, kb_obj: u32) {
-    let at = emit_begin(mut c, kb_obj, 3) // wl_keyboard.modifiers
+    let at = emit_begin(mut c, kb_obj, 4) // wl_keyboard.modifiers
     wlood.wire.put_u32(mut c.out, next_serial(mut c))
     wlood.wire.put_u32(mut c.out, 0)
     wlood.wire.put_u32(mut c.out, 0)
     wlood.wire.put_u32(mut c.out, 0)
     wlood.wire.put_u32(mut c.out, 0)
-    emit_end(mut c, at, kb_obj, 3)
+    emit_end(mut c, at, kb_obj, 4)
 }
 
 fn ptr_do_enter(mut c: Client, ev: wlood.nested.InputEvent, ptr_obj: u32, kb_obj: u32) {        // pointer enter: focus follows the pointer.
@@ -1838,10 +1838,10 @@ fn ptr_do_enter(mut c: Client, ev: wlood.nested.InputEvent, ptr_obj: u32, kb_obj
             send_ptr_frame(mut c, ptr_obj)
         }
         if c.kb_surface != 0 && c.kb_surface != surf && kb_obj != 0 {
-            let at = emit_begin(mut c, kb_obj, 1)
+            let at = emit_begin(mut c, kb_obj, 2) // wl_keyboard.leave
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, c.kb_surface)
-            emit_end(mut c, at, kb_obj, 1)
+            emit_end(mut c, at, kb_obj, 2)
         }
         c.ptr_surface = surf
         c.kb_surface = surf
@@ -1857,11 +1857,11 @@ fn ptr_do_enter(mut c: Client, ev: wlood.nested.InputEvent, ptr_obj: u32, kb_obj
             send_ptr_frame(mut c, ptr_obj)
         }
         if kb_obj != 0 {
-            let at = emit_begin(mut c, kb_obj, 0)
+            let at = emit_begin(mut c, kb_obj, 1) // wl_keyboard.enter
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, surf)
             wlood.wire.put_u32(mut c.out, 0) // keys: empty array
-            emit_end(mut c, at, kb_obj, 0)
+            emit_end(mut c, at, kb_obj, 1)
             send_kb_modifiers_zero(mut c, kb_obj)
         }
 }
@@ -1938,10 +1938,10 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             send_ptr_frame(mut c, ptr_obj)
         }
         if kb_obj != 0 && c.kb_surface != 0 {
-            let at = emit_begin(mut c, kb_obj, 1)
+            let at = emit_begin(mut c, kb_obj, 2) // wl_keyboard.leave
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, c.kb_surface)
-            emit_end(mut c, at, kb_obj, 1)
+            emit_end(mut c, at, kb_obj, 2)
         }
         c.ptr_surface = 0
         c.kb_surface = 0
@@ -1972,22 +1972,22 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             c.ptr_x = (ev.x / 256).to_i64()
             c.ptr_y = (ev.y / 256).to_i64()
             let (sx, sy) = surface_pos_of(c, c.ptr_surface)
-            let at = emit_begin(mut c, ptr_obj, 1)
+            let at = emit_begin(mut c, ptr_obj, 2) // wl_pointer.motion
             wlood.wire.put_u32(mut c.out, ev.time)
             wlood.wire.put_fixed(mut c.out, ev.x - fx(sx))
             wlood.wire.put_fixed(mut c.out, ev.y - fx(sy))
-            emit_end(mut c, at, ptr_obj, 1)
+            emit_end(mut c, at, ptr_obj, 2)
             send_ptr_frame(mut c, ptr_obj)
         }
     } else if ev.kind == 4 {
         // pointer button(serial, time, button, state)
         if ptr_obj != 0 {
-            let at = emit_begin(mut c, ptr_obj, 2)
+            let at = emit_begin(mut c, ptr_obj, 3) // wl_pointer.button
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, ev.time)
             wlood.wire.put_u32(mut c.out, ev.button)
             wlood.wire.put_u32(mut c.out, ev.state)
-            emit_end(mut c, at, ptr_obj, 2)
+            emit_end(mut c, at, ptr_obj, 3)
             send_ptr_frame(mut c, ptr_obj)
         }
     } else if ev.kind == 5 {
@@ -2006,32 +2006,32 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             let surf = first_top_surface(c)
             if surf != 0 {
                 c.kb_surface = surf
-                let at0 = emit_begin(mut c, kb_obj, 0)
+                let at0 = emit_begin(mut c, kb_obj, 1) // wl_keyboard.enter
                 wlood.wire.put_u32(mut c.out, next_serial(mut c))
                 wlood.wire.put_u32(mut c.out, surf)
                 wlood.wire.put_u32(mut c.out, 0)
-                emit_end(mut c, at0, kb_obj, 0)
+                emit_end(mut c, at0, kb_obj, 1)
                 send_kb_modifiers_zero(mut c, kb_obj)
             }
         }
         if kb_obj != 0 && c.kb_surface != 0 {
-            let at = emit_begin(mut c, kb_obj, 2)
+            let at = emit_begin(mut c, kb_obj, 3) // wl_keyboard.key
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, ev.time)
             wlood.wire.put_u32(mut c.out, ev.key)
             wlood.wire.put_u32(mut c.out, ev.state)
-            emit_end(mut c, at, kb_obj, 2)
+            emit_end(mut c, at, kb_obj, 3)
         }
     } else if ev.kind == 9 {
         // keyboard modifiers (depressed in state, latched in x, locked in y, group in button)
         if kb_obj != 0 && c.kb_surface != 0 {
-            let at = emit_begin(mut c, kb_obj, 3)
+            let at = emit_begin(mut c, kb_obj, 4) // wl_keyboard.modifiers
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, ev.state)
             wlood.wire.put_u32(mut c.out, ev.x.to_u32())
             wlood.wire.put_u32(mut c.out, ev.y.to_u32())
             wlood.wire.put_u32(mut c.out, ev.button)
-            emit_end(mut c, at, kb_obj, 3)
+            emit_end(mut c, at, kb_obj, 4)
         }
     } else if ev.kind == 6 {
         // Host keyboard entered our surface: focus the first client
@@ -2040,21 +2040,21 @@ pub fn dispatch_input(mut c: Client, ev: wlood.nested.InputEvent) {
             let surf = first_top_surface(c)
             if surf != 0 {
                 c.kb_surface = surf
-                let at = emit_begin(mut c, kb_obj, 0)
+                let at = emit_begin(mut c, kb_obj, 1) // wl_keyboard.enter
                 wlood.wire.put_u32(mut c.out, next_serial(mut c))
                 wlood.wire.put_u32(mut c.out, surf)
                 wlood.wire.put_u32(mut c.out, 0)
-                emit_end(mut c, at, kb_obj, 0)
+                emit_end(mut c, at, kb_obj, 1)
                 send_kb_modifiers_zero(mut c, kb_obj)
             }
         }
     } else if ev.kind == 7 {
         // Host keyboard left: drop keyboard focus.
         if kb_obj != 0 && c.kb_surface != 0 {
-            let at = emit_begin(mut c, kb_obj, 1)
+            let at = emit_begin(mut c, kb_obj, 2) // wl_keyboard.leave
             wlood.wire.put_u32(mut c.out, next_serial(mut c))
             wlood.wire.put_u32(mut c.out, c.kb_surface)
-            emit_end(mut c, at, kb_obj, 1)
+            emit_end(mut c, at, kb_obj, 2)
             c.kb_surface = 0
         }
     }
@@ -2166,5 +2166,42 @@ test "handshake: sync and get_registry" {
     dispatch(mut c, wlood.wire.Header { object: 1, opcode: 1, size: 12 }, msg2.view_of()[8..12], b"", mut 0)?
     let h = wlood.wire.decode_header(c.out.view_of(), 0)
     assert h is .Some(wlood.wire.Header { object: 3, opcode: 0, size: _ })
+    }
+}
+
+// Regression: keyboard enter was emitted as opcode 0 (keymap, which
+// expects an fd) and pointer motion as opcode 1 (leave). Both are
+// fatal demarshal errors in libwayland clients (kitty/GLFW) on the
+// first keypress/mousemove. Pin the wire opcodes from wayland.xml:
+// wl_keyboard: keymap=0 enter=1 leave=2 key=3 modifiers=4;
+// wl_pointer: enter=0 leave=1 motion=2 button=3 axis=4 frame=5.
+test "input: keyboard/pointer events use correct opcodes" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys, wlood.fdpass.DrmPrim } {
+    let c = new_client()
+    defer close_client(move c)
+    push_object(mut c, 10, Obj.Surface(SurfaceState { buffer: 11, committed: 11, frame_cb: 0, x: 0, y: 0, placed: true, parent: 0, off_x: 0, off_y: 0 }))
+    push_object(mut c, 11, Obj.Buffer(BufferState { pool: 0, offset: 0, width: 100, height: 100, stride: 400, format: 0 }))
+    push_object(mut c, 20, Obj.Pointer { surface: 0, cursor_surface: 0, hot_x: 0, hot_y: 0 })
+    push_object(mut c, 21, Obj.Keyboard)
+    // First key: self-focus must emit wl_keyboard.enter (1), NOT keymap (0).
+    dispatch_input(mut c, wlood.nested.InputEvent { kind: 8, x: 0, y: 0, button: 0, state: 1, time: 5, key: 30, surface: 0 })
+    let h0 = wlood.wire.decode_header(c.out.view_of(), 0)
+    assert h0 is .Some(wlood.wire.Header { object: 21, opcode: 1, size: _ })
+    // Next key (already focused): wl_keyboard.key (3).
+    c.out = std.Vec.new()
+    dispatch_input(mut c, wlood.nested.InputEvent { kind: 8, x: 0, y: 0, button: 0, state: 1, time: 6, key: 30, surface: 0 })
+    let h1 = wlood.wire.decode_header(c.out.view_of(), 0)
+    assert h1 is .Some(wlood.wire.Header { object: 21, opcode: 3, size: 24 })
+    // Pointer enter inside the surface, then a motion: wl_pointer.motion (2).
+    dispatch_input(mut c, wlood.nested.InputEvent { kind: 1, x: 2560, y: 5120, button: 0, state: 0, time: 0, key: 0, surface: 0 })
+    c.out = std.Vec.new()
+    dispatch_input(mut c, wlood.nested.InputEvent { kind: 3, x: 2816, y: 5376, button: 0, state: 0, time: 7, key: 0, surface: 0 })
+    let h2 = wlood.wire.decode_header(c.out.view_of(), 0)
+    assert h2 is .Some(wlood.wire.Header { object: 20, opcode: 2, size: 20 })
+    // Button: wl_pointer.button (3).
+    c.out = std.Vec.new()
+    dispatch_input(mut c, wlood.nested.InputEvent { kind: 4, x: 0, y: 0, button: 272, state: 1, time: 8, key: 0, surface: 0 })
+    let h3 = wlood.wire.decode_header(c.out.view_of(), 0)
+    assert h3 is .Some(wlood.wire.Header { object: 20, opcode: 3, size: 24 })
     }
 }
