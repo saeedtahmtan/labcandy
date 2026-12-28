@@ -247,7 +247,7 @@ fn send_output_events(mut c: Client, output: u32) {
     wlood.wire.put_i32(mut c.out, 270)
     wlood.wire.put_i32(mut c.out, 160)
     wlood.wire.put_i32(mut c.out, 0)
-    wlood.wire.put_u32(mut c.out, 9)
+    wlood.wire.put_u32(mut c.out, 6)
     wlood.wire.put_string(mut c.out, b"Wlood")
     wlood.wire.put_u32(mut c.out, 15)
     wlood.wire.put_string(mut c.out, b"Virtual output")

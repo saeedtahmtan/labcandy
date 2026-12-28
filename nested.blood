@@ -185,11 +185,11 @@ pub fn open(socket_path: str, width: u32, height: u32) -> Nested needs { wlood.f
         wlood.wire.put_u32(mut n.out, toplevel)
         finish_req(mut n, ay, xdg_surface, 1)
         let az = begin_req(mut n, toplevel, 2) // set_title
-        wlood.wire.put_u32(mut n.out, 9)
+        wlood.wire.put_u32(mut n.out, 6)
         wlood.wire.put_string(mut n.out, b"wlood")
         finish_req(mut n, az, toplevel, 2)
         let aw = begin_req(mut n, toplevel, 3) // set_app_id
-        wlood.wire.put_u32(mut n.out, 9)
+        wlood.wire.put_u32(mut n.out, 6)
         wlood.wire.put_string(mut n.out, b"wlood")
         finish_req(mut n, aw, toplevel, 3)
     }
