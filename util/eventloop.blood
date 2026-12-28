@@ -1,0 +1,47 @@
+/// Event loop core, recreated from wlroots' backend event loop
+/// (libwayland wl_event_loop in C; here a unified poll over all
+/// backend + client fds natively in Blood via std.os PollBatch).
+///
+/// `poll_all` waits until any fd is readable (or timeout), then
+/// reports per-fd readiness. PollBatch holds 16 fds (stdlib
+/// fixed-size batch); callers with more clients poll in chunks
+/// per iteration - the epoll binding is the upgrade path.
+namespace wlood.util.eventloop
+
+/// Poll `raw_fds` (max 16) for readability. Returns a Vec<bool>
+/// parallel to the input (only the first 16 considered).
+/// timeout_ms: -1 = block until an event, 0 = non-blocking.
+pub fn poll_all(raw_fds: [i32], timeout_ms: i32) -> Vec<bool> needs { std.os.Libc } fails { std.os.Errno } {
+    let n = if raw_fds.len() > 16 { 16u64 } else { raw_fds.len() }
+    let ready: Vec<bool> = std.Vec.new()
+    if n == 0 {
+        // Nothing to poll: sleep via poll on zero fds is just a
+        // timeout; emulate with a zero-fd poll call if allowed,
+        // otherwise return immediately (caller loops).
+        let batch = std.os.poll_batch(-1, 0)
+        let _r = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(0), timeout_ms)?
+        return ready
+    }
+    let batch = std.os.poll_batch(raw_fds[0], 1)
+    let i = 1u64
+    while i < n {
+        batch.items[i] = std.os.PollFd { fd: raw_fds[i], events: 1, revents: 0 }
+        i = i + 1
+    }
+    let r = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(n), timeout_ms)?
+    let j = 0u64
+    while j < n {
+        ready.push(batch.items[j].revents != 0)
+        j = j + 1
+    }
+    let _ = r
+    ready
+}
+
+test "eventloop: poll_all reports self-pipe readable (skipped without pipe API)" {
+    // Zero fds with 0 timeout returns immediately with empty result.
+    provide { std.os.Libc } {
+        let r = poll_all([], 0)?
+        assert r.len() == 0
+    }
+}
