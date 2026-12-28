@@ -224,11 +224,13 @@ pub struct Conn {
 /// pointer input routes to the topmost client under the cursor,
 /// keyboard input to the client holding keyboard focus. All
 /// clients render into the one shared frame.
-fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> needs { std.sys.Host, wlood.fdpass.FdPass, wlood.fdpass.DrmPrim, std.Unsafe, std.os.Libc, std.os.FdAtSys } {
+fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> needs { std.sys.Host, wlood.fdpass.FdPass, wlood.fdpass.DrmPrim, std.Unsafe, std.os.Libc, std.os.FdAtSys, std.sys.Clock } {
     let lraw = listener.borrow().raw_fd()
     let font_setting = wlood.config.load_font_setting()
     let font = wlood.font.load_with_setting(font_setting)
     let frame = wlood.scene.new(wlood.server.OUTPUT_W, wlood.server.OUTPUT_H)
+    let present_timer = std.time.Timer.start()
+    let last_present_ms = 0u64
     loop (conns: Vec<Conn> = std.Vec.new()) {
         let work_done = false
         // Accept a new guest without blocking existing ones.
@@ -414,7 +416,8 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
             }
             dmi = dmi + 1
         }
-        if damages.len() > 0 {
+        let due = damages.len() > 0 && (last_present_ms == 0 || present_timer.elapsed_ms() - last_present_ms >= 8)
+        if due {
             for r in damages.view_of() {
                 wlood.scene.set_clip(mut frame, r.x0, r.y0, r.x1, r.y1)
                 wlood.scene.fill_rect(mut frame, r.x0, r.y0, r.x1, r.y1, 0xff202028)
@@ -457,6 +460,11 @@ fn serve_all(listener: std.os.Fd, mut nested: wlood.nested.Nested) -> Vec<Conn> 
                 }
                 mi = mi + 1
             }
+            last_present_ms = present_timer.elapsed_ms()
+        } else if damages.len() > 0 {
+            // Throttled: damage stays pending (shown rects not yet
+            // marked) and is presented on a later iteration.
+            let _nap2 = std.os.term_poll(lraw, 1, 4)
         }
         if !work_done && damages.len() == 0 {
             // Idle: nap briefly instead of spinning. The listener

@@ -152,6 +152,7 @@ pub struct Client {
     pub drag_surface: u32
     pub drag_dx: i64
     pub drag_dy: i64
+    pub blit_scratch: Vec<u8>
 }
 
 pub fn new_client() -> Client needs { std.os.Libc } {
@@ -179,6 +180,7 @@ pub fn new_client() -> Client needs { std.os.Libc } {
         drag_surface: 0,
         drag_dx: 0,
         drag_dy: 0,
+        blit_scratch: std.Vec.new(),
     }
     push_object(mut c, 1, Obj.Display)
     c
@@ -315,6 +317,7 @@ pub fn close_client_inplace(mut c: Client) needs { std.os.Libc } {
     c.kb_surface = 0
     c.dirty = false
     c.pending_frames = std.Vec.new()
+    c.blit_scratch = std.Vec.new()
 }
 
 pub fn close_client(move c: Client) needs { std.os.Libc } {
@@ -2361,7 +2364,7 @@ fn current_rect(c: Client, s: SurfaceState) -> (bool, WinRect) {
     let (ex, ey) = effective_pos(c, s)
     if s.parent == 0 {
         // Decoration: border 1px, titlebar 28px above, shadow ~72px.
-        (true, WinRect { x0: ex - 89, y0: ey - 117, x1: ex + b.width + 89, y1: ey + b.height + 89 })
+        (true, WinRect { x0: ex - 1, y0: ey - 29, x1: ex + b.width + 1, y1: ey + b.height + 1 })
     } else {
         (true, WinRect { x0: ex, y0: ey, x1: ex + b.width, y1: ey + b.height })
     }
@@ -2482,8 +2485,19 @@ pub fn render_into(mut c: Client, mut frame: wlood.scene.Frame, font: wlood.font
         let pool_obj = take_out(mut c, b.pool)
         match move pool_obj {
             .Pool(map) => {
-                let radius = if s.parent == 0 { 12.0 } else { 0.0 }
-                wlood.scene.blit(mut frame, map, b.stride, b.width.to_u64(), b.height.to_u64(), ex, ey, radius)
+                // Bulk-copy the pool into a reusable scratch buffer
+                // once, then blit from local bytes (per-pixel pin
+                // loads from the mmap were a major drag cost).
+                let need = b.offset + b.stride * b.height.to_u64()
+                if c.blit_scratch.len() < need {
+                    c.blit_scratch = std.Vec.filled(need, 0u8)
+                }
+                let copied = map.copy_out(b.offset, mut c.blit_scratch.items.slice_mut(b.offset, need))
+                if copied + b.offset >= need {
+                    wlood.scene.blit_bytes(mut frame, c.blit_scratch.view_of(), b.offset, b.stride, b.width.to_u64(), b.height.to_u64(), ex, ey)
+                } else {
+                    wlood.scene.blit(mut frame, map, b.stride, b.width.to_u64(), b.height.to_u64(), ex, ey, 0.0)
+                }
                 put_back(mut c, b.pool, Obj.Pool(map))
             }
             other => {
