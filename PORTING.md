@@ -35,7 +35,7 @@ glue modules are marked `extra`.
 | `backend/wayland/output.c` | `backend/wayland/output.blood` | converted (core): test_buffer gating, shm pool import/present with damage+frame callback, wait_frame, set/move cursor (dmabuf import + presentation feedback pending) |
 | `backend/wayland/pointer.c` | `backend/wayland/pointer.blood` | converted: wl_pointer events staged until frame, enter/leave/motion/button/axis forwarding |
 | `backend/wayland/seat.c` | `backend/wayland/seat.blood` | converted (keyboard half): keymap capture via ancillary fd + pread, enter/leave/key/modifiers events |
-| `backend/wayland/tablet_v2.c` | `backend/wayland/tablet_v2.blood` | pending |
+| `backend/wayland/tablet_v2.c` | `backend/wayland/tablet_v2.blood` | converted (sub-agent): tablet seat/tool/pad dispatch with frame batching, duplicate-object rejection, manager bind/seat init (verified in isolation) |
 | `backend/x11/backend.c` | `backend/x11/backend.blood` | pending |
 | `backend/x11/input_device.c` | `backend/x11/input_device.blood` | pending |
 | `backend/x11/output.c` | `backend/x11/output.blood` | pending |

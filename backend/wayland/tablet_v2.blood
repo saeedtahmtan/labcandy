@@ -1,0 +1,1352 @@
+/// Converted from wlroots `backend/wayland/tablet_v2.c`:
+/// zwp_tablet_manager_v2 client side — per-seat tablet seat,
+/// tablet/tool/pad objects, tool axis/proximity/tip/button
+/// staging flushed on tool `frame`, pad group/ring/strip
+/// staging flushed on ring/strip `frame`, and teardown.
+///
+/// Adaptations (no libwayland resources/signals in Blood):
+/// - C pointers (wlr_wl_seat, tablet_tool, tablet_pad_group,
+///   rings/strips) become one explicit `TabletState` record
+///   per seat. Like C, only one tablet, one tool and one pad
+///   per seat are supported (the C file's TODO).
+/// - wl_signals become `TabletEvent` records appended to
+///   `TabletState.events`, in emission order. Tablet `done`
+///   and pad `done` become EV_NEW_INPUT_TABLET / _PAD records
+///   (C emits backend `new_input` there).
+/// - Device state lives in the existing records
+///   wlood.types.wlr_tablet_tool.Tablet / TabletTool and
+///   wlood.types.wlr_tablet_pad.TabletPad, embedded here and
+///   kept in sync (paths, usb ids, capabilities, pad groups,
+///   button/ring/strip counts, attach_tablet).
+/// - C `assert()`s (tablet mismatch on proximity_in / pad
+///   enter, manager present in init_seat_tablet) and the
+///   `abort()` on tool type finger/unknown become entries in
+///   `TabletState.errors` (ERR_* codes); handling then
+///   continues the way the surrounding C code would if the
+///   assert were disabled, except finger/unknown tool types
+///   leave the previous type unchanged.
+/// - `get_wl_output_from_surface()` has no equivalent here:
+///   `handle_tablet_message` takes the output width/height
+///   for the proximity surface as arguments (0 = no output,
+///   matching C's early return). The caller resolves them.
+/// - Destroying a duplicate tablet/tool/pad and every
+///   removed/finish path sends the real protocol `destroy`
+///   requests, exactly as the C `*_destroy()` calls do.
+/// - backend.c integration seam: backend.blood cannot call
+///   this module yet, so the caller must (a) bind
+///   zwp_tablet_manager_v2 on registry global (version 1 —
+///   see `tablet_manager_bind_version`), (b) call
+///   `maybe_init_on_capabilities` from wl_seat capabilities
+///   handling when a manager is bound, and (c) route inbound
+///   messages for the ids stored here to
+///   `handle_tablet_message`. `handle_global_removal` covers
+///   the manager global going away.
+/// - Pad `leave` is a no-op in C and stays one (the serial is
+///   still consumed); pad `enter` emits EV_PAD_ENTER. C emits
+///   `attach_tablet` with `&seat->wlr_tablet_tool`; here the
+///   record carries the `tablet` object argument instead.
+/// - Ring/strip `angle`/`position` start at 0.0, matching
+///   C's calloc, and reset to -1.0 after each frame.
+namespace wlood.backend.wayland.tablet_v2
+
+pub const ERR_NO_MANAGER: u32 = 1
+pub const ERR_NO_SEAT: u32 = 2
+pub const ERR_DUP_TABLET: u32 = 3
+pub const ERR_DUP_TOOL: u32 = 4
+pub const ERR_DUP_PAD: u32 = 5
+pub const ERR_TABLET_MISMATCH: u32 = 6
+pub const ERR_TOOL_TYPE_FINGER: u32 = 7
+pub const ERR_UNKNOWN_TOOL_TYPE: u32 = 8
+pub const ERR_NO_OUTPUT: u32 = 9
+
+pub const EV_NEW_INPUT_TABLET: u32 = 1
+pub const EV_NEW_INPUT_PAD: u32 = 2
+pub const EV_TOOL_PROXIMITY: u32 = 3
+pub const EV_TOOL_AXIS: u32 = 4
+pub const EV_TOOL_TIP: u32 = 5
+pub const EV_TOOL_BUTTON: u32 = 6
+pub const EV_PAD_BUTTON: u32 = 7
+pub const EV_PAD_ENTER: u32 = 8
+pub const EV_PAD_RING: u32 = 9
+pub const EV_PAD_STRIP: u32 = 10
+
+@derive(Copy)
+pub struct TabletEvent {
+    pub kind: u32,
+    pub time_msec: u32,
+    pub serial: u32,
+    pub surface: u32,
+    pub tablet_obj: u32,
+    pub x: f64,
+    pub y: f64,
+    pub pressure: f64,
+    pub distance: f64,
+    pub tilt_x: f64,
+    pub tilt_y: f64,
+    pub rotation: f64,
+    pub slider: f64,
+    pub wheel_delta: f64,
+    pub updated_axes: u32,
+    pub state: u32,
+    pub button: u32,
+    pub ring: u32,
+    pub strip: u32,
+    pub group: u32,
+    pub mode: u32,
+    pub source: u32,
+    pub position: f64,
+}
+
+fn blank_event(kind: u32) -> TabletEvent {
+    TabletEvent {
+        kind, time_msec: 0, serial: 0, surface: 0, tablet_obj: 0,
+        x: 0.0, y: 0.0, pressure: 0.0, distance: 0.0, tilt_x: 0.0,
+        tilt_y: 0.0, rotation: 0.0, slider: 0.0, wheel_delta: 0.0,
+        updated_axes: 0, state: 0, button: 0, ring: 0, strip: 0,
+        group: 0, mode: 0, source: 0, position: 0.0,
+    }
+}
+
+pub struct PadGroupState {
+    pub obj: u32,
+    pub mode: u32,
+    pub buttons: Vec<u32>,
+    pub mode_count: u32,
+    pub ring_indices: Vec<u32>,
+    pub strip_indices: Vec<u32>,
+}
+
+pub struct PadRingState {
+    pub obj: u32,
+    pub group_idx: u64,
+    pub index: u32,
+    pub source: u32,
+    pub angle: f64,
+    pub stopped: bool,
+}
+
+pub struct PadStripState {
+    pub obj: u32,
+    pub group_idx: u64,
+    pub index: u32,
+    pub source: u32,
+    pub position: f64,
+    pub stopped: bool,
+}
+
+/// Per-seat tablet state (C wlr_wl_seat tablet fields plus
+/// the file-local tablet_tool / tablet_pad_group structs).
+pub struct TabletState {
+    pub manager: u32,
+    pub tablet_seat: u32,
+    pub tablet_obj: u32,
+    pub tool_obj: u32,
+    pub pad_obj: u32,
+    pub tablet_dev: wlood.types.wlr_tablet_tool.Tablet,
+    pub tool_dev: wlood.types.wlr_tablet_tool.TabletTool,
+    pub pad_dev: wlood.types.wlr_tablet_pad.TabletPad,
+    // tablet_tool staging (C struct tablet_tool).
+    pub tool_output: u32,
+    pub tool_surface: u32,
+    pub tool_x: f64,
+    pub tool_y: f64,
+    pub tool_pressure: f64,
+    pub tool_distance: f64,
+    pub tool_tilt_x: f64,
+    pub tool_tilt_y: f64,
+    pub tool_rotation: f64,
+    pub tool_slider: f64,
+    pub tool_wheel_delta: f64,
+    pub tool_is_in: bool,
+    pub tool_is_out: bool,
+    pub tool_is_up: bool,
+    pub tool_is_down: bool,
+    // pad groups/rings/strips (C tablet_pad_group et al.).
+    pub groups: Vec<PadGroupState>,
+    pub rings: Vec<PadRingState>,
+    pub strips: Vec<PadStripState>,
+    pub events: Vec<TabletEvent>,
+    pub errors: Vec<u32>,
+}
+
+fn nan_val() -> f64 {
+    0.0 / 0.0
+}
+
+fn is_nan(v: f64) -> bool {
+    v != v
+}
+
+fn fixed_to_double(v: i32) -> f64 {
+    v.to_f64() / 256.0
+}
+
+pub fn new_state() -> TabletState {
+    let st = TabletState {
+        manager: 0, tablet_seat: 0, tablet_obj: 0, tool_obj: 0, pad_obj: 0,
+        tablet_dev: wlood.types.wlr_tablet_tool.init_tablet(0, "".clone()),
+        tool_dev: wlood.types.wlr_tablet_tool.init_tablet_tool(0, wlood.types.wlr_tablet_tool.ToolType.Pen, 0, 0),
+        pad_dev: wlood.types.wlr_tablet_pad.init_tablet_pad(0, "".clone(), 0, 0, 0),
+        tool_output: 0, tool_surface: 0,
+        tool_x: 0.0, tool_y: 0.0, tool_pressure: 0.0, tool_distance: 0.0,
+        tool_tilt_x: 0.0, tool_tilt_y: 0.0, tool_rotation: 0.0,
+        tool_slider: 0.0, tool_wheel_delta: 0.0,
+        tool_is_in: false, tool_is_out: false, tool_is_up: false, tool_is_down: false,
+        groups: std.Vec.new(), rings: std.Vec.new(), strips: std.Vec.new(),
+        events: std.Vec.new(), errors: std.Vec.new(),
+    }
+    let s = st
+    clear_tool_values(mut s)
+    s
+}
+
+/// clear_tablet_tool_values.
+fn clear_tool_values(mut st: TabletState) {
+    st.tool_is_out = false
+    st.tool_is_in = false
+    st.tool_is_up = false
+    st.tool_is_down = false
+    let n = nan_val()
+    st.tool_x = n
+    st.tool_y = n
+    st.tool_pressure = n
+    st.tool_distance = n
+    st.tool_tilt_x = n
+    st.tool_tilt_y = n
+    st.tool_rotation = n
+    st.tool_slider = n
+    st.tool_wheel_delta = n
+}
+
+fn destroy_request(mut b: wlood.backend.wayland.backend.WaylandBackend, obj: u32, opcode: u16) needs { wlood.util.fdpass.FdPass } {
+    if obj == 0 {
+        return
+    }
+    let at = wlood.backend.wayland.backend.begin_req(mut b, obj, opcode)
+    wlood.backend.wayland.backend.finish_req(mut b, at, obj, opcode)
+    wlood.backend.wayland.backend.flush(mut b)
+}
+
+/// backend.c registry_global: zwp_tablet_manager_v2 is always
+/// bound at version 1 (the protocol version wlroots targets).
+pub fn tablet_manager_bind_version(version: u32) -> u32 {
+    let _advertised = version
+    1
+}
+
+pub fn is_tablet_manager_global(iface: str) -> bool {
+    iface == "zwp_tablet_manager_v2"
+}
+
+/// Bind the manager global (wl_registry.bind at the clamped
+/// version). Stores the new object id in `st.manager`.
+pub fn bind_tablet_manager(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState, registry: u32, name: u32, version: u32) needs { wlood.util.fdpass.FdPass } {
+    let id = wlood.backend.wayland.backend.alloc_id(mut b)
+    let target = tablet_manager_bind_version(version)
+    let at = wlood.backend.wayland.backend.begin_req(mut b, registry, 0)
+    wlood.util.wire.push_u32(mut b.out, name)
+    wlood.util.wire.put_len_string_inplace(mut b.out, std.bytes.of_str("zwp_tablet_manager_v2".clone()))
+    wlood.util.wire.push_u32(mut b.out, target)
+    wlood.util.wire.push_u32(mut b.out, id)
+    wlood.backend.wayland.backend.finish_req(mut b, at, registry, 0)
+    wlood.backend.wayland.backend.flush(mut b)
+    st.manager = id
+}
+
+/// init_seat_tablet: zwp_tablet_manager_v2.get_tablet_seat
+/// (opcode 0) on the bound wl_seat.
+pub fn init_seat_tablet(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState) -> bool needs { wlood.util.fdpass.FdPass } {
+    if st.manager == 0 {
+        st.errors.push(ERR_NO_MANAGER)
+        return false
+    }
+    if b.seat == 0 {
+        st.errors.push(ERR_NO_SEAT)
+        return false
+    }
+    if st.tablet_seat != 0 {
+        return true
+    }
+    let id = wlood.backend.wayland.backend.alloc_id(mut b)
+    let at = wlood.backend.wayland.backend.begin_req(mut b, st.manager, 0)
+    wlood.util.wire.push_u32(mut b.out, id)
+    wlood.util.wire.push_u32(mut b.out, b.seat)
+    wlood.backend.wayland.backend.finish_req(mut b, at, st.manager, 0)
+    wlood.backend.wayland.backend.flush(mut b)
+    st.tablet_seat = id
+    true
+}
+
+/// seat.c integration point: create the tablet seat as soon
+/// as the seat has capabilities and a manager is bound.
+pub fn maybe_init_on_capabilities(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState, caps: u32) -> bool needs { wlood.util.fdpass.FdPass } {
+    let _caps = caps
+    if st.manager == 0 || st.tablet_seat != 0 {
+        return st.tablet_seat != 0
+    }
+    init_seat_tablet(mut b, mut st)
+}
+
+fn read_str(mut r: wlood.util.wire.Reader) -> str {
+    let bytes = wlood.util.wire.read_string(mut r) ?? std.Vec.new()
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => "" }
+}
+
+/// zwp_tablet_seat_v2 events: tablet_added=0, tool_added=1,
+/// pad_added=2. A second object of a kind is destroyed, as
+/// in C, and recorded as an error.
+pub fn handle_tablet_seat_event(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState, h: wlood.util.wire.Header, mut r: wlood.util.wire.Reader) needs { wlood.util.fdpass.FdPass } {
+    match h.opcode {
+        0 => {
+            let id = wlood.util.wire.read_u32(mut r) ?? 0
+            if st.tablet_obj != 0 {
+                st.errors.push(ERR_DUP_TABLET)
+                destroy_request(mut b, id, 0)
+                return
+            }
+            st.tablet_obj = id
+            st.tablet_dev = wlood.types.wlr_tablet_tool.init_tablet(id.to_u64(), "wlr_tablet_v2".clone())
+        }
+        1 => {
+            let id = wlood.util.wire.read_u32(mut r) ?? 0
+            if st.tool_obj != 0 {
+                st.errors.push(ERR_DUP_TOOL)
+                destroy_request(mut b, id, 1)
+                return
+            }
+            st.tool_obj = id
+            st.tool_dev = wlood.types.wlr_tablet_tool.init_tablet_tool(id.to_u64(), wlood.types.wlr_tablet_tool.ToolType.Pen, 0, 0)
+            clear_tool_values(mut st)
+        }
+        2 => {
+            let id = wlood.util.wire.read_u32(mut r) ?? 0
+            if st.pad_obj != 0 {
+                st.errors.push(ERR_DUP_PAD)
+                destroy_request(mut b, id, 1)
+                return
+            }
+            st.pad_obj = id
+            st.pad_dev = wlood.types.wlr_tablet_pad.init_tablet_pad(id.to_u64(), "wlr_tablet_v2".clone(), 0, 0, 0)
+        }
+        _ => {}
+    }
+}
+
+/// zwp_tablet_v2 events: name=0, id=1, path=2, done=3,
+/// removed=4.
+pub fn handle_tablet_event(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState, h: wlood.util.wire.Header, mut r: wlood.util.wire.Reader) needs { wlood.util.fdpass.FdPass } {
+    match h.opcode {
+        0 => {
+            let name = read_str(mut r)
+            st.tablet_dev.name = name.clone()
+        }
+        1 => {
+            let vid = wlood.util.wire.read_u32(mut r) ?? 0
+            let pid = wlood.util.wire.read_u32(mut r) ?? 0
+            st.tablet_dev.usb_vendor_id = vid
+            st.tablet_dev.usb_product_id = pid
+        }
+        2 => {
+            let path = read_str(mut r)
+            wlood.types.wlr_tablet_tool.add_path(mut st.tablet_dev, path.clone())
+        }
+        3 => {
+            st.events.push(blank_event(EV_NEW_INPUT_TABLET))
+        }
+        4 => {
+            wlood.types.wlr_tablet_tool.finish_tablet(mut st.tablet_dev)
+            destroy_request(mut b, st.tablet_obj, 0)
+            st.tablet_obj = 0
+        }
+        _ => {}
+    }
+}
+
+/// tablet_type_to_wlr_type. Finger (8) aborts in C; here it
+/// becomes ERR_TOOL_TYPE_FINGER and the type is unchanged.
+fn apply_tool_type(mut st: TabletState, t: u32) {
+    if t == 1 {
+        st.tool_dev.tool_type = wlood.types.wlr_tablet_tool.ToolType.Pen
+    } else if t == 2 {
+        st.tool_dev.tool_type = wlood.types.wlr_tablet_tool.ToolType.Eraser
+    } else if t == 3 {
+        st.tool_dev.tool_type = wlood.types.wlr_tablet_tool.ToolType.Brush
+    } else if t == 4 {
+        st.tool_dev.tool_type = wlood.types.wlr_tablet_tool.ToolType.Pencil
+    } else if t == 5 {
+        st.tool_dev.tool_type = wlood.types.wlr_tablet_tool.ToolType.Airbrush
+    } else if t == 6 {
+        st.tool_dev.tool_type = wlood.types.wlr_tablet_tool.ToolType.Mouse
+    } else if t == 7 {
+        st.tool_dev.tool_type = wlood.types.wlr_tablet_tool.ToolType.Lens
+    } else if t == 8 {
+        st.errors.push(ERR_TOOL_TYPE_FINGER)
+    } else {
+        st.errors.push(ERR_UNKNOWN_TOOL_TYPE)
+    }
+}
+
+fn tool_frame(mut st: TabletState, time: u32) {
+    if st.tool_is_out && st.tool_is_in {
+        clear_tool_values(mut st)
+        return
+    }
+    if st.tool_is_in {
+        let mut_ev = blank_event(EV_TOOL_PROXIMITY)
+        mut_ev.time_msec = time
+        mut_ev.x = st.tool_x
+        mut_ev.y = st.tool_y
+        mut_ev.state = wlood.types.wlr_tablet_tool.PROXIMITY_IN
+        mut_ev.tablet_obj = st.tablet_obj
+        mut_ev.surface = st.tool_surface
+        st.events.push(mut_ev)
+        wlood.types.wlr_tablet_tool.emit_proximity(mut st.tablet_dev, wlood.types.wlr_tablet_tool.ProximityEvent {
+            tablet_id: st.tablet_dev.id, tool_id: st.tool_dev.id,
+            time_msec: time, x: st.tool_x, y: st.tool_y,
+            state: wlood.types.wlr_tablet_tool.PROXIMITY_IN,
+        })
+    }
+    {
+        let mut_ev = blank_event(EV_TOOL_AXIS)
+        mut_ev.time_msec = time
+        mut_ev.tablet_obj = st.tablet_obj
+        if !is_nan(st.tool_x) && !st.tool_is_in {
+            mut_ev.updated_axes = mut_ev.updated_axes | wlood.types.wlr_tablet_tool.AXIS_X
+            mut_ev.x = st.tool_x
+        }
+        if !is_nan(st.tool_y) && !st.tool_is_in {
+            mut_ev.updated_axes = mut_ev.updated_axes | wlood.types.wlr_tablet_tool.AXIS_Y
+            mut_ev.y = st.tool_y
+        }
+        if !is_nan(st.tool_pressure) {
+            mut_ev.updated_axes = mut_ev.updated_axes | wlood.types.wlr_tablet_tool.AXIS_PRESSURE
+            mut_ev.pressure = st.tool_pressure
+        }
+        if !is_nan(st.tool_distance) {
+            mut_ev.updated_axes = mut_ev.updated_axes | wlood.types.wlr_tablet_tool.AXIS_DISTANCE
+            mut_ev.distance = st.tool_distance
+        }
+        if !is_nan(st.tool_tilt_x) {
+            mut_ev.updated_axes = mut_ev.updated_axes | wlood.types.wlr_tablet_tool.AXIS_TILT_X
+            mut_ev.tilt_x = st.tool_tilt_x
+        }
+        if !is_nan(st.tool_tilt_y) {
+            mut_ev.updated_axes = mut_ev.updated_axes | wlood.types.wlr_tablet_tool.AXIS_TILT_Y
+            mut_ev.tilt_y = st.tool_tilt_y
+        }
+        if !is_nan(st.tool_rotation) {
+            mut_ev.updated_axes = mut_ev.updated_axes | wlood.types.wlr_tablet_tool.AXIS_ROTATION
+            mut_ev.rotation = st.tool_rotation
+        }
+        if !is_nan(st.tool_slider) {
+            mut_ev.updated_axes = mut_ev.updated_axes | wlood.types.wlr_tablet_tool.AXIS_SLIDER
+            mut_ev.slider = st.tool_slider
+        }
+        if !is_nan(st.tool_wheel_delta) {
+            mut_ev.updated_axes = mut_ev.updated_axes | wlood.types.wlr_tablet_tool.AXIS_WHEEL
+            mut_ev.wheel_delta = st.tool_wheel_delta
+        }
+        if mut_ev.updated_axes != 0 {
+            st.events.push(mut_ev)
+            wlood.types.wlr_tablet_tool.emit_axis(mut st.tablet_dev, wlood.types.wlr_tablet_tool.AxisEvent {
+                tablet_id: st.tablet_dev.id, tool_id: st.tool_dev.id,
+                time_msec: time, updated_axes: mut_ev.updated_axes,
+                x: mut_ev.x, y: mut_ev.y, dx: 0.0, dy: 0.0,
+                pressure: mut_ev.pressure, distance: mut_ev.distance,
+                tilt_x: mut_ev.tilt_x, tilt_y: mut_ev.tilt_y,
+                rotation: mut_ev.rotation, slider: mut_ev.slider,
+                wheel_delta: mut_ev.wheel_delta,
+            })
+        }
+    }
+    if st.tool_is_down {
+        let mut_ev = blank_event(EV_TOOL_TIP)
+        mut_ev.time_msec = time
+        mut_ev.x = st.tool_x
+        mut_ev.y = st.tool_y
+        mut_ev.state = wlood.types.wlr_tablet_tool.TIP_DOWN
+        mut_ev.tablet_obj = st.tablet_obj
+        st.events.push(mut_ev)
+        wlood.types.wlr_tablet_tool.emit_tip(mut st.tablet_dev, wlood.types.wlr_tablet_tool.TipEvent {
+            tablet_id: st.tablet_dev.id, tool_id: st.tool_dev.id,
+            time_msec: time, x: st.tool_x, y: st.tool_y,
+            state: wlood.types.wlr_tablet_tool.TIP_DOWN,
+        })
+    }
+    if st.tool_is_up {
+        let mut_ev = blank_event(EV_TOOL_TIP)
+        mut_ev.time_msec = time
+        mut_ev.x = st.tool_x
+        mut_ev.y = st.tool_y
+        mut_ev.state = wlood.types.wlr_tablet_tool.TIP_UP
+        mut_ev.tablet_obj = st.tablet_obj
+        st.events.push(mut_ev)
+        wlood.types.wlr_tablet_tool.emit_tip(mut st.tablet_dev, wlood.types.wlr_tablet_tool.TipEvent {
+            tablet_id: st.tablet_dev.id, tool_id: st.tool_dev.id,
+            time_msec: time, x: st.tool_x, y: st.tool_y,
+            state: wlood.types.wlr_tablet_tool.TIP_UP,
+        })
+    }
+    if st.tool_is_out {
+        let mut_ev = blank_event(EV_TOOL_PROXIMITY)
+        mut_ev.time_msec = time
+        mut_ev.x = st.tool_x
+        mut_ev.y = st.tool_y
+        mut_ev.state = wlood.types.wlr_tablet_tool.PROXIMITY_OUT
+        mut_ev.tablet_obj = st.tablet_obj
+        mut_ev.surface = st.tool_surface
+        st.events.push(mut_ev)
+        wlood.types.wlr_tablet_tool.emit_proximity(mut st.tablet_dev, wlood.types.wlr_tablet_tool.ProximityEvent {
+            tablet_id: st.tablet_dev.id, tool_id: st.tool_dev.id,
+            time_msec: time, x: st.tool_x, y: st.tool_y,
+            state: wlood.types.wlr_tablet_tool.PROXIMITY_OUT,
+        })
+    }
+    clear_tool_values(mut st)
+}
+
+/// zwp_tablet_tool_v2 events (opcode order from the
+/// protocol): removed=0, done=1, type=2, hardware_serial=3,
+/// hardware_id_wacom=4, capability=5, proximity_in=6,
+/// proximity_out=7, down=8, up=9, motion=10, pressure=11,
+/// distance=12, tilt=13, rotation=14, slider=15, wheel=16,
+/// button=17, frame=18. Axis-like events only stage values;
+/// `frame` flushes them (see tool_frame). Buttons emit
+/// immediately, timestamped with `now_msec` (C:
+/// get_current_time_msec()). `out_w`/`out_h` are the output
+/// size for the proximity_in surface (0 = no output).
+pub fn handle_tool_event(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState, h: wlood.util.wire.Header, mut r: wlood.util.wire.Reader, out_w: i64, out_h: i64, now_msec: u32) needs { wlood.util.fdpass.FdPass } {
+    match h.opcode {
+        0 => {
+            destroy_request(mut b, st.tool_obj, 1)
+            st.tool_obj = 0
+            clear_tool_values(mut st)
+        }
+        1 => {}
+        2 => {
+            let t = wlood.util.wire.read_u32(mut r) ?? 0
+            apply_tool_type(mut st, t)
+        }
+        3 => {
+            let hi = wlood.util.wire.read_u32(mut r) ?? 0
+            let lo = wlood.util.wire.read_u32(mut r) ?? 0
+            st.tool_dev.hardware_serial = hi.to_u64() << 32 | lo.to_u64()
+        }
+        4 => {
+            let hi = wlood.util.wire.read_u32(mut r) ?? 0
+            let lo = wlood.util.wire.read_u32(mut r) ?? 0
+            st.tool_dev.hardware_wacom = hi.to_u64() << 32 | lo.to_u64()
+        }
+        5 => {
+            let cap = wlood.util.wire.read_u32(mut r) ?? 0
+            if cap == 1 {
+                st.tool_dev.tilt = true
+            } else if cap == 2 {
+                st.tool_dev.pressure = true
+            } else if cap == 3 {
+                st.tool_dev.distance = true
+            } else if cap == 4 {
+                st.tool_dev.rotation = true
+            } else if cap == 5 {
+                st.tool_dev.slider = true
+            } else if cap == 6 {
+                st.tool_dev.wheel = true
+            }
+        }
+        6 => {
+            let _serial = wlood.util.wire.read_u32(mut r) ?? 0
+            let tablet = wlood.util.wire.read_u32(mut r) ?? 0
+            let surface = wlood.util.wire.read_u32(mut r) ?? 0
+            if st.tablet_obj != 0 && tablet != st.tablet_obj {
+                st.errors.push(ERR_TABLET_MISMATCH)
+            }
+            if out_w <= 0 || out_h <= 0 {
+                st.errors.push(ERR_NO_OUTPUT)
+                return
+            }
+            st.tool_is_in = true
+            st.tool_output = surface
+            st.tool_surface = surface
+        }
+        7 => {
+            st.tool_is_out = true
+            st.tool_output = 0
+        }
+        8 => {
+            let _serial = wlood.util.wire.read_u32(mut r) ?? 0
+            st.tool_is_down = true
+        }
+        9 => {
+            st.tool_is_up = true
+        }
+        10 => {
+            let x = wlood.util.wire.read_fixed(mut r) ?? 0
+            let y = wlood.util.wire.read_fixed(mut r) ?? 0
+            if out_w > 0 && out_h > 0 {
+                st.tool_x = fixed_to_double(x) / out_w.to_f64()
+                st.tool_y = fixed_to_double(y) / out_h.to_f64()
+            } else if st.tool_output != 0 {
+                st.tool_x = fixed_to_double(x)
+                st.tool_y = fixed_to_double(y)
+            }
+        }
+        11 => {
+            let p = wlood.util.wire.read_u32(mut r) ?? 0
+            st.tool_pressure = p.to_f64() / 65535.0
+        }
+        12 => {
+            let d = wlood.util.wire.read_u32(mut r) ?? 0
+            st.tool_distance = d.to_f64() / 65535.0
+        }
+        13 => {
+            let x = wlood.util.wire.read_fixed(mut r) ?? 0
+            let y = wlood.util.wire.read_fixed(mut r) ?? 0
+            st.tool_tilt_x = fixed_to_double(x)
+            st.tool_tilt_y = fixed_to_double(y)
+        }
+        14 => {
+            let rot = wlood.util.wire.read_fixed(mut r) ?? 0
+            st.tool_rotation = fixed_to_double(rot)
+        }
+        15 => {
+            let s = wlood.util.wire.read_i32(mut r) ?? 0
+            st.tool_slider = s.to_f64() / 65535.0
+        }
+        16 => {
+            let deg = wlood.util.wire.read_fixed(mut r) ?? 0
+            let _clicks = wlood.util.wire.read_i32(mut r) ?? 0
+            st.tool_wheel_delta = fixed_to_double(deg)
+        }
+        17 => {
+            let serial = wlood.util.wire.read_u32(mut r) ?? 0
+            let button = wlood.util.wire.read_u32(mut r) ?? 0
+            let raw_state = wlood.util.wire.read_u32(mut r) ?? 0
+            let state = if raw_state == 0 { wlood.types.wlr_tablet_tool.BUTTON_RELEASED } else { wlood.types.wlr_tablet_tool.BUTTON_PRESSED }
+            let mut_ev = blank_event(EV_TOOL_BUTTON)
+            mut_ev.time_msec = now_msec
+            mut_ev.serial = serial
+            mut_ev.button = button
+            mut_ev.state = state
+            mut_ev.tablet_obj = st.tablet_obj
+            st.events.push(mut_ev)
+            wlood.types.wlr_tablet_tool.emit_button(mut st.tablet_dev, wlood.types.wlr_tablet_tool.ButtonEvent {
+                tablet_id: st.tablet_dev.id, tool_id: st.tool_dev.id,
+                time_msec: now_msec, button: button, state: state,
+            })
+        }
+        18 => {
+            let time = wlood.util.wire.read_u32(mut r) ?? 0
+            tool_frame(mut st, time)
+        }
+        _ => {}
+    }
+}
+
+fn group_index(st: TabletState, obj: u32) -> i64 {
+    let i = 0u64
+    while i < st.groups.len() {
+        if st.groups[i].obj == obj {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+fn ring_index(st: TabletState, obj: u32) -> i64 {
+    let i = 0u64
+    while i < st.rings.len() {
+        if st.rings[i].obj == obj {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+fn strip_index(st: TabletState, obj: u32) -> i64 {
+    let i = 0u64
+    while i < st.strips.len() {
+        if st.strips[i].obj == obj {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+fn destroy_pad_groups(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState) needs { wlood.util.fdpass.FdPass } {
+    let i = 0u64
+    while i < st.rings.len() {
+        destroy_request(mut b, st.rings[i].obj, 1)
+        i = i + 1
+    }
+    let j = 0u64
+    while j < st.strips.len() {
+        destroy_request(mut b, st.strips[j].obj, 1)
+        j = j + 1
+    }
+    let k = 0u64
+    while k < st.groups.len() {
+        destroy_request(mut b, st.groups[k].obj, 0)
+        k = k + 1
+    }
+    st.groups = std.Vec.new()
+    st.rings = std.Vec.new()
+    st.strips = std.Vec.new()
+    st.pad_dev.groups = std.Vec.new()
+    st.pad_dev.ring_count = 0
+    st.pad_dev.strip_count = 0
+}
+
+/// zwp_tablet_pad_v2 events: group=0, path=1, buttons=2,
+/// button=3, done=4, enter=5, leave=6, removed=7.
+pub fn handle_pad_event(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState, h: wlood.util.wire.Header, mut r: wlood.util.wire.Reader) needs { wlood.util.fdpass.FdPass } {
+    match h.opcode {
+        0 => {
+            let id = wlood.util.wire.read_u32(mut r) ?? 0
+            st.groups.push(PadGroupState {
+                obj: id, mode: 0, buttons: std.Vec.new(), mode_count: 0,
+                ring_indices: std.Vec.new(), strip_indices: std.Vec.new(),
+            })
+            wlood.types.wlr_tablet_pad.add_group(mut st.pad_dev, wlood.types.wlr_tablet_pad.new_group(std.Vec.new(), std.Vec.new(), std.Vec.new(), 0))
+        }
+        1 => {
+            let path = read_str(mut r)
+            wlood.types.wlr_tablet_pad.add_path(mut st.pad_dev, path.clone())
+        }
+        2 => {
+            let n = wlood.util.wire.read_u32(mut r) ?? 0
+            st.pad_dev.button_count = n
+        }
+        3 => {
+            let time = wlood.util.wire.read_u32(mut r) ?? 0
+            let button = wlood.util.wire.read_u32(mut r) ?? 0
+            let state = wlood.util.wire.read_u32(mut r) ?? 0
+            let mut_ev = blank_event(EV_PAD_BUTTON)
+            mut_ev.time_msec = time
+            mut_ev.button = button
+            mut_ev.state = state
+            mut_ev.mode = 0
+            mut_ev.group = 0
+            st.events.push(mut_ev)
+            wlood.types.wlr_tablet_pad.emit_button(mut st.pad_dev, wlood.types.wlr_tablet_pad.ButtonEvent {
+                time_msec: time, button: button, state: state, mode: 0, group: 0,
+            })
+        }
+        4 => {
+            st.events.push(blank_event(EV_NEW_INPUT_PAD))
+        }
+        5 => {
+            let serial = wlood.util.wire.read_u32(mut r) ?? 0
+            let tablet = wlood.util.wire.read_u32(mut r) ?? 0
+            let surface = wlood.util.wire.read_u32(mut r) ?? 0
+            if st.tablet_obj != 0 && tablet != st.tablet_obj {
+                st.errors.push(ERR_TABLET_MISMATCH)
+            }
+            let mut_ev = blank_event(EV_PAD_ENTER)
+            mut_ev.serial = serial
+            mut_ev.tablet_obj = tablet
+            mut_ev.surface = surface
+            st.events.push(mut_ev)
+            wlood.types.wlr_tablet_pad.attach_tablet(mut st.pad_dev, tablet.to_u64())
+        }
+        6 => {
+            let _serial = wlood.util.wire.read_u32(mut r) ?? 0
+            let _surface = wlood.util.wire.read_u32(mut r) ?? 0
+        }
+        7 => {
+            destroy_pad_groups(mut b, mut st)
+            let _ok = wlood.types.wlr_tablet_pad.finish_tablet_pad(mut st.pad_dev)
+            destroy_request(mut b, st.pad_obj, 1)
+            st.pad_obj = 0
+        }
+        _ => {}
+    }
+}
+
+fn read_array_u32(mut r: wlood.util.wire.Reader) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.new()
+    let len = wlood.util.wire.read_u32(mut r) ?? 0
+    let count = len / 4
+    let i = 0u32
+    while i < count {
+        let at = r.pos + i.to_u64() * 4
+        if at + 4 <= r.bytes.len() {
+            out.push(wlood.util.wire.read_u32_at(r.bytes, at))
+        }
+        i = i + 1
+    }
+    let padded = (len.to_u64() + 3) / 4 * 4
+    r.pos = r.pos + padded
+    out
+}
+
+/// zwp_tablet_pad_group_v2 events: buttons=0, ring=1,
+/// strip=2, modes=3, done=4, mode_switch=5.
+pub fn handle_pad_group_event(mut st: TabletState, h: wlood.util.wire.Header, mut r: wlood.util.wire.Reader) {
+    let gi = group_index(st, h.object)
+    if gi < 0 {
+        return
+    }
+    let g = gi.to_u64()
+    match h.opcode {
+        0 => {
+            let buttons = read_array_u32(mut r)
+            let copied: Vec<u32> = std.Vec.new()
+            let i = 0u64
+            while i < buttons.len() {
+                copied.push(buttons[i])
+                i = i + 1
+            }
+            st.groups[g].buttons = copied
+            if g < st.pad_dev.groups.len() {
+                let dev_copy: Vec<u32> = std.Vec.new()
+                let j = 0u64
+                while j < buttons.len() {
+                    dev_copy.push(buttons[j])
+                    j = j + 1
+                }
+                st.pad_dev.groups[g].buttons = dev_copy
+            }
+        }
+        1 => {
+            let id = wlood.util.wire.read_u32(mut r) ?? 0
+            let index = st.pad_dev.ring_count
+            st.pad_dev.ring_count = index + 1
+            st.rings.push(PadRingState {
+                obj: id, group_idx: g, index: index, source: 0,
+                angle: 0.0, stopped: false,
+            })
+            st.groups[g].ring_indices.push(index)
+            if g < st.pad_dev.groups.len() {
+                st.pad_dev.groups[g].rings.push(index)
+            }
+        }
+        2 => {
+            let id = wlood.util.wire.read_u32(mut r) ?? 0
+            let index = st.pad_dev.strip_count
+            st.pad_dev.strip_count = index + 1
+            st.strips.push(PadStripState {
+                obj: id, group_idx: g, index: index, source: 0,
+                position: 0.0, stopped: false,
+            })
+            st.groups[g].strip_indices.push(index)
+            if g < st.pad_dev.groups.len() {
+                st.pad_dev.groups[g].strips.push(index)
+            }
+        }
+        3 => {
+            let modes = wlood.util.wire.read_u32(mut r) ?? 0
+            st.groups[g].mode_count = modes
+            if g < st.pad_dev.groups.len() {
+                st.pad_dev.groups[g].mode_count = modes
+            }
+        }
+        4 => {}
+        5 => {
+            let _time = wlood.util.wire.read_u32(mut r) ?? 0
+            let _serial = wlood.util.wire.read_u32(mut r) ?? 0
+            let mode = wlood.util.wire.read_u32(mut r) ?? 0
+            st.groups[g].mode = mode
+        }
+        _ => {}
+    }
+}
+
+/// zwp_tablet_pad_ring_v2 events: source=0, angle=1,
+/// stop=2, frame=3. Frame emits the staged angle (when
+/// >= 0) and then a stopped record (position -1), as in C.
+pub fn handle_pad_ring_event(mut st: TabletState, h: wlood.util.wire.Header, mut r: wlood.util.wire.Reader) {
+    let ri = ring_index(st, h.object)
+    if ri < 0 {
+        return
+    }
+    let idx = ri.to_u64()
+    match h.opcode {
+        0 => {
+            let src = wlood.util.wire.read_u32(mut r) ?? 0
+            st.rings[idx].source = src
+        }
+        1 => {
+            let deg = wlood.util.wire.read_fixed(mut r) ?? 0
+            st.rings[idx].angle = fixed_to_double(deg)
+        }
+        2 => {
+            st.rings[idx].stopped = true
+        }
+        3 => {
+            let time = wlood.util.wire.read_u32(mut r) ?? 0
+            let mode = st.groups[st.rings[idx].group_idx].mode
+            let ring_no = st.rings[idx].index
+            let source = st.rings[idx].source
+            let angle = st.rings[idx].angle
+            let stopped = st.rings[idx].stopped
+            if angle >= 0.0 {
+                let mut_ev = blank_event(EV_PAD_RING)
+                mut_ev.time_msec = time
+                mut_ev.source = source
+                mut_ev.ring = ring_no
+                mut_ev.position = angle
+                mut_ev.mode = mode
+                st.events.push(mut_ev)
+                wlood.types.wlr_tablet_pad.emit_ring(mut st.pad_dev, wlood.types.wlr_tablet_pad.RingEvent {
+                    time_msec: time, source: source, ring: ring_no,
+                    position: angle, mode: mode,
+                })
+            }
+            if stopped {
+                let mut_ev = blank_event(EV_PAD_RING)
+                mut_ev.time_msec = time
+                mut_ev.source = source
+                mut_ev.ring = ring_no
+                mut_ev.position = -1.0
+                mut_ev.mode = mode
+                st.events.push(mut_ev)
+                wlood.types.wlr_tablet_pad.emit_ring(mut st.pad_dev, wlood.types.wlr_tablet_pad.RingEvent {
+                    time_msec: time, source: source, ring: ring_no,
+                    position: -1.0, mode: mode,
+                })
+            }
+            st.rings[idx].angle = -1.0
+            st.rings[idx].stopped = false
+            st.rings[idx].source = 0
+        }
+        _ => {}
+    }
+}
+
+/// zwp_tablet_pad_strip_v2 events: source=0, position=1,
+/// stop=2, frame=3. Position is uint / 65536.0 (C).
+pub fn handle_pad_strip_event(mut st: TabletState, h: wlood.util.wire.Header, mut r: wlood.util.wire.Reader) {
+    let si = strip_index(st, h.object)
+    if si < 0 {
+        return
+    }
+    let idx = si.to_u64()
+    match h.opcode {
+        0 => {
+            let src = wlood.util.wire.read_u32(mut r) ?? 0
+            st.strips[idx].source = src
+        }
+        1 => {
+            let pos = wlood.util.wire.read_u32(mut r) ?? 0
+            st.strips[idx].position = pos.to_f64() / 65536.0
+        }
+        2 => {
+            st.strips[idx].stopped = true
+        }
+        3 => {
+            let time = wlood.util.wire.read_u32(mut r) ?? 0
+            let mode = st.groups[st.strips[idx].group_idx].mode
+            let strip_no = st.strips[idx].index
+            let source = st.strips[idx].source
+            let position = st.strips[idx].position
+            let stopped = st.strips[idx].stopped
+            if position >= 0.0 {
+                let mut_ev = blank_event(EV_PAD_STRIP)
+                mut_ev.time_msec = time
+                mut_ev.source = source
+                mut_ev.strip = strip_no
+                mut_ev.position = position
+                mut_ev.mode = mode
+                st.events.push(mut_ev)
+                wlood.types.wlr_tablet_pad.emit_strip(mut st.pad_dev, wlood.types.wlr_tablet_pad.StripEvent {
+                    time_msec: time, source: source, strip: strip_no,
+                    position: position, mode: mode,
+                })
+            }
+            if stopped {
+                let mut_ev = blank_event(EV_PAD_STRIP)
+                mut_ev.time_msec = time
+                mut_ev.source = source
+                mut_ev.strip = strip_no
+                mut_ev.position = -1.0
+                mut_ev.mode = mode
+                st.events.push(mut_ev)
+                wlood.types.wlr_tablet_pad.emit_strip(mut st.pad_dev, wlood.types.wlr_tablet_pad.StripEvent {
+                    time_msec: time, source: source, strip: strip_no,
+                    position: -1.0, mode: mode,
+                })
+            }
+            st.strips[idx].position = -1.0
+            st.strips[idx].stopped = false
+            st.strips[idx].source = 0
+        }
+        _ => {}
+    }
+}
+
+/// finish_seat_tablet: finish tablet/tool/pad devices,
+/// destroy all aux objects, then the tablet seat itself.
+pub fn finish_seat_tablet(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState) needs { wlood.util.fdpass.FdPass } {
+    if st.tablet_obj != 0 {
+        wlood.types.wlr_tablet_tool.finish_tablet(mut st.tablet_dev)
+        destroy_request(mut b, st.tablet_obj, 0)
+        st.tablet_obj = 0
+    }
+    if st.tool_obj != 0 {
+        clear_tool_values(mut st)
+        destroy_request(mut b, st.tool_obj, 1)
+        st.tool_obj = 0
+    }
+    if st.pad_obj != 0 {
+        destroy_pad_groups(mut b, mut st)
+        let _ok = wlood.types.wlr_tablet_pad.finish_tablet_pad(mut st.pad_dev)
+        destroy_request(mut b, st.pad_obj, 1)
+        st.pad_obj = 0
+    }
+    if st.tablet_seat != 0 {
+        destroy_request(mut b, st.tablet_seat, 0)
+        st.tablet_seat = 0
+    }
+}
+
+/// Registry global removal for the manager: everything on
+/// the seat goes away, then the manager id is dropped.
+pub fn handle_global_removal(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState) needs { wlood.util.fdpass.FdPass } {
+    finish_seat_tablet(mut b, mut st)
+    st.manager = 0
+}
+
+/// Route one inbound message by object id (the dispatch the
+/// backend loop should call for ids owned by this module).
+pub fn handle_tablet_message(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState, h: wlood.util.wire.Header, mut r: wlood.util.wire.Reader, out_w: i64, out_h: i64, now_msec: u32) needs { wlood.util.fdpass.FdPass } {
+    if st.tablet_seat != 0 && h.object == st.tablet_seat {
+        handle_tablet_seat_event(mut b, mut st, h, mut r)
+    } else if st.tablet_obj != 0 && h.object == st.tablet_obj {
+        handle_tablet_event(mut b, mut st, h, mut r)
+    } else if st.tool_obj != 0 && h.object == st.tool_obj {
+        handle_tool_event(mut b, mut st, h, mut r, out_w, out_h, now_msec)
+    } else if st.pad_obj != 0 && h.object == st.pad_obj {
+        handle_pad_event(mut b, mut st, h, mut r)
+    } else if group_index(st, h.object) >= 0 {
+        handle_pad_group_event(mut st, h, mut r)
+    } else if ring_index(st, h.object) >= 0 {
+        handle_pad_ring_event(mut st, h, mut r)
+    } else if strip_index(st, h.object) >= 0 {
+        handle_pad_strip_event(mut st, h, mut r)
+    }
+}
+
+fn args_reader(args: Vec<u8>) -> wlood.util.wire.Reader {
+    wlood.util.wire.reader_at(args.view_of(), 0)
+}
+
+fn hdr(object: u32, opcode: u16) -> wlood.util.wire.Header {
+    wlood.util.wire.Header { object: object, opcode: opcode, size: 0 }
+}
+
+test "tablet v2 backend: manager bind version and seat init" {
+    provide { std.os.Libc, wlood.util.fdpass.FdPass } {
+    assert tablet_manager_bind_version(1) == 1
+    assert tablet_manager_bind_version(99) == 1
+    assert is_tablet_manager_global("zwp_tablet_manager_v2")
+    assert !is_tablet_manager_global("wl_seat")
+    let b = wlood.backend.wayland.backend.empty_backend_for_test()
+    let st = new_state()
+    assert !init_seat_tablet(mut b, mut st)
+    assert st.errors.len() == 1 && st.errors[0] == ERR_NO_MANAGER
+    st.manager = 42
+    assert !init_seat_tablet(mut b, mut st)
+    assert st.errors.len() == 2 && st.errors[1] == ERR_NO_SEAT
+    b.seat = 9
+    assert init_seat_tablet(mut b, mut st)
+    assert st.tablet_seat != 0
+    assert maybe_init_on_capabilities(mut b, mut st, 7)
+    // tablet_added + name/id/path/done, then a duplicate is rejected.
+    let args: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut args, 100)
+    handle_tablet_seat_event(mut b, mut st, hdr(st.tablet_seat, 0), mut args_reader(args))
+    assert st.tablet_obj == 100
+    let sargs: Vec<u8> = std.Vec.new()
+    let sargs2 = wlood.util.wire.put_len_string(move sargs, b"Wacom One")
+    let sr = args_reader(sargs2)
+    handle_tablet_event(mut b, mut st, hdr(100, 0), mut sr)
+    assert st.tablet_dev.name == "Wacom One"
+    let idargs: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut idargs, 0x56a)
+    wlood.util.wire.push_u32(mut idargs, 0x123)
+    let idr = args_reader(idargs)
+    handle_tablet_event(mut b, mut st, hdr(100, 1), mut idr)
+    assert st.tablet_dev.usb_vendor_id == 0x56a && st.tablet_dev.usb_product_id == 0x123
+    let pargs: Vec<u8> = std.Vec.new()
+    let pargs2 = wlood.util.wire.put_len_string(move pargs, b"/dev/hidraw0")
+    let pr = args_reader(pargs2)
+    handle_tablet_event(mut b, mut st, hdr(100, 2), mut pr)
+    assert st.tablet_dev.paths.len() == 1 && st.tablet_dev.paths[0] == "/dev/hidraw0"
+    let er: Vec<u8> = std.Vec.new()
+    let er2 = args_reader(er)
+    handle_tablet_event(mut b, mut st, hdr(100, 3), mut er2)
+    assert st.events.len() == 1 && st.events[0].kind == EV_NEW_INPUT_TABLET
+    let dup: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut dup, 101)
+    handle_tablet_seat_event(mut b, mut st, hdr(st.tablet_seat, 0), mut args_reader(dup))
+    assert st.tablet_obj == 100
+    assert st.errors.len() == 3 && st.errors[2] == ERR_DUP_TABLET
+    handle_global_removal(mut b, mut st)
+    assert st.manager == 0 && st.tablet_seat == 0 && st.tablet_obj == 0
+    wlood.backend.wayland.backend.destroy_client(move b)
+    }
+}
+
+test "tablet v2 backend: tool staging and frame batching" {
+    provide { std.os.Libc, wlood.util.fdpass.FdPass } {
+    let b = wlood.backend.wayland.backend.empty_backend_for_test()
+    let st = new_state()
+    st.tablet_seat = 50
+    st.tablet_obj = 100
+    let targs: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut targs, 300)
+    handle_tablet_seat_event(mut b, mut st, hdr(50, 1), mut args_reader(targs))
+    assert st.tool_obj == 300
+    // type pen, serial hi/lo, capabilities pressure+tilt.
+    let a1: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut a1, 1)
+    let r1 = args_reader(a1)
+    handle_tool_event(mut b, mut st, hdr(300, 2), mut r1, 200, 100, 0)
+    assert wlood.types.wlr_tablet_tool.tool_type_to_wlr(st.tool_dev.tool_type) == 1
+    let a2: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut a2, 1)
+    wlood.util.wire.push_u32(mut a2, 2)
+    let r2 = args_reader(a2)
+    handle_tool_event(mut b, mut st, hdr(300, 3), mut r2, 200, 100, 0)
+    assert st.tool_dev.hardware_serial == 4294967298u64
+    let a3: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut a3, 2)
+    let r3 = args_reader(a3)
+    handle_tool_event(mut b, mut st, hdr(300, 5), mut r3, 200, 100, 0)
+    let a4: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut a4, 1)
+    let r4 = args_reader(a4)
+    handle_tool_event(mut b, mut st, hdr(300, 5), mut r4, 200, 100, 0)
+    assert st.tool_dev.pressure && st.tool_dev.tilt
+    // finger type: error, type unchanged.
+    let a5: Vec<u8> = std.Vec.new()
+    arg_u32(mut a5, 8)
+    let r5 = args_reader(a5)
+    handle_tool_event(mut b, mut st, hdr(300, 2), mut r5, 200, 100, 0)
+    assert wlood.types.wlr_tablet_tool.tool_type_to_wlr(st.tool_dev.tool_type) == 1
+    assert st.errors.len() == 1 && st.errors[0] == ERR_TOOL_TYPE_FINGER
+    // proximity_in on a 200x100 output, motion, pressure, down.
+    let a6: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut a6, 10)
+    wlood.util.wire.push_u32(mut a6, 100)
+    wlood.util.wire.push_u32(mut a6, 77)
+    let r6 = args_reader(a6)
+    handle_tool_event(mut b, mut st, hdr(300, 6), mut r6, 200, 100, 0)
+    assert st.tool_is_in && st.tool_surface == 77
+    let a7: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_i32(mut a7, 100 * 256)
+    wlood.util.wire.push_i32(mut a7, 50 * 256)
+    let r7 = args_reader(a7)
+    handle_tool_event(mut b, mut st, hdr(300, 10), mut r7, 200, 100, 0)
+    assert st.tool_x == 0.5 && st.tool_y == 0.5
+    let a8: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut a8, 65535)
+    let r8 = args_reader(a8)
+    handle_tool_event(mut b, mut st, hdr(300, 11), mut r8, 200, 100, 0)
+    let a9: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut a9, 11)
+    let r9 = args_reader(a9)
+    handle_tool_event(mut b, mut st, hdr(300, 8), mut r9, 200, 100, 0)
+    // button emits immediately (before frame).
+    let a10: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut a10, 12)
+    wlood.util.wire.push_u32(mut a10, 0x110)
+    wlood.util.wire.push_u32(mut a10, 1)
+    let r10 = args_reader(a10)
+    handle_tool_event(mut b, mut st, hdr(300, 17), mut r10, 200, 100, 500)
+    assert st.events.len() == 1 && st.events[0].kind == EV_TOOL_BUTTON
+    assert st.events[0].time_msec == 500 && st.events[0].button == 0x110
+    // frame: proximity_in, axis(pressure only; x/y suppressed while in), tip down.
+    let a11: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut a11, 600)
+    let r11 = args_reader(a11)
+    handle_tool_event(mut b, mut st, hdr(300, 18), mut r11, 200, 100, 0)
+    assert st.events.len() == 4
+    assert st.events[1].kind == EV_TOOL_PROXIMITY && st.events[1].state == wlood.types.wlr_tablet_tool.PROXIMITY_IN
+    assert st.events[1].x == 0.5 && st.events[1].y == 0.5 && st.events[1].time_msec == 600
+    assert st.events[2].kind == EV_TOOL_AXIS
+    assert st.events[2].updated_axes == wlood.types.wlr_tablet_tool.AXIS_PRESSURE
+    assert st.events[2].pressure == 1.0
+    assert st.events[3].kind == EV_TOOL_TIP && st.events[3].state == wlood.types.wlr_tablet_tool.TIP_DOWN
+    assert !st.tool_is_in && !st.tool_is_down
+    assert st.tablet_dev.button_events.len() == 1
+    assert st.tablet_dev.axis_events.len() == 1 && st.tablet_dev.tip_events.len() == 1 && st.tablet_dev.proximity_events.len() == 1
+    // Second frame with nothing staged emits nothing.
+    let a12: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut a12, 601)
+    let r12 = args_reader(a12)
+    handle_tool_event(mut b, mut st, hdr(300, 18), mut r12, 200, 100, 0)
+    assert st.events.len() == 4
+    // in+out before frame: everything suppressed.
+    let a13: Vec<u8> = std.Vec.new()
+    wlood.util.wire.push_u32(mut a13, 13)
+    wlood.util.wire.push_u32(mut a13, 100)
+    wlood.util.wire.push_u32(mut a13, 77)
+    let r13 = args_reader(a13)
+    handle_tool_event(mut b, mut st, hdr(300, 6), mut r13, 200, 100, 0)
+    let a14: Vec<u8> = std.Vec.new()
+    let r14 = args_reader(a14)
+    handle_tool_event(mut b, mut st, hdr(300, 7), mut r14, 200, 100, 0)
+    let a15: Vec<u8> = std.Vec.new()
+    arg_u32(mut a15, 602)
+    let r15 = args_reader(a15)
+    handle_tool_event(mut b, mut st, hdr(300, 18), mut r15, 200, 100, 0)
+    assert st.events.len() == 4
+    // proximity_in with no output: error, not in.
+    let a16: Vec<u8> = std.Vec.new()
+    arg_u32(mut a16, 14)
+    arg_u32(mut a16, 100)
+    arg_u32(mut a16, 77)
+    let r16 = args_reader(a16)
+    handle_tool_event(mut b, mut st, hdr(300, 6), mut r16, 0, 0, 0)
+    assert !st.tool_is_in
+    assert st.errors.len() == 2 && st.errors[1] == ERR_NO_OUTPUT
+    finish_tool_state(mut b, mut st)
+    assert st.tool_obj == 0
+    wlood.backend.wayland.backend.destroy_client(move b)
+    }
+}
+
+fn arg_u32(mut out: Vec<u8>, v: u32) {
+    wlood.util.wire.push_u32(mut out, v)
+}
+
+fn finish_tool_state(mut b: wlood.backend.wayland.backend.WaylandBackend, mut st: TabletState) needs { wlood.util.fdpass.FdPass } {
+    finish_seat_tablet(mut b, mut st)
+}
+
+test "tablet v2 backend: pad groups, ring/strip frames, mode" {
+    provide { std.os.Libc, wlood.util.fdpass.FdPass } {
+    let b = wlood.backend.wayland.backend.empty_backend_for_test()
+    let st = new_state()
+    st.tablet_seat = 50
+    st.tablet_obj = 100
+    let pargs: Vec<u8> = std.Vec.new()
+    arg_u32(mut pargs, 400)
+    handle_tablet_seat_event(mut b, mut st, hdr(50, 2), mut args_reader(pargs))
+    assert st.pad_obj == 400
+    // group(500), then group buttons array [0,1], modes=2, ring(600), strip(700).
+    let gargs: Vec<u8> = std.Vec.new()
+    arg_u32(mut gargs, 500)
+    let gr = args_reader(gargs)
+    handle_pad_event(mut b, mut st, hdr(400, 0), mut gr)
+    assert st.groups.len() == 1 && st.pad_dev.groups.len() == 1
+    let bargs: Vec<u8> = std.Vec.new()
+    arg_u32(mut bargs, 8)
+    arg_u32(mut bargs, 0)
+    arg_u32(mut bargs, 1)
+    let br = args_reader(bargs)
+    handle_pad_group_event(mut st, hdr(500, 0), mut br)
+    assert st.groups[0].buttons.len() == 2 && st.groups[0].buttons[1] == 1
+    assert st.pad_dev.groups[0].buttons.len() == 2
+    let margs: Vec<u8> = std.Vec.new()
+    arg_u32(mut margs, 2)
+    let mr = args_reader(margs)
+    handle_pad_group_event(mut st, hdr(500, 3), mut mr)
+    assert st.groups[0].mode_count == 2
+    let rargs: Vec<u8> = std.Vec.new()
+    arg_u32(mut rargs, 600)
+    let rr = args_reader(rargs)
+    handle_pad_group_event(mut st, hdr(500, 1), mut rr)
+    let sargs: Vec<u8> = std.Vec.new()
+    arg_u32(mut sargs, 700)
+    let sr = args_reader(sargs)
+    handle_pad_group_event(mut st, hdr(500, 2), mut sr)
+    assert st.pad_dev.ring_count == 1 && st.pad_dev.strip_count == 1
+    assert st.rings[0].index == 0 && st.strips[0].index == 0
+    let btns: Vec<u8> = std.Vec.new()
+    arg_u32(mut btns, 4)
+    let btnr = args_reader(btns)
+    handle_pad_event(mut b, mut st, hdr(400, 2), mut btnr)
+    assert st.pad_dev.button_count == 4
+    // enter + button + done.
+    let eargs: Vec<u8> = std.Vec.new()
+    arg_u32(mut eargs, 20)
+    arg_u32(mut eargs, 100)
+    arg_u32(mut eargs, 77)
+    let er = args_reader(eargs)
+    handle_pad_event(mut b, mut st, hdr(400, 5), mut er)
+    assert st.events.len() == 1 && st.events[0].kind == EV_PAD_ENTER && st.events[0].serial == 20
+    assert st.pad_dev.has_attach_tablet && st.pad_dev.attached_tablet_id == 100
+    let barg2: Vec<u8> = std.Vec.new()
+    arg_u32(mut barg2, 700)
+    arg_u32(mut barg2, 3)
+    arg_u32(mut barg2, 1)
+    let br2 = args_reader(barg2)
+    handle_pad_event(mut b, mut st, hdr(400, 3), mut br2)
+    assert st.events.len() == 2 && st.events[1].kind == EV_PAD_BUTTON && st.events[1].button == 3
+    let dargs: Vec<u8> = std.Vec.new()
+    let dr = args_reader(dargs)
+    handle_pad_event(mut b, mut st, hdr(400, 4), mut dr)
+    assert st.events.len() == 3 && st.events[2].kind == EV_NEW_INPUT_PAD
+    // ring: source finger, angle 90deg, stop, frame -> 2 records.
+    let ra: Vec<u8> = std.Vec.new()
+    arg_u32(mut ra, 1)
+    let rar = args_reader(ra)
+    handle_pad_ring_event(mut st, hdr(600, 0), mut rar)
+    let rb: Vec<u8> = std.Vec.new()
+    arg_i32(mut rb, 90 * 256)
+    let rbr = args_reader(rb)
+    handle_pad_ring_event(mut st, hdr(600, 1), mut rbr)
+    let rc: Vec<u8> = std.Vec.new()
+    let rcr = args_reader(rc)
+    handle_pad_ring_event(mut st, hdr(600, 2), mut rcr)
+    let rd: Vec<u8> = std.Vec.new()
+    arg_u32(mut rd, 800)
+    let rdr = args_reader(rd)
+    handle_pad_ring_event(mut st, hdr(600, 3), mut rdr)
+    assert st.events.len() == 5
+    assert st.events[3].kind == EV_PAD_RING && st.events[3].position == 90.0 && st.events[3].source == 1
+    assert st.events[4].kind == EV_PAD_RING && st.events[4].position == -1.0
+    assert st.rings[0].angle == -1.0 && !st.rings[0].stopped && st.rings[0].source == 0
+    // strip: position 32768 -> 0.5, frame.
+    let sa: Vec<u8> = std.Vec.new()
+    arg_u32(mut sa, 32768)
+    let sar = args_reader(sa)
+    handle_pad_strip_event(mut st, hdr(700, 1), mut sar)
+    assert st.strips[0].position == 0.5
+    let sb: Vec<u8> = std.Vec.new()
+    arg_u32(mut sb, 801)
+    let sbr = args_reader(sb)
+    handle_pad_strip_event(mut st, hdr(700, 3), mut sbr)
+    assert st.events.len() == 6 && st.events[5].kind == EV_PAD_STRIP && st.events[5].position == 0.5
+    // mode_switch to 1 takes effect on the next ring frame.
+    let ma: Vec<u8> = std.Vec.new()
+    arg_u32(mut ma, 802)
+    arg_u32(mut ma, 30)
+    arg_u32(mut ma, 1)
+    let mar = args_reader(ma)
+    handle_pad_group_event(mut st, hdr(500, 5), mut mar)
+    assert st.groups[0].mode == 1
+    let ra2: Vec<u8> = std.Vec.new()
+    arg_i32(mut ra2, 45 * 256)
+    let rar2 = args_reader(ra2)
+    handle_pad_ring_event(mut st, hdr(600, 1), mut rar2)
+    let rf: Vec<u8> = std.Vec.new()
+    arg_u32(mut rf, 803)
+    let rfr = args_reader(rf)
+    handle_pad_ring_event(mut st, hdr(600, 3), mut rfr)
+    assert st.events.len() == 7 && st.events[6].mode == 1 && st.events[6].position == 45.0
+    // leave is a no-op in C: no record.
+    let la: Vec<u8> = std.Vec.new()
+    arg_u32(mut la, 31)
+    arg_u32(mut la, 77)
+    let lar = args_reader(la)
+    handle_pad_event(mut b, mut st, hdr(400, 6), mut lar)
+    assert st.events.len() == 7
+    // removed: groups destroyed, pad finished.
+    let xa: Vec<u8> = std.Vec.new()
+    let xar = args_reader(xa)
+    handle_pad_event(mut b, mut st, hdr(400, 7), mut xar)
+    assert st.pad_obj == 0 && st.groups.len() == 0 && st.rings.len() == 0
+    assert st.pad_dev.destroyed
+    wlood.backend.wayland.backend.destroy_client(move b)
+    }
+}
+
+fn arg_i32(mut out: Vec<u8>, v: i32) {
+    wlood.util.wire.push_i32(mut out, v)
+}
